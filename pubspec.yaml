@@ -36,10 +36,10 @@ dependencies:
   cupertino_icons: ^1.0.8
   google_fonts: ^9.0.0
 
-  material_ui: any
 dev_dependencies:
   flutter_test:
     sdk: flutter
+  flutter_launcher_icons: ^0.14.3
 
   # The "flutter_lints" package below contains a set of recommended lints to
   # encourage good coding practices. The lint set provided by the package is
@@ -53,11 +53,23 @@ dev_dependencies:
 
 # The following section is specific to Flutter packages.
 flutter:
-
-  # The following line ensures that the Material Icons font is
-  # included with your application, so that you can use the icons in
-  # the material Icons class.
   uses-material-design: true
+
+flutter_launcher_icons:
+  android: true
+  ios: true
+  image_path: "assets/icon/veruji_icon.png"
+  adaptive_icon_background: "#F2F3EE"
+  adaptive_icon_foreground: "assets/icon/veruji_icon_foreground.png"
+  web:
+    generate: true
+    image_path: "assets/icon/veruji_icon.png"
+    background_color: "#F2F3EE"
+    theme_color: "#556B4E"
+  windows:
+    generate: true
+    image_path: "assets/icon/veruji_icon.png"
+    icon_size: 48
 
   # To add assets to your application, add an assets section, like this:
   # assets:
