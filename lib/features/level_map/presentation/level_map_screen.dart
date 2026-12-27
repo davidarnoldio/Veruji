@@ -1,10 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:langkah_karier/app/state/app_state.dart';
 import 'package:langkah_karier/app/theme/app_colors.dart';
-import 'package:langkah_karier/core/widgets/double_confirm_dialog.dart';
-import 'package:langkah_karier/features/assessment/presentation/assessment_screen.dart';
-import 'package:langkah_karier/features/assessment/presentation/widgets/device_check_dialog.dart';
+import 'package:langkah_karier/features/assessment/presentation/competency_prep_screen.dart';
 import 'package:langkah_karier/features/cv_analysis/presentation/cv_analysis_screen.dart';
+import 'package:langkah_karier/features/cv_analysis/presentation/track_confirmation_screen.dart';
 import 'package:langkah_karier/features/level_map/domain/level_node.dart';
 import 'package:langkah_karier/features/level_map/presentation/widgets/level_node_tile.dart';
 import 'package:langkah_karier/features/level_map/presentation/widgets/level_path_painter.dart';
@@ -291,26 +290,22 @@ class _LevelMapScreenState extends State<LevelMapScreen>
     if (track == null) return;
 
     if (!widget.appState.isTrackLocked) {
-      final confirmed = await showTrackLockDoubleConfirmDialog(
-        context: context,
-        trackName: track.fullName,
+      final confirmed = await Navigator.of(context).push<bool>(
+        MaterialPageRoute<bool>(
+          builder: (_) => TrackConfirmationScreen(trackName: track.fullName),
+        ),
       );
-      if (!confirmed || !context.mounted) return;
+      if (confirmed != true || !context.mounted) return;
       widget.appState.lockTrackForAssessment();
     }
 
     if (!context.mounted) return;
-    final deviceReady = await showPreTestDeviceCheckDialog(
-      context: context,
-      level: node.level,
-    );
-    if (!deviceReady || !context.mounted) return;
-    widget.appState.markDeviceVerified();
-
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) =>
-            AssessmentScreen(appState: widget.appState, levelNode: node),
+        builder: (_) => CompetencyPrepScreen(
+          appState: widget.appState,
+          levelNode: node,
+        ),
       ),
     );
   }

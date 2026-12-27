@@ -1,3 +1,4 @@
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:langkah_karier/app/app.dart';
@@ -8,63 +9,73 @@ void main() {
   });
 
   testWidgets(
-    'Alur pengguna baru dari nol: Splash -> Zero-state Beranda -> Pilih bidang -> Peta Level -> Konfirmasi 2x -> Layar Tes',
+    'Alur lengkap Veruji: Splash -> Selamat Datang -> Masuk -> Beranda 0% -> Pilih bidang -> Peta Level -> Konfirmasi 2x -> Persiapan -> Layar Tes',
     (tester) async {
       await tester.pumpWidget(const LangkahKarierApp());
 
-      // Splash / entrance animation tampil pertama kali
+      // 1. Splash screen
       expect(find.text('VERUJI'), findsOneWidget);
-
       await tester.pump(const Duration(milliseconds: 1600));
       await tester.pump(const Duration(milliseconds: 600));
       await tester.pumpAndSettle();
 
-      // Kondisi awal nol (tanpa bidang & tanpa data dummy)
-      expect(find.text('Progres perjalanan: 0%'), findsOneWidget);
-      expect(find.text('Pilih Bidang Sendiri'), findsOneWidget);
+      // 2. Layar Selamat Datang
+      expect(find.text('Daftar Akun'), findsOneWidget);
+      expect(find.text('Masuk'), findsOneWidget);
 
-      // Pengguna memilih bidang pertama kali
+      await tester.tap(find.text('Masuk'));
+      await tester.pumpAndSettle();
+
+      // 3. Layar Masuk
+      await tester.enterText(
+        find.byType(TextField).at(0),
+        'pengguna@veruji.id',
+      );
+      await tester.enterText(
+        find.byType(TextField).at(1),
+        'rahasia123',
+      );
+      await tester.tap(find.widgetWithText(FilledButton, 'Masuk'));
+      await tester.pumpAndSettle();
+
+      // 4. Beranda kondisi nol (0%)
+      expect(find.text('Progres perjalanan: 0%'), findsOneWidget);
       await tester.tap(find.text('Pilih Bidang Sendiri'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Frontend Development'));
       await tester.pumpAndSettle();
 
       expect(find.text('Frontend Development'), findsOneWidget);
-      expect(find.text('0%'), findsOneWidget);
 
-      // Pindah ke tab Progres (Peta 10 Level)
+      // 5. Peta 10 Level -> Level 1 -> Konfirmasi Bidang (2x) -> Persiapan -> Layar Tes
       await tester.tap(find.text('Progres'));
       await tester.pumpAndSettle();
-
-      expect(find.text('Peta 10 Level'), findsOneWidget);
-      expect(find.text('Level 1 · 3 soal'), findsOneWidget);
-
       await tester.tap(find.text('Level 1 · 3 soal'));
       await tester.pumpAndSettle();
-
       await tester.tap(find.text('Mulai Level 1'));
       await tester.pumpAndSettle();
 
-      // Konfirmasi pertama & kedua
-      expect(find.text('Bidang akan terkunci'), findsOneWidget);
-      await tester.tap(find.text('Lanjutkan'));
+      // Layar Konfirmasi Bidang (2 langkah)
+      expect(find.text('Kunci bidang belajar?'), findsOneWidget);
+      await tester.tap(find.text('Kunci Bidang'));
+      await tester.pumpAndSettle();
+      expect(find.text('Konfirmasi terakhir kunci bidang?'), findsOneWidget);
+      await tester.tap(find.text('Ya, Kunci Bidang'));
       await tester.pumpAndSettle();
 
-      expect(find.text('Konfirmasi terakhir'), findsOneWidget);
-      await tester.tap(find.text('Kunci bidang & mulai'));
+      // Layar Persiapan Sebelum Tes (tes_kompetensi_wawancara)
+      expect(
+        find.text('Pemeriksaan kamera, mikrofon, dan pencahayaan'),
+        findsOneWidget,
+      );
+      await tester.pump(const Duration(milliseconds: 1000));
       await tester.pumpAndSettle();
-
-      // Cek perangkat sebelum tes
-      expect(find.text('Cek perangkat · Level 1'), findsOneWidget);
-      await tester.tap(find.text('Tetap di dalam aplikasi selama tes'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Mulai sekarang'));
+      await tester.tap(find.text('Lanjut'));
       await tester.pumpAndSettle();
 
       // Masuk ke Layar Tes
       expect(find.text('Level 1 · Soal 1/3'), findsOneWidget);
-      expect(find.text('Kamera aktif'), findsOneWidget);
-      expect(find.text('Mikrofon aktif'), findsOneWidget);
+      expect(find.text('Kamera aktif · Mikrofon aktif'), findsOneWidget);
     },
   );
 }

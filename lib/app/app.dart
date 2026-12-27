@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:langkah_karier/app/state/app_state.dart';
 import 'package:langkah_karier/app/theme/app_theme.dart';
 import 'package:langkah_karier/core/widgets/veruji_floating_nav.dart';
+import 'package:langkah_karier/features/auth/presentation/welcome_screen.dart';
 import 'package:langkah_karier/features/home/presentation/home_screen.dart';
 import 'package:langkah_karier/features/job_tracker/presentation/job_tracker_screen.dart';
 import 'package:langkah_karier/features/learn/presentation/learn_screen.dart';
@@ -43,6 +44,31 @@ class _LangkahKarierAppState extends State<LangkahKarierApp> {
     return ListenableBuilder(
       listenable: _appState,
       builder: (context, _) {
+        final Widget homeWidget;
+        if (_showingSplash) {
+          homeWidget = VerujiSplashScreen(
+            key: const ValueKey('veruji_splash'),
+            reduceMotion: _appState.reduceMotion,
+            onFinished: () {
+              if (mounted) {
+                setState(() => _showingSplash = false);
+              }
+            },
+          );
+        } else if (!_appState.isAuthenticated) {
+          homeWidget = WelcomeScreen(
+            key: const ValueKey('veruji_welcome'),
+            appState: _appState,
+          );
+        } else {
+          homeWidget = _MainShell(
+            key: const ValueKey('veruji_main_shell'),
+            appState: _appState,
+            selectedTab: _selectedTab,
+            onSelectTab: (index) => setState(() => _selectedTab = index),
+          );
+        }
+
         return MaterialApp(
           title: 'Veruji',
           debugShowCheckedModeBanner: false,
@@ -62,23 +88,7 @@ class _LangkahKarierAppState extends State<LangkahKarierApp> {
                 : const Duration(milliseconds: 360),
             switchInCurve: Curves.easeOut,
             switchOutCurve: Curves.easeIn,
-            child: _showingSplash
-                ? VerujiSplashScreen(
-                    key: const ValueKey('veruji_splash'),
-                    reduceMotion: _appState.reduceMotion,
-                    onFinished: () {
-                      if (mounted) {
-                        setState(() => _showingSplash = false);
-                      }
-                    },
-                  )
-                : _MainShell(
-                    key: const ValueKey('veruji_main_shell'),
-                    appState: _appState,
-                    selectedTab: _selectedTab,
-                    onSelectTab: (index) =>
-                        setState(() => _selectedTab = index),
-                  ),
+            child: homeWidget,
           ),
         );
       },

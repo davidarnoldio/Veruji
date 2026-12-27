@@ -6,7 +6,9 @@ import 'package:langkah_karier/features/level_map/domain/level_node.dart';
 
 /// State utama Veruji dimulai dari kondisi nol (pengguna baru tanpa data dummy).
 class AppState extends ChangeNotifier {
+  bool _isAuthenticated = false;
   String _userName = '';
+  String _userEmail = '';
   CareerTrack? _selectedTrack;
   bool _isTrackLocked = false;
   int _unlockedLevel = 1;
@@ -29,8 +31,11 @@ class AppState extends ChangeNotifier {
   final List<String> _reportedQuestionIds = <String>[];
   final List<String> _appealedLevels = <String>[];
   final List<JobApplication> _applications = <JobApplication>[];
+  final List<String> _notifications = <String>[];
 
+  bool get isAuthenticated => _isAuthenticated;
   String get userName => _userName;
+  String get userEmail => _userEmail;
   CareerTrack? get selectedTrack => _selectedTrack;
   bool get hasSelectedTrack => _selectedTrack != null;
   bool get isTrackLocked => _isTrackLocked;
@@ -49,6 +54,8 @@ class AppState extends ChangeNotifier {
 
   List<JobApplication> get applications =>
       List<JobApplication>.unmodifiable(_applications);
+
+  List<String> get notifications => List<String>.unmodifiable(_notifications);
 
   JobApplication? get nextInterviewApplication {
     for (final app in _applications) {
@@ -91,6 +98,22 @@ class AppState extends ChangeNotifier {
     }).toList(growable: false);
   }
 
+  void signIn({required String email, String? name}) {
+    _isAuthenticated = true;
+    _userEmail = email.trim();
+    if (name != null && name.trim().isNotEmpty) {
+      _userName = name.trim();
+    } else if (_userName.isEmpty && _userEmail.contains('@')) {
+      _userName = _userEmail.split('@').first;
+    }
+    notifyListeners();
+  }
+
+  void signOut() {
+    _isAuthenticated = false;
+    notifyListeners();
+  }
+
   void setUserName(String name) {
     _userName = name.trim();
     notifyListeners();
@@ -99,6 +122,10 @@ class AppState extends ChangeNotifier {
   void markFaceRegistered() {
     if (_faceRegistered) return;
     _faceRegistered = true;
+    _notifications.insert(
+      0,
+      'Registrasi wajah berhasil. Akun Anda kini terikat pada satu perangkat.',
+    );
     notifyListeners();
   }
 
@@ -161,6 +188,12 @@ class AppState extends ChangeNotifier {
     final index = _applications.indexWhere((item) => item.id == id);
     if (index == -1) return;
     _applications[index] = _applications[index].copyWith(status: status);
+    if (status == ApplicationStatus.interview) {
+      _notifications.insert(
+        0,
+        'Jadwal wawancara aktif untuk ${_applications[index].position} di ${_applications[index].companyName}. Review H-1 tersedia.',
+      );
+    }
     notifyListeners();
   }
 
@@ -179,6 +212,10 @@ class AppState extends ChangeNotifier {
     final key = '${trackName}_lv$level';
     if (!_appealedLevels.contains(key)) {
       _appealedLevels.add(key);
+      _notifications.insert(
+        0,
+        'Pengajuan banding untuk Level $level sudah dicatat untuk peninjauan.',
+      );
       notifyListeners();
     }
   }
@@ -217,8 +254,12 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Mengembalikan seluruh state aplikasi ke kondisi nol (pengguna baru).
-  void resetAllData() {
+  /// Menghapus akun dan seluruh data pengguna kembali ke kondisi nol.
+  void resetAllData({bool signOutUser = false}) {
+    if (signOutUser) {
+      _isAuthenticated = false;
+      _userEmail = '';
+    }
     _userName = '';
     _selectedTrack = null;
     _isTrackLocked = false;
@@ -238,6 +279,7 @@ class AppState extends ChangeNotifier {
     _reportedQuestionIds.clear();
     _appealedLevels.clear();
     _applications.clear();
+    _notifications.clear();
     notifyListeners();
   }
 }

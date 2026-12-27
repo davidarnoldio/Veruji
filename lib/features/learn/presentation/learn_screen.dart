@@ -3,6 +3,8 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:langkah_karier/app/state/app_state.dart';
 import 'package:langkah_karier/app/theme/app_colors.dart';
 import 'package:langkah_karier/features/cv_analysis/presentation/cv_analysis_screen.dart';
+import 'package:langkah_karier/features/learn/presentation/chapter_test_screen.dart';
+import 'package:langkah_karier/features/learn/presentation/material_screen.dart';
 
 /// Pusat Pembelajaran dalam kondisi awal bersih (zero-state bila belum memilih bidang).
 class LearnScreen extends StatelessWidget {
@@ -180,40 +182,30 @@ class LearnScreen extends StatelessWidget {
                   isCompleted: i < completedCount,
                   isActive: i == completedCount,
                   isLocked: i > completedCount,
-                  onReadMaterial: () => _showMaterialDialog(
-                    context,
-                    levels[i].title,
-                    levels[i].topicSummary,
-                  ),
-                  onStartTest: onOpenLevelMap,
+                  onReadMaterial: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => MaterialScreen(
+                          appState: appState,
+                          levelNode: levels[i],
+                        ),
+                      ),
+                    );
+                  },
+                  onStartTest: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => ChapterTestScreen(
+                          appState: appState,
+                          levelNode: levels[i],
+                        ),
+                      ),
+                    );
+                  },
                 ),
               ],
             ],
           ),
-        );
-      },
-    );
-  }
-
-  Future<void> _showMaterialDialog(
-    BuildContext context,
-    String title,
-    String summary,
-  ) async {
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) {
-        return AlertDialog(
-          title: Text(title),
-          content: Text(
-            '$summary\n\nPelajari konsep inti di atas sebelum mengerjakan tes dengan nilai minimal 85.',
-          ),
-          actions: [
-            FilledButton(
-              onPressed: () => Navigator.of(dialogContext).pop(),
-              child: const Text('Selesai membaca'),
-            ),
-          ],
         );
       },
     );

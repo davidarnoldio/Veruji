@@ -1,17 +1,16 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:langkah_karier/app/state/app_state.dart';
 import 'package:langkah_karier/app/state/proposal_models.dart';
 import 'package:langkah_karier/app/theme/app_colors.dart';
-import 'package:langkah_karier/app/theme/app_typography.dart';
 import 'package:langkah_karier/core/utils/duration_formatter.dart';
 import 'package:langkah_karier/core/widgets/veruji_logo_mark.dart';
 import 'package:langkah_karier/features/cv_analysis/presentation/cv_analysis_screen.dart';
-import 'package:langkah_karier/features/home/data/home_mock_data.dart';
+import 'package:langkah_karier/features/home/presentation/daily_quest_screen.dart';
+import 'package:langkah_karier/features/home/presentation/review_h1_screen.dart';
 import 'package:langkah_karier/features/interview/presentation/interview_screen.dart';
 import 'package:langkah_karier/features/level_map/domain/level_node.dart';
+import 'package:langkah_karier/features/profile/presentation/notifications_screen.dart';
 
 /// Beranda Veruji dimulai dari kondisi nol (pengguna baru tanpa data dummy).
 class HomeScreen extends StatefulWidget {
@@ -54,24 +53,29 @@ class _HomeScreenState extends State<HomeScreen> {
                 sliver: SliverList.list(
                   children: [
                     _TopBrandBar(
-                      hasNotification: upcomingInterview != null,
+                      hasNotification: widget.appState.notifications.isNotEmpty,
                       onOpenSettings: () => _showAccessibilitySheet(context),
-                      onOpenNotifications: () =>
-                          _showNotificationsSheet(context, upcomingInterview),
+                      onOpenNotifications: () {
+                        Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) =>
+                                NotificationsScreen(appState: widget.appState),
+                          ),
+                        );
+                      },
                     ),
                     const SizedBox(height: 20),
                     if (showH1Card) ...[
                       _InterviewPrepCard(
                         application: upcomingInterview,
-                        onSkip: () =>
-                            setState(() => _dismissedH1Banner = true),
+                        onSkip: () => setState(() => _dismissedH1Banner = true),
                         onReview: () {
-                          if (track != null) {
-                            _showDailyQuestSheet(
-                              context,
-                              HomeMockData.dailyQuestFor(track),
-                            );
-                          }
+                          Navigator.of(context).push(
+                            MaterialPageRoute<void>(
+                              builder: (_) =>
+                                  ReviewH1Screen(appState: widget.appState),
+                            ),
+                          );
                         },
                       ),
                       const SizedBox(height: 22),
@@ -143,8 +147,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       const SizedBox(height: 16),
                       _HorizontalJourneyTrack(
                         completedStageCount: completedCount ~/ 2,
-                        activeStageIndex:
-                            ((currentLevel - 1) ~/ 2).clamp(0, 4),
+                        activeStageIndex: ((currentLevel - 1) ~/ 2).clamp(0, 4),
                       ),
                       const SizedBox(height: 22),
                       _ActiveModuleCard(
@@ -211,7 +214,8 @@ class _HomeScreenState extends State<HomeScreen> {
                       const SizedBox(height: 10),
                       _ActivityTile(
                         title: 'Daily Quest',
-                        subtitle: widget.appState.dailyQuestCompleted &&
+                        subtitle:
+                            widget.appState.dailyQuestCompleted &&
                                 widget.appState.lastDailyQuestDuration != null
                             ? 'Selesai · Waktu tercatat ${formatStopwatch(widget.appState.lastDailyQuestDuration!)}'
                             : 'Tanpa batas waktu · Waktu pengerjaan tetap dicatat',
@@ -221,16 +225,20 @@ class _HomeScreenState extends State<HomeScreen> {
                         highlighted: widget.appState.dailyQuestCompleted,
                         onTap: widget.appState.dailyQuestCompleted
                             ? null
-                            : () => _showDailyQuestSheet(
-                                  context,
-                                  HomeMockData.dailyQuestFor(track),
-                                ),
+                            : () {
+                                Navigator.of(context).push(
+                                  MaterialPageRoute<void>(
+                                    builder: (_) => DailyQuestScreen(
+                                      appState: widget.appState,
+                                    ),
+                                  ),
+                                );
+                              },
                       ),
                       const SizedBox(height: 10),
                       _ActivityTile(
                         title: 'Wawancara Verbal',
-                        subtitle:
-                            'Latih isi jawaban, kelancaran, kepercayaan diri, & tatap kamera',
+                        subtitle: 'Latih isi jawaban, kelancaran, kepercayaan diri, & tatap kamera',
                         actionLabel: 'Latih',
                         onTap: () {
                           Navigator.of(context).push(
@@ -239,7 +247,9 @@ class _HomeScreenState extends State<HomeScreen> {
                                 appBar: AppBar(
                                   title: const Text('Wawancara Verbal'),
                                 ),
-                                body: InterviewScreen(appState: widget.appState),
+                                body: InterviewScreen(
+                                  appState: widget.appState,
+                                ),
                               ),
                             ),
                           );
@@ -346,25 +356,6 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Future<void> _showDailyQuestSheet(
-    BuildContext context,
-    DailyQuestItem quest,
-  ) async {
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      builder: (sheetContext) {
-        return _DailyQuestSessionSheet(
-          quest: quest,
-          onComplete: (elapsed) {
-            widget.appState.completeDailyQuest(elapsed);
-            Navigator.of(sheetContext).pop();
-          },
-        );
-      },
-    );
-  }
-
   Future<void> _showAccessibilitySheet(BuildContext context) async {
     await showModalBottomSheet<void>(
       context: context,
@@ -403,78 +394,6 @@ class _HomeScreenState extends State<HomeScreen> {
       },
     );
   }
-
-  Future<void> _showNotificationsSheet(
-    BuildContext context,
-    JobApplication? upcomingInterview,
-  ) async {
-    await showModalBottomSheet<void>(
-      context: context,
-      builder: (sheetContext) {
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(20, 20, 20, 24),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'Notifikasi',
-                  style: Theme.of(context).textTheme.titleLarge,
-                ),
-                const SizedBox(height: 12),
-                if (upcomingInterview == null)
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(16),
-                    decoration: BoxDecoration(
-                      color: AppColors.surface,
-                      borderRadius: BorderRadius.circular(18),
-                    ),
-                    child: const Text(
-                      'Belum ada notifikasi. Pengingat Review H-1 akan muncul saat ada lamaran berstatus Wawancara.',
-                      style: TextStyle(
-                        fontSize: 13,
-                        color: AppColors.textSecondary,
-                      ),
-                    ),
-                  )
-                else
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(14),
-                    decoration: BoxDecoration(
-                      color: AppColors.surface,
-                      borderRadius: BorderRadius.circular(18),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'Persiapan Wawancara · ${upcomingInterview.companyName}',
-                          style: const TextStyle(
-                            fontWeight: FontWeight.w600,
-                            color: AppColors.textPrimary,
-                          ),
-                        ),
-                        const SizedBox(height: 4),
-                        Text(
-                          'Posisi ${upcomingInterview.position}. Review H-1 tersedia secara opsional.',
-                          style: const TextStyle(
-                            fontSize: 13,
-                            color: AppColors.textSecondary,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-              ],
-            ),
-          ),
-        );
-      },
-    );
-  }
 }
 
 class _FreshUserHero extends StatelessWidget {
@@ -502,9 +421,8 @@ class _FreshUserHero extends StatelessWidget {
         const SizedBox(height: 6),
         Text(
           'Mulai perjalanan\nkarier IT Anda.',
-          style: Theme.of(context).textTheme.headlineLarge?.copyWith(
-                fontSize: 30,
-              ),
+          style: Theme.of(context).textTheme.headlineLarge
+              ?.copyWith(fontSize: 30),
         ),
         const SizedBox(height: 10),
         Text(
@@ -974,147 +892,6 @@ class _ActivityTile extends StatelessWidget {
                 fontSize: 13,
                 fontWeight: FontWeight.w600,
                 color: AppColors.primary,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _DailyQuestSessionSheet extends StatefulWidget {
-  const _DailyQuestSessionSheet({
-    required this.quest,
-    required this.onComplete,
-  });
-
-  final DailyQuestItem quest;
-  final ValueChanged<Duration> onComplete;
-
-  @override
-  State<_DailyQuestSessionSheet> createState() =>
-      _DailyQuestSessionSheetState();
-}
-
-class _DailyQuestSessionSheetState extends State<_DailyQuestSessionSheet> {
-  final TextEditingController _answerController = TextEditingController();
-  Duration _elapsed = Duration.zero;
-  Timer? _timer;
-
-  @override
-  void initState() {
-    super.initState();
-    _timer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (!mounted) return;
-      setState(() {
-        _elapsed += const Duration(seconds: 1);
-      });
-    });
-  }
-
-  @override
-  void dispose() {
-    _timer?.cancel();
-    _answerController.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return SafeArea(
-      child: Padding(
-        padding: EdgeInsets.fromLTRB(
-          20,
-          20,
-          20,
-          MediaQuery.of(context).viewInsets.bottom + 24,
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Text(
-                  'Daily Quest',
-                  style: Theme.of(context).textTheme.titleLarge,
-                ),
-                const Spacer(),
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 5,
-                  ),
-                  decoration: BoxDecoration(
-                    color: AppColors.surface,
-                    borderRadius: BorderRadius.circular(999),
-                  ),
-                  child: const Text(
-                    'Tanpa batas waktu',
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: AppColors.textSecondary,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 10),
-            Row(
-              children: [
-                const Text(
-                  'Waktu pengerjaan tetap dicatat',
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    color: AppColors.textSecondary,
-                  ),
-                ),
-                const Spacer(),
-                Text(
-                  formatStopwatch(_elapsed),
-                  style: AppTypography.timer(fontSize: 13),
-                ),
-              ],
-            ),
-            const SizedBox(height: 14),
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.all(16),
-              decoration: BoxDecoration(
-                color: AppColors.surface,
-                borderRadius: BorderRadius.circular(20),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    widget.quest.title,
-                    style: Theme.of(context).textTheme.titleMedium,
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: _answerController,
-                    minLines: 3,
-                    maxLines: 5,
-                    decoration: const InputDecoration(
-                      fillColor: AppColors.background,
-                      hintText: 'Tulis jawaban ringkas Anda...',
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 16),
-            SizedBox(
-              width: double.infinity,
-              child: FilledButton(
-                onPressed: () => widget.onComplete(_elapsed),
-                style: FilledButton.styleFrom(
-                  backgroundColor: AppColors.mintSoft,
-                  foregroundColor: AppColors.textPrimary,
-                ),
-                child: const Text('Simpan & Selesaikan'),
               ),
             ),
           ],

@@ -4,7 +4,9 @@ import 'package:langkah_karier/app/state/app_state.dart';
 import 'package:langkah_karier/app/theme/app_colors.dart';
 import 'package:langkah_karier/core/widgets/veruji_logo_mark.dart';
 import 'package:langkah_karier/features/assessment/presentation/widgets/device_check_dialog.dart';
+import 'package:langkah_karier/features/auth/presentation/face_registration_screen.dart';
 import 'package:langkah_karier/features/cv_analysis/presentation/cv_analysis_screen.dart';
+import 'package:langkah_karier/features/profile/presentation/delete_account_screen.dart';
 
 /// Layar Profil dalam kondisi awal bersih (pengguna baru tanpa nama/CV/verifikasi dummy).
 class ProfileScreen extends StatelessWidget {
@@ -116,10 +118,10 @@ class ProfileScreen extends StatelessWidget {
                           : 'Belum',
                       verified: appState.faceRegistered,
                       onTap: () {
-                        appState.markFaceRegistered();
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(
-                            content: Text('Registrasi wajah dicatat aktif.'),
+                        Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) =>
+                                FaceRegistrationScreen(appState: appState),
                           ),
                         );
                       },
@@ -193,18 +195,32 @@ class ProfileScreen extends StatelessWidget {
                       color: AppColors.textPrimary,
                     ),
                   ),
+                  const Spacer(),
+                  TextButton(
+                    onPressed: appState.signOut,
+                    child: const Text(
+                      'Keluar Akun',
+                      style: TextStyle(color: AppColors.textPrimary),
+                    ),
+                  ),
                 ],
               ),
               const SizedBox(height: 12),
               SizedBox(
                 width: double.infinity,
                 child: FilledButton(
-                  onPressed: () => _confirmResetData(context),
+                  onPressed: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => DeleteAccountScreen(appState: appState),
+                      ),
+                    );
+                  },
                   style: FilledButton.styleFrom(
                     backgroundColor: AppColors.dangerSoft,
                     foregroundColor: AppColors.danger,
                   ),
-                  child: const Text('Reset Semua Data'),
+                  child: const Text('Hapus Akun dan Data'),
                 ),
               ),
             ],
@@ -236,39 +252,6 @@ class ProfileScreen extends StatelessWidget {
                 Navigator.of(dialogContext).pop();
               },
               child: const Text('Simpan'),
-            ),
-          ],
-        );
-      },
-    );
-  }
-
-  Future<void> _confirmResetData(BuildContext context) async {
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) {
-        return AlertDialog(
-          title: const Text('Reset semua data?'),
-          content: const Text(
-            'Seluruh pilihan bidang, progres level, CV, dan riwayat lamaran akan dikembalikan ke kondisi awal (0%).',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(),
-              child: const Text('Batal'),
-            ),
-            FilledButton(
-              onPressed: () {
-                appState.resetAllData();
-                Navigator.of(dialogContext).pop();
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    content: Text('Semua data telah direset ke kondisi awal.'),
-                  ),
-                );
-              },
-              style: FilledButton.styleFrom(backgroundColor: AppColors.danger),
-              child: const Text('Reset'),
             ),
           ],
         );

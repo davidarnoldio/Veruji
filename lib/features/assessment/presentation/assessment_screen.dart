@@ -9,14 +9,14 @@ import 'package:langkah_karier/features/assessment/data/question_mock_data.dart'
 import 'package:langkah_karier/features/assessment/domain/question.dart';
 import 'package:langkah_karier/features/assessment/presentation/assessment_result_screen.dart';
 import 'package:langkah_karier/features/assessment/presentation/widgets/code_completion_field.dart';
-import 'package:langkah_karier/features/assessment/presentation/widgets/proctoring_status_bar.dart';
 import 'package:langkah_karier/features/level_map/domain/level_node.dart';
+import 'package:langkah_karier/features/proctoring/cbt_face_proctoring_controller.dart';
+import 'package:langkah_karier/features/proctoring/widgets/cbt_camera_overlay.dart';
 
-/// Layar Tes polos dan minim animasi sesuai standarisasi proposal PDF Veruji:
-/// - Batas waktu (timer) per soal mengikuti tingkat kesulitan (Mudah/Sedang/Sulit)
-/// - Waktu pengerjaan tetap dicatat untuk menentukan kesulitan berikutnya
+/// Layar Tes CBT polos dan minim animasi dengan pengawasan kamera on-device presisi:
+/// - Deteksi wajah & pose kepala real-time (ML Kit) + timer anomali 3,0 detik
+/// - Batas waktu per soal mengikuti tingkat kesulitan (Mudah/Sedang/Sulit)
 /// - Deteksi pindah aplikasi (AppLifecycleState) & batas 3 peringatan -> nilai 0
-/// - Tombol Lapor soal untuk mitigasi risiko soal/penilaian AI keliru
 class AssessmentScreen extends StatefulWidget {
   const AssessmentScreen({
     super.key,
@@ -37,6 +37,7 @@ class _AssessmentScreenState extends State<AssessmentScreen>
 
   late final List<AssessmentQuestion> _questions;
   late final TextEditingController _answerController;
+  late final CbtFaceProctoringController _proctoringController;
 
   int _currentIndex = 0;
   int _violationCount = 0;
@@ -59,6 +60,10 @@ class _AssessmentScreenState extends State<AssessmentScreen>
       adaptiveDifficulty: widget.appState.adaptiveDifficulty,
     );
     _answerController = TextEditingController();
+    _proctoringController = CbtFaceProctoringController(
+      enableViolationTrigger: true,
+      onViolationTriggered: (reason) => _handleViolation(reason: reason),
+    )..initialize();
     _startQuestionTimer();
   }
 
@@ -66,6 +71,7 @@ class _AssessmentScreenState extends State<AssessmentScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _questionTimer?.cancel();
+    _proctoringController.dispose();
     _answerController.dispose();
     super.dispose();
   }
@@ -102,8 +108,9 @@ class _AssessmentScreenState extends State<AssessmentScreen>
   }
 
   Future<void> _handleViolation({required String reason}) async {
-    if (_isFinished || !mounted) return;
+    if (_isFinished || _isDialogOpen || !mounted) return;
     _violationCount += 1;
+    _proctoringController.pauseDetection();
 
     if (_violationCount < _maxViolations) {
       setState(() {});
@@ -117,7 +124,7 @@ class _AssessmentScreenState extends State<AssessmentScreen>
             title: Text('Peringatan $_violationCount dari $_maxViolations'),
             content: Text(
               '$reason\n\n'
-              'Tetap berada di aplikasi dengan kamera dan mikrofon aktif. '
+              'Tetap menghadap kamera dan berada di dalam aplikasi. '
               'Tersisa $remaining peringatan sebelum tes otomatis ditutup dengan nilai 0.',
             ),
             actions: [
@@ -130,6 +137,9 @@ class _AssessmentScreenState extends State<AssessmentScreen>
         },
       );
       _isDialogOpen = false;
+      if (!_isFinished) {
+        _proctoringController.resumeDetection();
+      }
       return;
     }
 
@@ -216,6 +226,7 @@ class _AssessmentScreenState extends State<AssessmentScreen>
     // Selesai seluruh soal pada level ini.
     _isFinished = true;
     _questionTimer?.cancel();
+    _proctoringController.pauseDetection();
     final correctCount = _records.where((r) => r.isCorrect).length;
     final score = ((correctCount / _records.length) * 100).round();
     final nextDifficulty = _computeNextDifficulty(score);
@@ -254,6 +265,7 @@ class _AssessmentScreenState extends State<AssessmentScreen>
 
   Future<bool> _confirmExit() async {
     _isDialogOpen = true;
+    _proctoringController.pauseDetection();
     final leave = await showDialog<bool>(
       context: context,
       builder: (dialogContext) {
@@ -277,6 +289,9 @@ class _AssessmentScreenState extends State<AssessmentScreen>
       },
     );
     _isDialogOpen = false;
+    if (leave != true && !_isFinished) {
+      _proctoringController.resumeDetection();
+    }
     return leave == true;
   }
 
@@ -297,9 +312,9 @@ class _AssessmentScreenState extends State<AssessmentScreen>
         }
       },
       child: Scaffold(
-        backgroundColor: AppColors.surface,
+        backgroundColor: AppColors.background,
         appBar: AppBar(
-          backgroundColor: AppColors.surface,
+          backgroundColor: AppColors.background,
           leading: IconButton(
             icon: const Icon(Icons.close),
             tooltip: 'Keluar dari tes',
@@ -322,13 +337,14 @@ class _AssessmentScreenState extends State<AssessmentScreen>
                   Icon(
                     Icons.timer_outlined,
                     size: 17,
-                    color: isLowTime ? AppColors.danger : AppColors.navy,
+                    color: isLowTime ? AppColors.danger : AppColors.textPrimary,
                   ),
                   const SizedBox(width: 6),
                   Text(
                     formatStopwatch(_remainingTime),
                     style: AppTypography.timer(
-                      color: isLowTime ? AppColors.danger : AppColors.navy,
+                      color:
+                          isLowTime ? AppColors.danger : AppColors.textPrimary,
                     ),
                   ),
                 ],
@@ -339,12 +355,13 @@ class _AssessmentScreenState extends State<AssessmentScreen>
         body: SafeArea(
           child: Column(
             children: [
-              ProctoringStatusBar(
+              CbtLiveProctoringMonitor(
+                controller: _proctoringController,
                 violationCount: _violationCount,
                 maxViolations: _maxViolations,
                 onSimulateViolation: () => _handleViolation(
                   reason:
-                      'Gerakan kepala/mata melebihi 3 detik atau terdeteksi suara mencurigakan.',
+                      'Gerakan kepala/mata melebihi 3 detik atau terdeteksi anomali kamera.',
                 ),
               ),
               Expanded(
@@ -361,7 +378,7 @@ class _AssessmentScreenState extends State<AssessmentScreen>
                               style: Theme.of(context)
                                   .textTheme
                                   .labelMedium
-                                  ?.copyWith(color: AppColors.blue),
+                                  ?.copyWith(color: AppColors.primary),
                             ),
                           ),
                           TextButton(
@@ -403,7 +420,7 @@ class _AssessmentScreenState extends State<AssessmentScreen>
                           minLines: 5,
                           maxLines: 9,
                           decoration: const InputDecoration(
-                            hintText: 'Tulis jawaban esai dengan bahasamu sendiri',
+                            hintText: 'Tulis jawaban esai Anda...',
                             alignLabelWithHint: true,
                           ),
                         ),
@@ -438,7 +455,7 @@ class _AssessmentScreenState extends State<AssessmentScreen>
               Container(
                 padding: const EdgeInsets.fromLTRB(20, 12, 20, 16),
                 decoration: const BoxDecoration(
-                  color: AppColors.surface,
+                  color: AppColors.background,
                   border: Border(top: BorderSide(color: AppColors.border)),
                 ),
                 child: SizedBox(
@@ -446,7 +463,7 @@ class _AssessmentScreenState extends State<AssessmentScreen>
                   child: FilledButton(
                     onPressed: () => _submitCurrentAnswer(),
                     child: Text(
-                      isLastQuestion ? 'Kirim jawaban' : 'Simpan & soal berikutnya',
+                      isLastQuestion ? 'Kirim Jawaban' : 'Simpan & Soal Berikutnya',
                     ),
                   ),
                 ),
