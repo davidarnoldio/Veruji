@@ -2,13 +2,16 @@ import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:langkah_karier/app/state/app_state.dart';
 import 'package:langkah_karier/app/theme/app_colors.dart';
+import 'package:langkah_karier/app/theme/app_typography.dart';
 import 'package:langkah_karier/core/widgets/veruji_logo_mark.dart';
+import 'package:langkah_karier/core/widgets/veruji_stitch_widgets.dart';
 import 'package:langkah_karier/features/assessment/presentation/widgets/device_check_dialog.dart';
 import 'package:langkah_karier/features/auth/presentation/face_registration_screen.dart';
 import 'package:langkah_karier/features/cv_analysis/presentation/cv_analysis_screen.dart';
 import 'package:langkah_karier/features/profile/presentation/delete_account_screen.dart';
 
-/// Layar Profil dalam kondisi awal bersih (pengguna baru tanpa nama/CV/verifikasi dummy).
+/// Layar Profil sesuai desain editorial Stitch (`06_profil`),
+/// dimulai dari kondisi awal bersih (tanpa data dummy).
 class ProfileScreen extends StatelessWidget {
   const ProfileScreen({
     super.key,
@@ -32,27 +35,28 @@ class ProfileScreen extends StatelessWidget {
         return SafeArea(
           bottom: false,
           child: ListView(
-            padding: const EdgeInsets.fromLTRB(20, 20, 20, 28),
+            padding: const EdgeInsets.fromLTRB(24, 20, 24, 120),
             children: [
               InkWell(
                 onTap: () => _showEditNameDialog(context),
-                borderRadius: BorderRadius.circular(18),
+                borderRadius: BorderRadius.circular(12),
                 child: Row(
                   children: [
                     Container(
                       width: 60,
                       height: 60,
-                      decoration: const BoxDecoration(
-                        color: AppColors.surface,
+                      decoration: BoxDecoration(
+                        color: AppColors.surfaceSubtle,
                         shape: BoxShape.circle,
+                        border: Border.all(color: AppColors.border),
                       ),
                       alignment: Alignment.center,
                       child: Text(
                         initial,
-                        style: GoogleFonts.plusJakartaSans(
+                        style: GoogleFonts.bricolageGrotesque(
                           fontSize: 22,
-                          fontWeight: FontWeight.w700,
-                          color: AppColors.primary,
+                          fontWeight: FontWeight.w600,
+                          color: AppColors.primaryInk,
                         ),
                       ),
                     ),
@@ -66,23 +70,9 @@ class ProfileScreen extends StatelessWidget {
                             style: Theme.of(context).textTheme.headlineMedium,
                           ),
                           const SizedBox(height: 6),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 4,
-                            ),
-                            decoration: BoxDecoration(
-                              color: AppColors.surface,
-                              borderRadius: BorderRadius.circular(999),
-                            ),
-                            child: Text(
-                              track?.fullName ?? 'Belum memilih bidang',
-                              style: const TextStyle(
-                                fontSize: 12.5,
-                                fontWeight: FontWeight.w500,
-                                color: AppColors.textPrimary,
-                              ),
-                            ),
+                          VerujiStatusPill(
+                            label: track?.fullName ?? 'Belum memilih bidang',
+                            isPositive: track != null,
                           ),
                         ],
                       ),
@@ -95,7 +85,7 @@ class ProfileScreen extends StatelessWidget {
                   ],
                 ),
               ),
-              const SizedBox(height: 26),
+              const SizedBox(height: 30),
               Text(
                 'Verifikasi Akun dan Perangkat',
                 style: Theme.of(context).textTheme.titleLarge,
@@ -105,7 +95,8 @@ class ProfileScreen extends StatelessWidget {
                 padding: const EdgeInsets.all(16),
                 decoration: BoxDecoration(
                   color: AppColors.surface,
-                  borderRadius: BorderRadius.circular(22),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: AppColors.border),
                 ),
                 child: Column(
                   children: [
@@ -147,61 +138,69 @@ class ProfileScreen extends StatelessWidget {
                   ],
                 ),
               ),
-              const SizedBox(height: 26),
+              const SizedBox(height: 30),
               Text(
                 'CV dan Bidang Belajar',
                 style: Theme.of(context).textTheme.titleLarge,
               ),
-              const SizedBox(height: 8),
-              _ProfileActionRow(
-                title: 'Unggah CV & Analisis Karier',
-                subtitle: appState.uploadedCvName != null
-                    ? 'Terakhir diunggah: ${appState.uploadedCvName}'
-                    : 'Belum ada CV diunggah',
-                onTap: () {
-                  Navigator.of(context).push(
-                    MaterialPageRoute<void>(
-                      builder: (_) => CvAnalysisScreen(appState: appState),
+              const SizedBox(height: 12),
+              Container(
+                decoration: const BoxDecoration(
+                  border: Border(
+                    top: BorderSide(color: AppColors.border),
+                    bottom: BorderSide(color: AppColors.border),
+                  ),
+                ),
+                child: Column(
+                  children: [
+                    _ProfileActionRow(
+                      title: 'Perbarui CV & Analisis Ulang',
+                      subtitle: appState.uploadedCvName != null
+                          ? 'Terakhir diunggah: ${appState.uploadedCvName}'
+                          : 'Belum ada CV diunggah',
+                      onTap: () {
+                        Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) =>
+                                CvAnalysisScreen(appState: appState),
+                          ),
+                        );
+                      },
                     ),
-                  );
-                },
-              ),
-              const Divider(),
-              SwitchListTile.adaptive(
-                contentPadding: const EdgeInsets.symmetric(vertical: 4),
-                title: Text(
-                  'Kurangi gerakan',
-                  style: Theme.of(context).textTheme.titleSmall,
+                    const Divider(),
+                    SwitchListTile.adaptive(
+                      contentPadding: const EdgeInsets.symmetric(vertical: 6),
+                      title: Text(
+                        'Kurangi gerakan',
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                      subtitle: Text(
+                        'Matikan animasi jalur level dan transisi layar',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                      value: appState.reduceMotion,
+                      activeTrackColor: AppColors.primary,
+                      onChanged: appState.setReduceMotion,
+                    ),
+                  ],
                 ),
-                subtitle: Text(
-                  'Matikan animasi jalur level dan transisi layar',
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
-                value: appState.reduceMotion,
-                activeTrackColor: AppColors.primary,
-                onChanged: appState.setReduceMotion,
               ),
-              const SizedBox(height: 24),
+              const SizedBox(height: 28),
               Row(
                 children: [
-                  const VerujiLogoMark(size: 26),
-                  const SizedBox(width: 8),
+                  const VerujiLogoMark(size: 22, showContainer: false),
+                  const SizedBox(width: 6),
                   Text(
                     'VERUJI',
-                    style: GoogleFonts.plusJakartaSans(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: 0.8,
-                      color: AppColors.textPrimary,
-                    ),
+                    style: AppTypography.brandWordmark(fontSize: 15),
                   ),
                   const Spacer(),
                   TextButton(
                     onPressed: appState.signOut,
-                    child: const Text(
-                      'Keluar Akun',
-                      style: TextStyle(color: AppColors.textPrimary),
+                    style: TextButton.styleFrom(
+                      foregroundColor: AppColors.textPrimary,
                     ),
+                    child: const Text('Keluar Akun'),
                   ),
                 ],
               ),
@@ -218,7 +217,15 @@ class ProfileScreen extends StatelessWidget {
                   },
                   style: FilledButton.styleFrom(
                     backgroundColor: AppColors.dangerSoft,
-                    foregroundColor: AppColors.danger,
+                    foregroundColor: AppColors.onDangerContainer,
+                  ).copyWith(
+                    backgroundBuilder: (context, states, child) => DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: AppColors.dangerSoft,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: child,
+                    ),
                   ),
                   child: const Text('Hapus Akun dan Data'),
                 ),
@@ -281,35 +288,25 @@ class _VerificationRow extends StatelessWidget {
   Widget build(BuildContext context) {
     return InkWell(
       onTap: onTap,
-      borderRadius: BorderRadius.circular(12),
+      borderRadius: BorderRadius.circular(10),
       child: Row(
         children: [
-          Icon(icon, size: 20, color: AppColors.primary),
+          Icon(icon, size: 20, color: AppColors.primaryInk),
           const SizedBox(width: 12),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(title, style: Theme.of(context).textTheme.titleSmall),
+                Text(title, style: Theme.of(context).textTheme.titleMedium),
                 const SizedBox(height: 2),
                 Text(subtitle, style: Theme.of(context).textTheme.bodySmall),
               ],
             ),
           ),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-            decoration: BoxDecoration(
-              color: verified ? AppColors.mintSoft : AppColors.background,
-              borderRadius: BorderRadius.circular(999),
-            ),
-            child: Text(
-              badge,
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: verified ? AppColors.primary : AppColors.textSecondary,
-              ),
-            ),
+          const SizedBox(width: 8),
+          VerujiStatusPill(
+            label: badge,
+            isPositive: verified,
           ),
         ],
       ),
@@ -333,14 +330,14 @@ class _ProfileActionRow extends StatelessWidget {
     return InkWell(
       onTap: onTap,
       child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 14),
+        padding: const EdgeInsets.symmetric(vertical: 16),
         child: Row(
           children: [
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(title, style: Theme.of(context).textTheme.titleSmall),
+                  Text(title, style: Theme.of(context).textTheme.titleMedium),
                   const SizedBox(height: 2),
                   Text(subtitle, style: Theme.of(context).textTheme.bodySmall),
                 ],
@@ -348,6 +345,7 @@ class _ProfileActionRow extends StatelessWidget {
             ),
             const Icon(
               Icons.chevron_right_rounded,
+              size: 20,
               color: AppColors.textSecondary,
             ),
           ],

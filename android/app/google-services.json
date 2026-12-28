@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "1066034671346",
+    "project_id": "veruji-gdgoc-app",
+    "storage_bucket": "veruji-gdgoc-app.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:1066034671346:android:5cd262e4f97d40916a2a6b",
+        "android_client_info": {
+          "package_name": "com.langkahkarier.langkah_karier"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAuPDLOhdrBEdcfb7r5wcJY_rgv2YD6Tz0"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

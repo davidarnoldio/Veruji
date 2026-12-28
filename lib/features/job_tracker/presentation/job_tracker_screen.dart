@@ -1,8 +1,11 @@
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:langkah_karier/app/state/app_state.dart';
 import 'package:langkah_karier/app/state/proposal_models.dart';
 import 'package:langkah_karier/app/theme/app_colors.dart';
+import 'package:langkah_karier/core/widgets/veruji_stitch_widgets.dart';
 import 'package:langkah_karier/features/level_map/domain/level_node.dart';
+import 'package:skeletonizer/skeletonizer.dart';
 
 /// Layar Lowongan dan Lamaran bersih tanpa lowongan atau riwayat dummy.
 class JobTrackerScreen extends StatefulWidget {
@@ -25,6 +28,61 @@ class _JobTrackerScreenState extends State<JobTrackerScreen> {
   final TextEditingController _companyController = TextEditingController();
   final TextEditingController _positionController = TextEditingController();
   final TextEditingController _reqController = TextEditingController();
+  bool _isScanningJobPhoto = false;
+  String? _scannedFileName;
+  List<String> _scannedKeyRequirements = const <String>[];
+  CareerTrack? _scannedTrack;
+
+  Future<void> _pickAndScanJobPhoto() async {
+    if (_isScanningJobPhoto) return;
+    try {
+      final picked = await FilePicker.pickFile(
+        dialogTitle: 'Pilih Foto / Screenshot Lowongan',
+        type: FileType.image,
+      );
+      if (picked == null) return;
+      final bytes = await picked.readAsBytes();
+      if (bytes.isEmpty) return;
+
+      setState(() {
+        _isScanningJobPhoto = true;
+        _scannedFileName = picked.name;
+      });
+
+      final ext = (picked.extension ?? 'jpg').toLowerCase();
+      final mime = ext == 'png'
+          ? 'image/png'
+          : ext == 'webp'
+              ? 'image/webp'
+              : 'image/jpeg';
+
+      final scanned =
+          await widget.appState.aiRepository.scanJobRequirementImage(
+        fileName: picked.name,
+        mimeType: mime,
+        bytes: bytes,
+        fallbackTrack: widget.appState.selectedTrack ?? CareerTrack.frontend,
+      );
+
+      if (!mounted) return;
+      setState(() {
+        _isScanningJobPhoto = false;
+        _companyController.text = scanned.companyName;
+        _positionController.text = scanned.position;
+        _reqController.text = scanned.requirementsSummary;
+        _scannedKeyRequirements = scanned.keyRequirements;
+        _scannedTrack = scanned.track;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _isScanningJobPhoto = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Gagal membaca foto lowongan. Coba pilih gambar lain.'),
+        ),
+      );
+    }
+  }
 
   @override
   void dispose() {
@@ -93,13 +151,14 @@ class _JobTrackerScreenState extends State<JobTrackerScreen> {
   Widget _buildRecommendationsTab(BuildContext context) {
     final track = widget.appState.selectedTrack;
     return ListView(
-      padding: const EdgeInsets.fromLTRB(20, 22, 20, 28),
+      padding: const EdgeInsets.fromLTRB(24, 22, 24, 116),
       children: [
         Container(
           padding: const EdgeInsets.all(20),
           decoration: BoxDecoration(
             color: AppColors.surface,
-            borderRadius: BorderRadius.circular(22),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: AppColors.border),
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -114,7 +173,7 @@ class _JobTrackerScreenState extends State<JobTrackerScreen> {
               Text(
                 track == null
                     ? 'Tentukan bidang karier terlebih dahulu atau masukkan lowongan temuanmu secara manual.'
-                    : 'Rekomendasi otomatis akan muncul setelah backend lowongan terhubung. Sementara ini, kamu bisa menambahkan lowongan targetmu sendiri.',
+                    : 'Belum ada rekomendasi lowongan yang cocok saat ini. Kamu dapat menambahkan lowongan targetmu secara manual di tab Tambah Manual.',
                 style: Theme.of(context).textTheme.bodySmall,
               ),
               const SizedBox(height: 16),
@@ -134,18 +193,114 @@ class _JobTrackerScreenState extends State<JobTrackerScreen> {
 
   Widget _buildAddManualTab(BuildContext context) {
     return ListView(
-      padding: const EdgeInsets.fromLTRB(20, 18, 20, 28),
+      padding: const EdgeInsets.fromLTRB(24, 18, 24, 116),
       children: [
         Text(
-          'Masukkan lowongan temuan sendiri',
+          'Scan foto lowongan atau isi manual',
           style: Theme.of(context).textTheme.titleLarge,
         ),
         const SizedBox(height: 6),
         Text(
-          'Catat lowongan yang ingin kamu tuju agar tetap terlacak dan tes kompetensi dapat menyesuaikan syaratnya.',
+          'Unggah screenshot lowongan perusahaan yang ingin kamu lamar agar AI mengekstrak syaratnya — soal Tes Kompetensi dan 5 soal Wawancara Verbal otomatis menyesuaikan requirement tersebut.',
           style: Theme.of(context).textTheme.bodyMedium,
         ),
         const SizedBox(height: 16),
+        Container(
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: AppColors.surface,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: AppColors.border),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Icon(
+                    Icons.document_scanner_outlined,
+                    size: 20,
+                    color: AppColors.primaryInk,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'AI Scan Foto Job Requirements',
+                      style: Theme.of(context).textTheme.titleSmall,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              Text(
+                _scannedFileName != null
+                    ? 'Terpindai: $_scannedFileName'
+                    : 'Format JPG, PNG, atau WEBP (screenshot lowongan)',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              const SizedBox(height: 12),
+              VerujiGradientButton(
+                label: _isScanningJobPhoto
+                    ? 'Memindai Job Requirements...'
+                    : 'Unggah Foto Lowongan (AI Scan)',
+                icon: _isScanningJobPhoto
+                    ? Icons.hourglass_top_rounded
+                    : Icons.add_photo_alternate_outlined,
+                onPressed: _isScanningJobPhoto ? null : _pickAndScanJobPhoto,
+              ),
+              if (_isScanningJobPhoto) ...[
+                const SizedBox(height: 12),
+                const Skeletonizer(
+                  enabled: true,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('Memindai nama perusahaan dan posisi lowongan...'),
+                      SizedBox(height: 6),
+                      Text('Mengekstrak daftar syarat teknis utama dari foto...'),
+                    ],
+                  ),
+                ),
+              ] else if (_scannedKeyRequirements.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Text(
+                  'Syarat Terdeteksi dari Foto:',
+                  style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                        color: AppColors.primaryInk,
+                        fontWeight: FontWeight.w600,
+                      ),
+                ),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: _scannedKeyRequirements
+                      .map(
+                        (item) => Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: AppColors.softGreen,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Text(
+                            item,
+                            style: Theme.of(context)
+                                .textTheme
+                                .labelSmall
+                                ?.copyWith(color: AppColors.textPrimary),
+                          ),
+                        ),
+                      )
+                      .toList(),
+                ),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 18),
         TextField(
           controller: _companyController,
           decoration: const InputDecoration(hintText: 'Nama perusahaan'),
@@ -161,7 +316,7 @@ class _JobTrackerScreenState extends State<JobTrackerScreen> {
           minLines: 3,
           maxLines: 5,
           decoration: const InputDecoration(
-            hintText: 'Syarat lowongan atau ringkasan tangkapan layar...',
+            hintText: 'Job requirements hasil scan AI (bisa diedit manual)...',
           ),
         ),
         const SizedBox(height: 18),
@@ -186,22 +341,31 @@ class _JobTrackerScreenState extends State<JobTrackerScreen> {
                   id: 'custom_${DateTime.now().millisecondsSinceEpoch}',
                   companyName: company,
                   position: position,
-                  track: widget.appState.selectedTrack ?? CareerTrack.frontend,
+                  track: _scannedTrack ??
+                      widget.appState.selectedTrack ??
+                      CareerTrack.frontend,
                   appliedAtLabel: 'Hari ini',
                   status: ApplicationStatus.waiting,
                   requirementsSummary: _reqController.text.trim().isEmpty
                       ? 'Lowongan temuan pengguna.'
                       : _reqController.text.trim(),
-                  isFromAiRecommendation: false,
+                  isFromAiRecommendation: _scannedFileName != null,
                 ),
               );
               _companyController.clear();
               _positionController.clear();
               _reqController.clear();
-              setState(() => _subTab = 2);
+              setState(() {
+                _scannedFileName = null;
+                _scannedKeyRequirements = const <String>[];
+                _scannedTrack = null;
+                _subTab = 2;
+              });
               ScaffoldMessenger.of(context).showSnackBar(
                 const SnackBar(
-                  content: Text('Lowongan disimpan ke Riwayat Lamaran.'),
+                  content: Text(
+                    'Lowongan & job requirements disimpan. Soal tes & wawancara kini menyesuaikan syarat ini.',
+                  ),
                 ),
               );
             },

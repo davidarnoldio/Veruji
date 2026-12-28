@@ -37,6 +37,13 @@ dependencies:
   google_fonts: ^9.0.0
   camera: ^0.12.2
   google_mlkit_face_detection: ^1.0.3
+  http: ^1.7.0
+  file_picker: ^13.6.3
+  skeletonizer: ^3.0.0
+  firebase_core: ^3.13.0
+  firebase_auth: ^5.5.2
+  cloud_firestore: ^5.6.6
+  speech_to_text: ^7.0.0
 
 dev_dependencies:
   flutter_test:
@@ -56,18 +63,20 @@ dev_dependencies:
 # The following section is specific to Flutter packages.
 flutter:
   uses-material-design: true
+  assets:
+    - assets/images/veruji_logo.png
 
 flutter_launcher_icons:
   android: true
   ios: true
   image_path: "assets/icon/veruji_icon.png"
-  adaptive_icon_background: "#F2F3EE"
+  adaptive_icon_background: "#FAFAF7"
   adaptive_icon_foreground: "assets/icon/veruji_icon_foreground.png"
   web:
     generate: true
     image_path: "assets/icon/veruji_icon.png"
-    background_color: "#F2F3EE"
-    theme_color: "#556B4E"
+    background_color: "#FAFAF7"
+    theme_color: "#A9BF52"
   windows:
     generate: true
     image_path: "assets/icon/veruji_icon.png"

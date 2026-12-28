@@ -82,6 +82,16 @@ class _DeleteAccountScreenState extends State<DeleteAccountScreen> {
                   style: FilledButton.styleFrom(
                     backgroundColor: AppColors.danger,
                     foregroundColor: Colors.white,
+                  ).copyWith(
+                    backgroundBuilder: (context, states, child) => DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: states.contains(WidgetState.disabled)
+                            ? AppColors.disabled
+                            : AppColors.danger,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: child,
+                    ),
                   ),
                   child: const Text('Hapus Akun Permanen'),
                 ),

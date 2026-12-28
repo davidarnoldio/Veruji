@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:langkah_karier/features/level_map/domain/level_node.dart';
 
-/// Model rekomendasi hasil analisis CV atau tes minat & bakat.
+/// Model rekomendasi hasil analisis CV atau tes minat & bakat secara mendalam.
 class CareerRecommendation {
   const CareerRecommendation({
     required this.sourceLabel,
@@ -9,6 +9,13 @@ class CareerRecommendation {
     required this.alternativeTrack,
     required this.summary,
     required this.detectedSkills,
+    this.educationSummary,
+    this.experienceSummary,
+    this.detectedFieldSummary,
+    this.primaryMatchPercent = 86,
+    this.alternativeMatchPercent = 72,
+    this.strengths = const <String>[],
+    this.improvementAreas = const <String>[],
   });
 
   final String sourceLabel;
@@ -16,6 +23,13 @@ class CareerRecommendation {
   final CareerTrack alternativeTrack;
   final String summary;
   final List<String> detectedSkills;
+  final String? educationSummary;
+  final String? experienceSummary;
+  final String? detectedFieldSummary;
+  final int primaryMatchPercent;
+  final int alternativeMatchPercent;
+  final List<String> strengths;
+  final List<String> improvementAreas;
 }
 
 /// Status lamaran di Pelacak Lamaran sesuai proposal Veruji.

@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:langkah_karier/app/state/app_state.dart';
 import 'package:langkah_karier/app/theme/app_colors.dart';
@@ -37,7 +39,9 @@ class _CompetencyPrepScreenState extends State<CompetencyPrepScreen> {
   void initState() {
     super.initState();
     _tabIndex = widget.initialTab;
-    _proctoringController = CbtFaceProctoringController()..initialize();
+    _proctoringController = CbtFaceProctoringController(
+      registeredProfile: widget.appState.registeredFaceProfile,
+    )..initialize();
     _fallbackTimer = Timer(const Duration(milliseconds: 900), () {
       if (!mounted) return;
       setState(() => _fallbackCheckDone = true);
@@ -52,8 +56,11 @@ class _CompetencyPrepScreenState extends State<CompetencyPrepScreen> {
     super.dispose();
   }
 
-  void _proceed() {
+  Future<void> _proceed() async {
     widget.appState.markDeviceVerified();
+    // Lepas kamera persiapan terlebih dahulu agar kamera ujian tidak bentrok (Camera2 busy).
+    await _proctoringController.releaseCamera();
+    if (!mounted) return;
     if (_tabIndex == 0) {
       Navigator.of(context).pushReplacement(
         MaterialPageRoute<void>(
@@ -83,9 +90,11 @@ class _CompetencyPrepScreenState extends State<CompetencyPrepScreen> {
       builder: (context, _) {
         final isLive = _proctoringController.isCameraReady;
         final telemetry = _proctoringController.telemetry;
+        final isMobile = kIsWeb || Platform.isAndroid || Platform.isIOS;
         final faceReady = isLive
             ? telemetry.isReadyForTest
-            : (_fallbackCheckDone &&
+            : (!isMobile &&
+                _fallbackCheckDone &&
                 _proctoringController.status == CbtCameraStatus.unavailable);
 
         return Scaffold(
@@ -159,8 +168,10 @@ class _CompetencyPrepScreenState extends State<CompetencyPrepScreen> {
                                   ? 'Stream kamera CBT aktif'
                                   : (_proctoringController.statusMessage ??
                                       'Memeriksa kamera...'),
-                              badge: isLive ? 'Siap' : 'Simulasi',
-                              ready: isLive || _fallbackCheckDone,
+                              badge: isLive
+                                  ? 'Siap'
+                                  : (isMobile ? 'Belum aktif' : 'Siap'),
+                              ready: isLive || (!isMobile && _fallbackCheckDone),
                             ),
                             const Padding(
                               padding: EdgeInsets.symmetric(vertical: 12),
@@ -197,12 +208,31 @@ class _CompetencyPrepScreenState extends State<CompetencyPrepScreen> {
                 ),
                 Padding(
                   padding: const EdgeInsets.fromLTRB(20, 8, 20, 18),
-                  child: SizedBox(
-                    width: double.infinity,
-                    child: FilledButton(
-                      onPressed: faceReady ? _proceed : null,
-                      child: const Text('Lanjut'),
-                    ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (!isLive &&
+                          isMobile &&
+                          _proctoringController.status ==
+                              CbtCameraStatus.unavailable) ...[
+                        SizedBox(
+                          width: double.infinity,
+                          child: OutlinedButton(
+                            onPressed: () =>
+                                _proctoringController.initialize(),
+                            child: const Text('Coba Aktifkan Kamera'),
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                      ],
+                      SizedBox(
+                        width: double.infinity,
+                        child: FilledButton(
+                          onPressed: faceReady ? _proceed : null,
+                          child: const Text('Lanjut'),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ],

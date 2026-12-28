@@ -22,6 +22,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
   final TextEditingController _emailController = TextEditingController();
   final TextEditingController _passwordController = TextEditingController();
   bool _privacyAccepted = false;
+  bool _isSubmitting = false;
   String? _error;
 
   @override
@@ -32,7 +33,8 @@ class _RegisterScreenState extends State<RegisterScreen> {
     super.dispose();
   }
 
-  void _continueToFaceRegistration() {
+  Future<void> _continueToFaceRegistration() async {
+    if (_isSubmitting) return;
     final name = _nameController.text.trim();
     final email = _emailController.text.trim();
     final password = _passwordController.text;
@@ -57,6 +59,26 @@ class _RegisterScreenState extends State<RegisterScreen> {
       return;
     }
 
+    setState(() {
+      _isSubmitting = true;
+      _error = null;
+    });
+
+    final authError = await widget.appState.registerWithFirebase(
+      name: name,
+      email: email,
+      password: password,
+    );
+    if (!mounted) return;
+    if (authError != null) {
+      setState(() {
+        _isSubmitting = false;
+        _error = authError;
+      });
+      return;
+    }
+
+    setState(() => _isSubmitting = false);
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => FaceRegistrationScreen(
@@ -155,8 +177,12 @@ class _RegisterScreenState extends State<RegisterScreen> {
             SizedBox(
               width: double.infinity,
               child: FilledButton(
-                onPressed: _continueToFaceRegistration,
-                child: const Text('Lanjut Registrasi Wajah'),
+                onPressed: _isSubmitting ? null : _continueToFaceRegistration,
+                child: Text(
+                  _isSubmitting
+                      ? 'Mendaftarkan akun...'
+                      : 'Lanjut Registrasi Wajah',
+                ),
               ),
             ),
             const SizedBox(height: 14),

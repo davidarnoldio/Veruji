@@ -1,11 +1,31 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:langkah_karier/app/state/proposal_models.dart';
+import 'package:langkah_karier/core/services/veruji_firebase_service.dart';
+import 'package:langkah_karier/features/assessment/data/ai_assessment_repository.dart';
 import 'package:langkah_karier/features/assessment/domain/question.dart';
 import 'package:langkah_karier/features/level_map/data/level_mock_data.dart';
 import 'package:langkah_karier/features/level_map/domain/level_node.dart';
+import 'package:langkah_karier/features/proctoring/face_profile_storage.dart';
 
-/// State utama Veruji dimulai dari kondisi nol (pengguna baru tanpa data dummy).
+/// State utama Veruji dimulai dari kondisi nol dan tersinkronisasi ke Cloud Firestore.
 class AppState extends ChangeNotifier {
+  AppState({
+    AiAssessmentRepository? aiRepository,
+    FaceProfileStorage? faceStorage,
+    VerujiFirebaseService? firebaseService,
+  })  : aiRepository = aiRepository ?? AiAssessmentRepository(),
+        _faceStorage = faceStorage ?? const FaceProfileStorage(),
+        _firebase = firebaseService ?? VerujiFirebaseService() {
+    loadPersistedFaceProfile();
+    unawaited(_restoreFirebaseSession());
+  }
+
+  final AiAssessmentRepository aiRepository;
+  final FaceProfileStorage _faceStorage;
+  final VerujiFirebaseService _firebase;
+
   bool _isAuthenticated = false;
   String _userName = '';
   String _userEmail = '';
@@ -19,6 +39,7 @@ class AppState extends ChangeNotifier {
   int? _justUnlockedLevel;
 
   bool _faceRegistered = false;
+  RegisteredFaceProfile? _registeredFaceProfile;
   bool _deviceVerified = false;
   String? _uploadedCvName;
 
@@ -46,6 +67,7 @@ class AppState extends ChangeNotifier {
   int get recentUnlockRevision => _recentUnlockRevision;
   int? get justUnlockedLevel => _justUnlockedLevel;
   bool get faceRegistered => _faceRegistered;
+  RegisteredFaceProfile? get registeredFaceProfile => _registeredFaceProfile;
   bool get deviceVerified => _deviceVerified;
   String? get uploadedCvName => _uploadedCvName;
   QuestionDifficulty get adaptiveDifficulty => _adaptiveDifficulty;
@@ -98,6 +120,191 @@ class AppState extends ChangeNotifier {
     }).toList(growable: false);
   }
 
+  Future<void> _restoreFirebaseSession() async {
+    if (!_firebase.isReady) return;
+    final user = _firebase.currentUser;
+    if (user == null) return;
+    _isAuthenticated = true;
+    _userEmail = user.email ?? _userEmail;
+    if ((user.displayName ?? '').isNotEmpty) {
+      _userName = user.displayName!;
+    }
+    notifyListeners();
+    await _hydrateFromFirestore(user.uid);
+  }
+
+  /// Masuk melalui Firebase Auth (jika aktif) lalu memuat data dari Cloud Firestore.
+  Future<String?> signInWithFirebase({
+    required String email,
+    required String password,
+  }) async {
+    if (_firebase.isReady) {
+      final error = await _firebase.signInWithEmail(
+        email: email,
+        password: password,
+      );
+      if (error != null) return error;
+    }
+    signIn(email: email, name: _firebase.currentUser?.displayName);
+    final uid = _firebase.currentUid;
+    if (uid != null) {
+      await _hydrateFromFirestore(uid);
+      _syncToFirestore();
+    }
+    return null;
+  }
+
+  /// Mendaftar akun baru di Firebase Auth lalu menyinkronkan profil awal ke Cloud Firestore.
+  Future<String?> registerWithFirebase({
+    required String name,
+    required String email,
+    required String password,
+  }) async {
+    if (_firebase.isReady) {
+      final error = await _firebase.registerWithEmail(
+        name: name,
+        email: email,
+        password: password,
+      );
+      if (error != null) return error;
+    }
+    signIn(email: email, name: name);
+    _syncToFirestore();
+    return null;
+  }
+
+  Future<String?> sendPasswordResetFirebase(String email) {
+    return _firebase.sendPasswordResetEmail(email);
+  }
+
+  Future<void> _hydrateFromFirestore(String uid) async {
+    final data = await _firebase.fetchUserDocument(uid);
+    if (data != null) {
+      if (data['userName'] is String && (data['userName'] as String).isNotEmpty) {
+        _userName = data['userName'] as String;
+      }
+      if (data['userEmail'] is String &&
+          (data['userEmail'] as String).isNotEmpty) {
+        _userEmail = data['userEmail'] as String;
+      }
+      final trackRaw = data['selectedTrack'] as String?;
+      if (trackRaw != null) {
+        _selectedTrack = CareerTrack.values.where((t) => t.name == trackRaw).firstOrNull;
+      }
+      if (data['isTrackLocked'] is bool) {
+        _isTrackLocked = data['isTrackLocked'] as bool;
+      }
+      if (data['unlockedLevel'] is int) {
+        _unlockedLevel = (data['unlockedLevel'] as int).clamp(1, 10);
+      }
+      if (data['reduceMotion'] is bool) {
+        _reduceMotion = data['reduceMotion'] as bool;
+      }
+      if (data['dailyQuestCompleted'] is bool) {
+        _dailyQuestCompleted = data['dailyQuestCompleted'] as bool;
+      }
+      if (data['lastDailyQuestDurationSec'] is int) {
+        _lastDailyQuestDuration =
+            Duration(seconds: data['lastDailyQuestDurationSec'] as int);
+      }
+      if (data['faceRegistered'] is bool) {
+        _faceRegistered = data['faceRegistered'] as bool;
+      }
+      if (data['deviceVerified'] is bool) {
+        _deviceVerified = data['deviceVerified'] as bool;
+      }
+      if (data['uploadedCvName'] is String) {
+        _uploadedCvName = data['uploadedCvName'] as String;
+      }
+      if (data['registeredFaceProfile'] is Map<String, dynamic>) {
+        _registeredFaceProfile = RegisteredFaceProfile.fromJson(
+          data['registeredFaceProfile'] as Map<String, dynamic>,
+        );
+        _faceRegistered = true;
+      }
+      if (data['bestScores'] is Map) {
+        _bestScores.clear();
+        (data['bestScores'] as Map).forEach((k, v) {
+          final lvl = int.tryParse(k.toString());
+          if (lvl != null && v is num) {
+            _bestScores[lvl] = v.toInt();
+          }
+        });
+      }
+      if (data['retrainTopics'] is List) {
+        _retrainTopics
+          ..clear()
+          ..addAll((data['retrainTopics'] as List).map((e) => e.toString()));
+      }
+      if (data['notifications'] is List) {
+        _notifications
+          ..clear()
+          ..addAll((data['notifications'] as List).map((e) => e.toString()));
+      }
+    }
+
+    final rawApps = await _firebase.fetchApplications(uid);
+    if (rawApps.isNotEmpty) {
+      _applications.clear();
+      for (final raw in rawApps) {
+        final track = CareerTrack.values
+                .where((t) => t.name == raw['track'])
+                .firstOrNull ??
+            CareerTrack.frontend;
+        final status = ApplicationStatus.values
+                .where((s) => s.name == raw['status'])
+                .firstOrNull ??
+            ApplicationStatus.waiting;
+        _applications.add(
+          JobApplication(
+            id: (raw['id'] as String?) ??
+                'app_${DateTime.now().millisecondsSinceEpoch}',
+            companyName: (raw['companyName'] as String?) ?? '',
+            position: (raw['position'] as String?) ?? '',
+            track: track,
+            status: status,
+            appliedAtLabel: (raw['appliedAtLabel'] as String?) ?? 'Tersimpan',
+            requirementsSummary: (raw['requirementsSummary'] as String?) ?? '',
+          ),
+        );
+      }
+    }
+    notifyListeners();
+  }
+
+  void _syncToFirestore() {
+    final uid = _firebase.currentUid;
+    if (uid == null) return;
+    final payload = <String, dynamic>{
+      'userName': _userName,
+      'userEmail': _userEmail,
+      'selectedTrack': _selectedTrack?.name,
+      'isTrackLocked': _isTrackLocked,
+      'unlockedLevel': _unlockedLevel,
+      'reduceMotion': _reduceMotion,
+      'dailyQuestCompleted': _dailyQuestCompleted,
+      'lastDailyQuestDurationSec': _lastDailyQuestDuration?.inSeconds,
+      'faceRegistered': _faceRegistered,
+      'deviceVerified': _deviceVerified,
+      'uploadedCvName': _uploadedCvName,
+      'adaptiveDifficulty': _adaptiveDifficulty.name,
+      'bestScores': _bestScores.map((k, v) => MapEntry('$k', v)),
+      'retrainTopics': _retrainTopics,
+      'reportedQuestionIds': _reportedQuestionIds,
+      'appealedLevels': _appealedLevels,
+      'notifications': _notifications.take(30).toList(),
+      'registeredFaceProfile': _registeredFaceProfile == null
+          ? null
+          : {
+              'ownerEmail': _registeredFaceProfile!.ownerEmail,
+              'registeredAt':
+                  _registeredFaceProfile!.registeredAt.toIso8601String(),
+              'signature': _registeredFaceProfile!.signature.toJson(),
+            },
+    };
+    unawaited(_firebase.saveUserDocument(uid, payload));
+  }
+
   void signIn({required String email, String? name}) {
     _isAuthenticated = true;
     _userEmail = email.trim();
@@ -107,16 +314,48 @@ class AppState extends ChangeNotifier {
       _userName = _userEmail.split('@').first;
     }
     notifyListeners();
+    _syncToFirestore();
   }
 
   void signOut() {
     _isAuthenticated = false;
+    unawaited(_firebase.signOut());
     notifyListeners();
   }
 
   void setUserName(String name) {
     _userName = name.trim();
     notifyListeners();
+    _syncToFirestore();
+  }
+
+  Future<void> loadPersistedFaceProfile() async {
+    final stored = await _faceStorage.load();
+    if (stored != null) {
+      _registeredFaceProfile = stored;
+      _faceRegistered = true;
+      notifyListeners();
+    }
+  }
+
+  Future<void> saveRegisteredFaceProfile({
+    required String ownerEmail,
+    required FaceBiometricSignature signature,
+    String? tempPhotoPath,
+  }) async {
+    final saved = await _faceStorage.save(
+      ownerEmail: ownerEmail,
+      signature: signature,
+      tempPhotoPath: tempPhotoPath,
+    );
+    _registeredFaceProfile = saved;
+    _faceRegistered = true;
+    _notifications.insert(
+      0,
+      'Registrasi wajah & biometrik tersimpan permanen di perangkat ini.',
+    );
+    notifyListeners();
+    _syncToFirestore();
   }
 
   void markFaceRegistered() {
@@ -142,6 +381,7 @@ class AppState extends ChangeNotifier {
     _dailyQuestCompleted = false;
     _lastDailyQuestDuration = null;
     notifyListeners();
+    _syncToFirestore();
     return true;
   }
 
@@ -154,47 +394,78 @@ class AppState extends ChangeNotifier {
       _uploadedCvName = cvFileName.trim();
     }
     notifyListeners();
+    _syncToFirestore();
   }
 
   void lockTrackForAssessment() {
     if (_isTrackLocked) return;
     _isTrackLocked = true;
     notifyListeners();
+    _syncToFirestore();
   }
 
   void setReduceMotion(bool value) {
     if (_reduceMotion == value) return;
     _reduceMotion = value;
     notifyListeners();
+    _syncToFirestore();
   }
 
   void completeDailyQuest(Duration elapsed) {
     _dailyQuestCompleted = true;
     _lastDailyQuestDuration = elapsed;
     notifyListeners();
+    _syncToFirestore();
   }
 
   void saveInterviewEvaluation(InterviewEvaluation evaluation) {
     _latestInterview = evaluation;
     notifyListeners();
+    _syncToFirestore();
   }
 
   void addApplication(JobApplication application) {
     _applications.insert(0, application);
+    final uid = _firebase.currentUid;
+    if (uid != null) {
+      unawaited(
+        _firebase.saveApplication(uid, application.id, {
+          'companyName': application.companyName,
+          'position': application.position,
+          'track': application.track.name,
+          'status': application.status.name,
+          'requirementsSummary': application.requirementsSummary,
+        }),
+      );
+    }
     notifyListeners();
   }
 
   void updateApplicationStatus(String id, ApplicationStatus status) {
     final index = _applications.indexWhere((item) => item.id == id);
     if (index == -1) return;
-    _applications[index] = _applications[index].copyWith(status: status);
+    final updated = _applications[index].copyWith(status: status);
+    _applications[index] = updated;
     if (status == ApplicationStatus.interview) {
       _notifications.insert(
         0,
-        'Jadwal wawancara aktif untuk ${_applications[index].position} di ${_applications[index].companyName}. Review H-1 tersedia.',
+        'Jadwal wawancara aktif untuk ${updated.position} di ${updated.companyName}. Review H-1 tersedia.',
+      );
+    }
+    final uid = _firebase.currentUid;
+    if (uid != null) {
+      unawaited(
+        _firebase.saveApplication(uid, updated.id, {
+          'companyName': updated.companyName,
+          'position': updated.position,
+          'track': updated.track.name,
+          'status': updated.status.name,
+          'requirementsSummary': updated.requirementsSummary,
+        }),
       );
     }
     notifyListeners();
+    _syncToFirestore();
   }
 
   void reportQuestion(String questionId) {
@@ -252,10 +523,15 @@ class AppState extends ChangeNotifier {
     }
 
     notifyListeners();
+    _syncToFirestore();
   }
 
   /// Menghapus akun dan seluruh data pengguna kembali ke kondisi nol.
   void resetAllData({bool signOutUser = false}) {
+    final uid = _firebase.currentUid;
+    if (uid != null) {
+      unawaited(_firebase.deleteUserDataAndAccount(uid));
+    }
     if (signOutUser) {
       _isAuthenticated = false;
       _userEmail = '';
@@ -269,6 +545,8 @@ class AppState extends ChangeNotifier {
     _recentUnlockRevision = 0;
     _justUnlockedLevel = null;
     _faceRegistered = false;
+    _registeredFaceProfile = null;
+    _faceStorage.clear();
     _deviceVerified = false;
     _uploadedCvName = null;
     _adaptiveDifficulty = QuestionDifficulty.medium;

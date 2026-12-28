@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:langkah_karier/app/state/app_state.dart';
 import 'package:langkah_karier/app/theme/app_colors.dart';
-import 'package:langkah_karier/features/assessment/data/question_mock_data.dart';
+import 'package:langkah_karier/core/widgets/veruji_skeletons.dart';
+import 'package:langkah_karier/features/assessment/data/ai_assessment_repository.dart';
 import 'package:langkah_karier/features/assessment/domain/question.dart';
 import 'package:langkah_karier/features/assessment/presentation/widgets/code_completion_field.dart';
+import 'package:langkah_karier/features/learn/data/module_material_data.dart';
 import 'package:langkah_karier/features/level_map/domain/level_node.dart';
 
 /// Layar penuh Tes Bab (`tes_bab.png`) & Hasil Bab (`hasil_bab.png`).
@@ -22,7 +24,8 @@ class ChapterTestScreen extends StatefulWidget {
 }
 
 class _ChapterTestScreenState extends State<ChapterTestScreen> {
-  late final List<AssessmentQuestion> _questions;
+  GeneratedAssessmentSession? _session;
+  bool _isLoading = true;
   final TextEditingController _controller = TextEditingController();
   int _index = 0;
   int _correctCount = 0;
@@ -31,11 +34,31 @@ class _ChapterTestScreenState extends State<ChapterTestScreen> {
   @override
   void initState() {
     super.initState();
-    _questions = QuestionMockData.questionsFor(
-      track: widget.appState.selectedTrack ?? CareerTrack.frontend,
+    _loadQuestions();
+  }
+
+  Future<void> _loadQuestions() async {
+    final track = widget.appState.selectedTrack ?? CareerTrack.frontend;
+    final materialContext = ModuleMaterialData.materialFor(
+      track: track,
       level: widget.levelNode.level,
+      fallbackTitle: widget.levelNode.title,
+      fallbackSummary: widget.levelNode.topicSummary,
+    ).toAiContext();
+
+    final session = await widget.appState.aiRepository.generateSession(
+      track: track,
+      level: widget.levelNode.level,
+      mode: 'tes_bab',
       adaptiveDifficulty: widget.appState.adaptiveDifficulty,
+      retrainTopics: widget.appState.retrainTopics,
+      moduleMaterialContext: materialContext,
     );
+    if (!mounted) return;
+    setState(() {
+      _session = session;
+      _isLoading = false;
+    });
   }
 
   @override
@@ -45,13 +68,16 @@ class _ChapterTestScreenState extends State<ChapterTestScreen> {
   }
 
   void _submit() {
+    final questions = _session?.questions;
+    if (questions == null || questions.isEmpty) return;
+
     final text = _controller.text.trim();
     if (text.isEmpty) {
       setState(() => _error = 'Tulis jawabanmu terlebih dahulu.');
       return;
     }
 
-    final q = _questions[_index];
+    final q = questions[_index];
     final matched = q.expectedKeywords.any(
       (k) => text.toLowerCase().contains(k.toLowerCase()),
     );
@@ -59,7 +85,7 @@ class _ChapterTestScreenState extends State<ChapterTestScreen> {
       _correctCount += 1;
     }
 
-    if (_index < _questions.length - 1) {
+    if (_index < questions.length - 1) {
       setState(() {
         _index += 1;
         _error = null;
@@ -68,7 +94,7 @@ class _ChapterTestScreenState extends State<ChapterTestScreen> {
       return;
     }
 
-    final score = ((_correctCount / _questions.length) * 100).round();
+    final score = ((_correctCount / questions.length) * 100).round();
     Navigator.of(context).pushReplacement(
       MaterialPageRoute<void>(
         builder: (_) => ChapterResultScreen(
@@ -81,14 +107,23 @@ class _ChapterTestScreenState extends State<ChapterTestScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final question = _questions[_index];
-    final isLast = _index == _questions.length - 1;
+    if (_isLoading || _session == null) {
+      return Scaffold(
+        backgroundColor: AppColors.background,
+        appBar: AppBar(title: Text('Tes Bab ${widget.levelNode.level}')),
+        body: const SafeArea(child: AssessmentQuestionSkeleton()),
+      );
+    }
+
+    final questions = _session!.questions;
+    final question = questions[_index];
+    final isLast = _index == questions.length - 1;
 
     return Scaffold(
       backgroundColor: AppColors.background,
       appBar: AppBar(
         title: Text(
-          'Tes Bab ${widget.levelNode.level} · ${_index + 1}/${_questions.length}',
+          'Tes Bab ${widget.levelNode.level} · ${_index + 1}/${questions.length}',
         ),
       ),
       body: SafeArea(

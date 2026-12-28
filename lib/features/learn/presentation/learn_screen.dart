@@ -27,7 +27,7 @@ class LearnScreen extends StatelessWidget {
           return SafeArea(
             bottom: false,
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(20, 24, 20, 28),
+              padding: const EdgeInsets.fromLTRB(24, 24, 24, 116),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
@@ -75,7 +75,7 @@ class LearnScreen extends StatelessWidget {
         return SafeArea(
           bottom: false,
           child: ListView(
-            padding: const EdgeInsets.fromLTRB(20, 18, 20, 28),
+            padding: const EdgeInsets.fromLTRB(24, 18, 24, 116),
             children: [
               Row(
                 children: [
@@ -111,7 +111,8 @@ class LearnScreen extends StatelessWidget {
                       height: 5,
                       margin: EdgeInsets.only(right: i == 4 ? 0 : 6),
                       decoration: BoxDecoration(
-                        color: filled ? AppColors.primary : AppColors.border,
+                        gradient: filled ? AppColors.primaryGradient : null,
+                        color: filled ? null : AppColors.border,
                         borderRadius: BorderRadius.circular(999),
                       ),
                     ),
@@ -161,7 +162,7 @@ class LearnScreen extends StatelessWidget {
                   const SizedBox(width: 12),
                   Text(
                     '${((completedCount / 10) * 100).round()}%',
-                    style: GoogleFonts.plusJakartaSans(
+                    style: GoogleFonts.bricolageGrotesque(
                       fontSize: 22,
                       fontWeight: FontWeight.w500,
                       color: AppColors.primary,

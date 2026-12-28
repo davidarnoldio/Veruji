@@ -5,18 +5,20 @@ import 'package:langkah_karier/app/state/app_state.dart';
 import 'package:langkah_karier/app/theme/app_colors.dart';
 import 'package:langkah_karier/app/theme/app_typography.dart';
 import 'package:langkah_karier/core/utils/duration_formatter.dart';
-import 'package:langkah_karier/features/assessment/data/question_mock_data.dart';
+import 'package:langkah_karier/core/widgets/veruji_skeletons.dart';
+import 'package:langkah_karier/features/assessment/data/ai_assessment_repository.dart';
 import 'package:langkah_karier/features/assessment/domain/question.dart';
 import 'package:langkah_karier/features/assessment/presentation/assessment_result_screen.dart';
 import 'package:langkah_karier/features/assessment/presentation/widgets/code_completion_field.dart';
+import 'package:langkah_karier/features/learn/data/module_material_data.dart';
 import 'package:langkah_karier/features/level_map/domain/level_node.dart';
 import 'package:langkah_karier/features/proctoring/cbt_face_proctoring_controller.dart';
 import 'package:langkah_karier/features/proctoring/widgets/cbt_camera_overlay.dart';
 
-/// Layar Tes CBT polos dan minim animasi dengan pengawasan kamera on-device presisi:
+/// Layar Tes CBT polos dan minim animasi:
+/// - Soal dibuat & dinilai secara adaptif oleh backend Gemini API (fallback lokal jika offline)
 /// - Deteksi wajah & pose kepala real-time (ML Kit) + timer anomali 3,0 detik
 /// - Batas waktu per soal mengikuti tingkat kesulitan (Mudah/Sedang/Sulit)
-/// - Deteksi pindah aplikasi (AppLifecycleState) & batas 3 peringatan -> nilai 0
 class AssessmentScreen extends StatefulWidget {
   const AssessmentScreen({
     super.key,
@@ -35,18 +37,24 @@ class _AssessmentScreenState extends State<AssessmentScreen>
     with WidgetsBindingObserver {
   static const int _maxViolations = 3;
 
-  late final List<AssessmentQuestion> _questions;
+  GeneratedAssessmentSession? _session;
+  bool _isLoadingQuestions = true;
+  bool _isGrading = false;
+
   late final TextEditingController _answerController;
   late final CbtFaceProctoringController _proctoringController;
 
   int _currentIndex = 0;
   int _violationCount = 0;
+  bool _hasReceivedObstructionAlert = false;
   bool _isDialogOpen = false;
   bool _isFinished = false;
   Duration _remainingTime = Duration.zero;
   Duration _elapsedTime = Duration.zero;
   Timer? _questionTimer;
   String? _validationError;
+  double? _initialScreenWidth;
+  double? _initialScreenHeight;
 
   final List<QuestionAnswerRecord> _records = <QuestionAnswerRecord>[];
 
@@ -54,16 +62,44 @@ class _AssessmentScreenState extends State<AssessmentScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _questions = QuestionMockData.questionsFor(
-      track: widget.appState.selectedTrack ?? CareerTrack.frontend,
-      level: widget.levelNode.level,
-      adaptiveDifficulty: widget.appState.adaptiveDifficulty,
-    );
     _answerController = TextEditingController();
     _proctoringController = CbtFaceProctoringController(
       enableViolationTrigger: true,
+      registeredProfile: widget.appState.registeredFaceProfile,
       onViolationTriggered: (reason) => _handleViolation(reason: reason),
+      onCameraObstructedTriggered: _handleCameraObstructed,
     )..initialize();
+    _loadQuestions();
+  }
+
+  Future<void> _loadQuestions() async {
+    final targetJob = widget.appState.applications.isNotEmpty
+        ? widget.appState.applications.first.requirementsSummary
+        : null;
+
+    final track = widget.appState.selectedTrack ?? CareerTrack.frontend;
+    final materialContext = ModuleMaterialData.materialFor(
+      track: track,
+      level: widget.levelNode.level,
+      fallbackTitle: widget.levelNode.title,
+      fallbackSummary: widget.levelNode.topicSummary,
+    ).toAiContext();
+
+    final session = await widget.appState.aiRepository.generateSession(
+      track: track,
+      level: widget.levelNode.level,
+      mode: 'tes_kompeten',
+      adaptiveDifficulty: widget.appState.adaptiveDifficulty,
+      retrainTopics: widget.appState.retrainTopics,
+      targetJobRequirements: targetJob,
+      moduleMaterialContext: materialContext,
+    );
+
+    if (!mounted) return;
+    setState(() {
+      _session = session;
+      _isLoadingQuestions = false;
+    });
     _startQuestionTimer();
   }
 
@@ -78,7 +114,7 @@ class _AssessmentScreenState extends State<AssessmentScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (_isFinished || _isDialogOpen) return;
+    if (_isFinished || _isDialogOpen || _isLoadingQuestions) return;
     if (state == AppLifecycleState.paused) {
       _handleViolation(
         reason: 'Kamu terdeteksi keluar dari aplikasi saat tes berlangsung.',
@@ -86,9 +122,34 @@ class _AssessmentScreenState extends State<AssessmentScreen>
     }
   }
 
+  @override
+  void didChangeMetrics() {
+    super.didChangeMetrics();
+    if (_isFinished || _isDialogOpen || _isLoadingQuestions) return;
+    final views = WidgetsBinding.instance.platformDispatcher.views;
+    if (views.isEmpty) return;
+    final view = views.first;
+    final logicalSize = view.physicalSize / view.devicePixelRatio;
+    _initialScreenWidth ??= logicalSize.width;
+    _initialScreenHeight ??= logicalSize.height;
+
+    final widthShrunk = logicalSize.width < _initialScreenWidth! * 0.78;
+    // Abaikan penyusutan karena keyboard (viewInsets.bottom); cek tinggi penuh layar.
+    final heightShrunk = logicalSize.height < _initialScreenHeight! * 0.78;
+    if (widthShrunk || heightShrunk) {
+      _handleViolation(
+        reason:
+            'Mode split-screen / layar terbagi terdeteksi saat ujian berlangsung.',
+      );
+    }
+  }
+
   void _startQuestionTimer() {
+    final questions = _session?.questions;
+    if (questions == null || questions.isEmpty) return;
+
     _questionTimer?.cancel();
-    final limitSeconds = _questions[_currentIndex].timeLimitSeconds;
+    final limitSeconds = questions[_currentIndex].timeLimitSeconds;
     _remainingTime = Duration(seconds: limitSeconds);
     _elapsedTime = Duration.zero;
 
@@ -105,6 +166,83 @@ class _AssessmentScreenState extends State<AssessmentScreen>
         _elapsedTime += const Duration(seconds: 1);
       });
     });
+  }
+
+  /// Penanganan khusus kamera terhalang:
+  /// - Deteksi pertama: tampilkan notifikasi alert mendesak agar segera membuka penghalang.
+  /// - Jika masih terhalang / terulang: langsung hentikan ujian & gagalkan otomatis (nilai 0).
+  Future<void> _handleCameraObstructed() async {
+    if (_isFinished || _isDialogOpen || !mounted) return;
+    _proctoringController.pauseDetection();
+
+    if (!_hasReceivedObstructionAlert) {
+      _hasReceivedObstructionAlert = true;
+      _violationCount += 1;
+      setState(() {});
+      _isDialogOpen = true;
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (dialogContext) {
+          return AlertDialog(
+            title: const Row(
+              children: [
+                Icon(
+                  Icons.videocam_off_rounded,
+                  color: AppColors.danger,
+                  size: 22,
+                ),
+                SizedBox(width: 8),
+                Expanded(child: Text('Kamera Terhalang!')),
+              ],
+            ),
+            content: const Text(
+              'Lensa kamera terdeteksi tertutup atau terlalu gelap.\n\n'
+              'Segera buka penghalang kamera sekarang. Jika kamera masih terhalang, ujian otomatis dihentikan dan dinyatakan GAGAL (nilai 0).',
+            ),
+            actions: [
+              FilledButton(
+                onPressed: () => Navigator.of(dialogContext).pop(),
+                child: const Text('Saya Sudah Membuka Kamera'),
+              ),
+            ],
+          );
+        },
+      );
+      _isDialogOpen = false;
+      if (!_isFinished) {
+        _proctoringController.resumeDetection();
+      }
+      return;
+    }
+
+    // Masih terhalang -> otomatis gagal langsung (nilai 0)
+    await _terminateExamFailed();
+  }
+
+  Future<void> _terminateExamFailed() async {
+    _isFinished = true;
+    _questionTimer?.cancel();
+    await _proctoringController.releaseCamera();
+    final terminatedResult = AssessmentResult(
+      level: widget.levelNode.level,
+      score: 0,
+      passed: false,
+      terminatedByViolation: true,
+      records: List<QuestionAnswerRecord>.unmodifiable(_records),
+      nextRecommendedDifficulty: widget.appState.adaptiveDifficulty,
+    );
+    widget.appState.recordAssessmentResult(terminatedResult);
+
+    if (!mounted) return;
+    await Navigator.of(context).pushReplacement(
+      MaterialPageRoute<void>(
+        builder: (_) => AssessmentResultScreen(
+          appState: widget.appState,
+          result: terminatedResult,
+        ),
+      ),
+    );
   }
 
   Future<void> _handleViolation({required String reason}) async {
@@ -143,43 +281,14 @@ class _AssessmentScreenState extends State<AssessmentScreen>
       return;
     }
 
-    // Setelah 3 peringatan: tes otomatis ditutup dengan nilai 0.
-    _isFinished = true;
-    _questionTimer?.cancel();
-    final terminatedResult = AssessmentResult(
-      level: widget.levelNode.level,
-      score: 0,
-      passed: false,
-      terminatedByViolation: true,
-      records: List<QuestionAnswerRecord>.unmodifiable(_records),
-      nextRecommendedDifficulty: widget.appState.adaptiveDifficulty,
-    );
-    widget.appState.recordAssessmentResult(terminatedResult);
-
-    if (!mounted) return;
-    await Navigator.of(context).pushReplacement(
-      MaterialPageRoute<void>(
-        builder: (_) => AssessmentResultScreen(
-          appState: widget.appState,
-          result: terminatedResult,
-        ),
-      ),
-    );
-  }
-
-  QuestionDifficulty _computeNextDifficulty(int score) {
-    final slowOrTimeoutCount =
-        _records.where((r) => r.isSlow || r.timedOut).length;
-    if (score >= 90 && slowOrTimeoutCount == 0) {
-      return QuestionDifficulty.hard;
-    }
-    if (score >= 70) {
-      return QuestionDifficulty.medium;
-    }
-    return QuestionDifficulty.easy;
+    await _terminateExamFailed();
   }
 
   Future<void> _submitCurrentAnswer({bool timedOut = false}) async {
+    final session = _session;
+    if (session == null || _isGrading) return;
+    final questions = session.questions;
+
     final answer = _answerController.text.trim();
     if (!timedOut && answer.isEmpty) {
       setState(() {
@@ -188,7 +297,7 @@ class _AssessmentScreenState extends State<AssessmentScreen>
       return;
     }
 
-    final question = _questions[_currentIndex];
+    final question = questions[_currentIndex];
     final normalized = answer.toLowerCase();
     final matchedKeyword = answer.isNotEmpty &&
         question.expectedKeywords.any(
@@ -213,7 +322,7 @@ class _AssessmentScreenState extends State<AssessmentScreen>
       ),
     );
 
-    if (_currentIndex < _questions.length - 1) {
+    if (_currentIndex < questions.length - 1) {
       setState(() {
         _currentIndex += 1;
         _validationError = null;
@@ -223,21 +332,15 @@ class _AssessmentScreenState extends State<AssessmentScreen>
       return;
     }
 
-    // Selesai seluruh soal pada level ini.
     _isFinished = true;
     _questionTimer?.cancel();
     _proctoringController.pauseDetection();
-    final correctCount = _records.where((r) => r.isCorrect).length;
-    final score = ((correctCount / _records.length) * 100).round();
-    final nextDifficulty = _computeNextDifficulty(score);
+    setState(() => _isGrading = true);
 
-    final result = AssessmentResult(
-      level: widget.levelNode.level,
-      score: score,
-      passed: score >= LevelNode.passingScore,
-      terminatedByViolation: false,
+    final result = await widget.appState.aiRepository.gradeSession(
+      session: session,
       records: List<QuestionAnswerRecord>.unmodifiable(_records),
-      nextRecommendedDifficulty: nextDifficulty,
+      level: widget.levelNode.level,
     );
 
     widget.appState.recordAssessmentResult(result);
@@ -255,6 +358,7 @@ class _AssessmentScreenState extends State<AssessmentScreen>
 
   Future<void> _reportCurrentQuestion(AssessmentQuestion question) async {
     widget.appState.reportQuestion(question.id);
+    unawaited(widget.appState.aiRepository.reportQuestion(question.id));
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(
@@ -297,8 +401,17 @@ class _AssessmentScreenState extends State<AssessmentScreen>
 
   @override
   Widget build(BuildContext context) {
-    final question = _questions[_currentIndex];
-    final isLastQuestion = _currentIndex == _questions.length - 1;
+    if (_isLoadingQuestions || _session == null) {
+      return Scaffold(
+        backgroundColor: AppColors.background,
+        appBar: AppBar(title: Text('Level ${widget.levelNode.level}')),
+        body: const SafeArea(child: AssessmentQuestionSkeleton()),
+      );
+    }
+
+    final questions = _session!.questions;
+    final question = questions[_currentIndex];
+    final isLastQuestion = _currentIndex == questions.length - 1;
     final isReported = widget.appState.isQuestionReported(question.id);
     final isLowTime = _remainingTime.inSeconds <= 15;
 
@@ -326,7 +439,7 @@ class _AssessmentScreenState extends State<AssessmentScreen>
             },
           ),
           title: Text(
-            'Level ${widget.levelNode.level} · Soal ${_currentIndex + 1}/${_questions.length}',
+            'Level ${widget.levelNode.level} · Soal ${_currentIndex + 1}/${questions.length}',
             style: Theme.of(context).textTheme.titleMedium,
           ),
           actions: [
@@ -442,8 +555,8 @@ class _AssessmentScreenState extends State<AssessmentScreen>
                       ),
                       const SizedBox(height: 6),
                       Text(
-                        'Batas waktu ${question.timeLimitSeconds} detik (${question.difficulty.label}). '
-                        'Jawaban & waktu menentukan tingkat kesulitan berikutnya.',
+                        'Batas waktu ${question.timeLimitSeconds} detik (${question.difficulty.label}) · '
+                        'Soal adaptif aktif.',
                         style: Theme.of(context).textTheme.bodySmall?.copyWith(
                               color: AppColors.textMuted,
                             ),
@@ -461,9 +574,13 @@ class _AssessmentScreenState extends State<AssessmentScreen>
                 child: SizedBox(
                   width: double.infinity,
                   child: FilledButton(
-                    onPressed: () => _submitCurrentAnswer(),
+                    onPressed: _isGrading ? null : () => _submitCurrentAnswer(),
                     child: Text(
-                      isLastQuestion ? 'Kirim Jawaban' : 'Simpan & Soal Berikutnya',
+                      _isGrading
+                          ? 'Menilai jawaban...'
+                          : (isLastQuestion
+                              ? 'Kirim Jawaban'
+                              : 'Simpan & Soal Berikutnya'),
                     ),
                   ),
                 ),

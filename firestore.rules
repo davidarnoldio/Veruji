@@ -1,0 +1,316 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — Veruji Flutter App
+// ===============================================================
+//
+// Strict per-user isolation anchored to Firebase Auth `request.auth.uid`.
+//
+// Collection: users
+// Document ID: {userId} (must equal request.auth.uid)
+// Fields (all validated when present; extraneous fields are rejected):
+//   - userName: string (0..120 chars)
+//   - userEmail: string (empty or valid email, 0..254 chars)
+//   - selectedTrack: string | null ('frontend' | 'backend' | 'mobile' | 'uiux')
+//   - isTrackLocked: bool
+//   - unlockedLevel: int (1..10)
+//   - reduceMotion: bool
+//   - dailyQuestCompleted: bool
+//   - lastDailyQuestDurationSec: int | null (0..86400)
+//   - faceRegistered: bool
+//   - deviceVerified: bool
+//   - uploadedCvName: string | null (0..255 chars)
+//   - adaptiveDifficulty: string ('easy' | 'medium' | 'hard')
+//   - bestScores: map (max 20 entries, level -> score)
+//   - retrainTopics: list (max 100 items)
+//   - reportedQuestionIds: list (max 500 items)
+//   - appealedLevels: list (max 50 items)
+//   - notifications: list (max 200 items)
+//   - latestRecommendation: map | null (strict keys & bounds)
+//   - latestInterview: map | null (strict keys & 0..100 score bounds)
+//   - registeredFaceProfile: map | null (ownerEmail, registeredAt, signature[5 numbers], optional photoPath)
+//   - updatedAt: timestamp | ISO-8601 string
+//
+// Subcollection: users/{userId}/applications
+// Document ID: {appId}
+// Fields:
+//   - id: string (optional, 1..128 chars, immutable once set)
+//   - companyName: string (required, 1..150 chars)
+//   - position: string (required, 1..150 chars)
+//   - track: string (required, 'frontend' | 'backend' | 'mobile' | 'uiux')
+//   - status: string (required, 'waiting' | 'interview' | 'rejected' | 'accepted')
+//   - requirementsSummary: string (required, 0..2000 chars)
+//   - appliedAtLabel: string (optional, 0..100 chars)
+//   - isFromAiRecommendation: bool (optional)
+//   - createdAt: timestamp | ISO-8601 string (optional on legacy, immutable once set)
+//   - updatedAt: timestamp | ISO-8601 string (optional)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() <= 254 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidDateString(dateStr) {
+      return dateStr is string &&
+        dateStr.size() <= 64 &&
+        dateStr.matches("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}.*Z?$");
+    }
+
+    function isValidTimestampOrDateString(val) {
+      return val is timestamp || isValidDateString(val);
+    }
+
+    function isValidTrack(track) {
+      return track is string &&
+        track in ['frontend', 'backend', 'mobile', 'uiux'];
+    }
+
+    function isValidDifficulty(diff) {
+      return diff is string &&
+        diff in ['easy', 'medium', 'hard'];
+    }
+
+    function isValidApplicationStatus(status) {
+      return status is string &&
+        status in ['waiting', 'interview', 'rejected', 'accepted'];
+    }
+
+    function isValidList(listVal, maxSize) {
+      return listVal is list && listVal.size() <= maxSize;
+    }
+
+    function isScoreInRange(val) {
+      return val is int && val >= 0 && val <= 100;
+    }
+
+    // ===============================================================
+    // Nested Object Validators
+    // ===============================================================
+
+    function isValidCareerRecommendation(rec) {
+      return rec is map &&
+        rec.keys().hasOnly([
+          'sourceLabel',
+          'primaryTrack',
+          'alternativeTrack',
+          'summary',
+          'detectedSkills'
+        ]) &&
+        (!('sourceLabel' in rec) || (rec.sourceLabel is string && rec.sourceLabel.size() <= 100)) &&
+        (!('primaryTrack' in rec) || isValidTrack(rec.primaryTrack)) &&
+        (!('alternativeTrack' in rec) || isValidTrack(rec.alternativeTrack)) &&
+        (!('summary' in rec) || (rec.summary is string && rec.summary.size() <= 2000)) &&
+        (!('detectedSkills' in rec) || isValidList(rec.detectedSkills, 50));
+    }
+
+    function isValidInterviewEvaluation(evalData) {
+      return evalData is map &&
+        evalData.keys().hasOnly([
+          'question',
+          'transcript',
+          'contentScore',
+          'fluencyScore',
+          'confidenceScore',
+          'cameraFocusScore',
+          'feedback'
+        ]) &&
+        (!('question' in evalData) || (evalData.question is string && evalData.question.size() <= 1000)) &&
+        (!('transcript' in evalData) || (evalData.transcript is string && evalData.transcript.size() <= 10000)) &&
+        (!('contentScore' in evalData) || isScoreInRange(evalData.contentScore)) &&
+        (!('fluencyScore' in evalData) || isScoreInRange(evalData.fluencyScore)) &&
+        (!('confidenceScore' in evalData) || isScoreInRange(evalData.confidenceScore)) &&
+        (!('cameraFocusScore' in evalData) || isScoreInRange(evalData.cameraFocusScore)) &&
+        (!('feedback' in evalData) || (evalData.feedback is string && evalData.feedback.size() <= 3000));
+    }
+
+    function isValidFaceSignature(sig) {
+      return sig is map &&
+        sig.keys().hasOnly([
+          'eyeDistToFaceWidth',
+          'noseToEyesRatio',
+          'mouthWidthToEyeDist',
+          'faceAspectRatio',
+          'mouthToNoseRatio'
+        ]) &&
+        sig.keys().hasAll([
+          'eyeDistToFaceWidth',
+          'noseToEyesRatio',
+          'mouthWidthToEyeDist',
+          'faceAspectRatio',
+          'mouthToNoseRatio'
+        ]) &&
+        sig.eyeDistToFaceWidth is number &&
+        sig.noseToEyesRatio is number &&
+        sig.mouthWidthToEyeDist is number &&
+        sig.faceAspectRatio is number &&
+        sig.mouthToNoseRatio is number;
+    }
+
+    function isValidFaceProfile(profile) {
+      return profile is map &&
+        profile.keys().hasOnly([
+          'ownerEmail',
+          'registeredAt',
+          'signature',
+          'photoPath'
+        ]) &&
+        profile.keys().hasAll([
+          'ownerEmail',
+          'registeredAt',
+          'signature'
+        ]) &&
+        (profile.ownerEmail == '' || isValidEmail(profile.ownerEmail)) &&
+        isValidTimestampOrDateString(profile.registeredAt) &&
+        isValidFaceSignature(profile.signature) &&
+        (!('photoPath' in profile) || profile.photoPath == null ||
+          (profile.photoPath is string && profile.photoPath.size() <= 500));
+    }
+
+    // ===============================================================
+    // Domain Validators (Called in BOTH create and update)
+    // ===============================================================
+
+    function isValidUser(data) {
+      return data.keys().size() > 0 &&
+        hasOnlyAllowedFields([
+          'userName',
+          'userEmail',
+          'selectedTrack',
+          'isTrackLocked',
+          'unlockedLevel',
+          'reduceMotion',
+          'dailyQuestCompleted',
+          'lastDailyQuestDurationSec',
+          'faceRegistered',
+          'deviceVerified',
+          'uploadedCvName',
+          'adaptiveDifficulty',
+          'bestScores',
+          'retrainTopics',
+          'reportedQuestionIds',
+          'appealedLevels',
+          'notifications',
+          'latestRecommendation',
+          'latestInterview',
+          'registeredFaceProfile',
+          'updatedAt'
+        ]) &&
+        (!('userName' in data) || (data.userName is string && data.userName.size() <= 120)) &&
+        (!('userEmail' in data) || data.userEmail == '' || isValidEmail(data.userEmail)) &&
+        (!('selectedTrack' in data) || data.selectedTrack == null || isValidTrack(data.selectedTrack)) &&
+        (!('isTrackLocked' in data) || data.isTrackLocked is bool) &&
+        (!('unlockedLevel' in data) || (data.unlockedLevel is int && data.unlockedLevel >= 1 && data.unlockedLevel <= 10)) &&
+        (!('reduceMotion' in data) || data.reduceMotion is bool) &&
+        (!('dailyQuestCompleted' in data) || data.dailyQuestCompleted is bool) &&
+        (!('lastDailyQuestDurationSec' in data) || data.lastDailyQuestDurationSec == null ||
+          (data.lastDailyQuestDurationSec is int && data.lastDailyQuestDurationSec >= 0 && data.lastDailyQuestDurationSec <= 86400)) &&
+        (!('faceRegistered' in data) || data.faceRegistered is bool) &&
+        (!('deviceVerified' in data) || data.deviceVerified is bool) &&
+        (!('uploadedCvName' in data) || data.uploadedCvName == null ||
+          (data.uploadedCvName is string && data.uploadedCvName.size() <= 255)) &&
+        (!('adaptiveDifficulty' in data) || isValidDifficulty(data.adaptiveDifficulty)) &&
+        (!('bestScores' in data) || (data.bestScores is map && data.bestScores.size() <= 20)) &&
+        (!('retrainTopics' in data) || isValidList(data.retrainTopics, 100)) &&
+        (!('reportedQuestionIds' in data) || isValidList(data.reportedQuestionIds, 500)) &&
+        (!('appealedLevels' in data) || isValidList(data.appealedLevels, 50)) &&
+        (!('notifications' in data) || isValidList(data.notifications, 200)) &&
+        (!('latestRecommendation' in data) || data.latestRecommendation == null ||
+          isValidCareerRecommendation(data.latestRecommendation)) &&
+        (!('latestInterview' in data) || data.latestInterview == null ||
+          isValidInterviewEvaluation(data.latestInterview)) &&
+        (!('registeredFaceProfile' in data) || data.registeredFaceProfile == null ||
+          isValidFaceProfile(data.registeredFaceProfile)) &&
+        (!('updatedAt' in data) || isValidTimestampOrDateString(data.updatedAt));
+    }
+
+    function isValidApplication(data) {
+      return hasRequiredFields([
+          'companyName',
+          'position',
+          'track',
+          'status',
+          'requirementsSummary'
+        ]) &&
+        hasOnlyAllowedFields([
+          'id',
+          'companyName',
+          'position',
+          'track',
+          'status',
+          'requirementsSummary',
+          'appliedAtLabel',
+          'isFromAiRecommendation',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        (!('id' in data) || (data.id is string && data.id.size() >= 1 && data.id.size() <= 128)) &&
+        data.companyName is string && data.companyName.size() >= 1 && data.companyName.size() <= 150 &&
+        data.position is string && data.position.size() >= 1 && data.position.size() <= 150 &&
+        isValidTrack(data.track) &&
+        isValidApplicationStatus(data.status) &&
+        data.requirementsSummary is string && data.requirementsSummary.size() <= 2000 &&
+        (!('appliedAtLabel' in data) || (data.appliedAtLabel is string && data.appliedAtLabel.size() <= 100)) &&
+        (!('isFromAiRecommendation' in data) || data.isFromAiRecommendation is bool) &&
+        (!('createdAt' in data) || isValidTimestampOrDateString(data.createdAt)) &&
+        (!('updatedAt' in data) || isValidTimestampOrDateString(data.updatedAt));
+    }
+
+    function areApplicationImmutableFieldsUnchanged() {
+      return (!('createdAt' in resource.data) || request.resource.data.createdAt == resource.data.createdAt) &&
+        (!('id' in resource.data) || request.resource.data.id == resource.data.id);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // User profile & progress state (strictly owner-only due to PII & biometric profile)
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidUser(request.resource.data);
+      allow update: if isOwner(userId) && isValidUser(request.resource.data);
+      allow delete: if isOwner(userId);
+
+      // User's private job application tracker entries
+      match /applications/{appId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidApplication(request.resource.data);
+        allow update: if isOwner(userId) &&
+          isValidApplication(request.resource.data) &&
+          areApplicationImmutableFieldsUnchanged();
+        allow delete: if isOwner(userId);
+      }
+    }
+
+    // Default deny-all rule for all other paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

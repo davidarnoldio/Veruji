@@ -1,11 +1,11 @@
 {
-    "name": "langkah_karier",
-    "short_name": "langkah_karier",
+    "name": "VERUJI",
+    "short_name": "VERUJI",
     "start_url": ".",
     "display": "standalone",
-    "background_color": "#F2F3EE",
-    "theme_color": "#556B4E",
-    "description": "A new Flutter project.",
+    "background_color": "#FAFAF7",
+    "theme_color": "#A9BF52",
+    "description": "Persiapan Karier TI & Uji Kompetensi Adaptif VERUJI.",
     "orientation": "portrait-primary",
     "prefer_related_applications": false,
     "icons": [

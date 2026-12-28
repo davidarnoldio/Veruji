@@ -2,11 +2,12 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
+import 'package:langkah_karier/app/theme/app_colors.dart';
 import 'package:langkah_karier/core/widgets/veruji_logo_mark.dart';
 
-/// Layar pembuka (entrance animation) Veruji yang mengikuti komposisi logo:
-/// latar putih bersih, aksen lingkaran organik halus, animasi garis logo V,
-/// dan kemunculan wordmark VERUJI sebelum masuk ke Beranda.
+/// Layar pembuka (entrance animation) Veruji:
+/// langsung menganimasikan logo sejak frame pertama (tanpa jeda kosong)
+/// dan menahannya sedikit lebih lama agar identitas merek terasa jelas.
 class VerujiSplashScreen extends StatefulWidget {
   const VerujiSplashScreen({
     super.key,
@@ -26,13 +27,13 @@ class _VerujiSplashScreenState extends State<VerujiSplashScreen>
   late final AnimationController _controller;
   late final Animation<double> _squircleScale;
   late final Animation<double> _squircleOpacity;
-  late final Animation<double> _strokeDraw;
-  late final Animation<double> _dotScale;
+  late final Animation<double> _logoReveal;
   late final Animation<double> _wordmarkOpacity;
   late final Animation<Offset> _wordmarkSlide;
   late final Animation<double> _arcDraw;
 
   Timer? _finishTimer;
+  bool _precached = false;
 
   @override
   void initState() {
@@ -42,52 +43,47 @@ class _VerujiSplashScreenState extends State<VerujiSplashScreen>
       vsync: this,
       duration: widget.reduceMotion
           ? const Duration(milliseconds: 1)
-          : const Duration(milliseconds: 1450),
+          : const Duration(milliseconds: 2200),
     );
 
-    _squircleScale = Tween<double>(begin: 0.86, end: 1.0).animate(
+    // Langsung muncul sejak t = 0 tanpa jeda kosong.
+    _squircleScale = Tween<double>(begin: 0.88, end: 1.0).animate(
       CurvedAnimation(
         parent: _controller,
-        curve: const Interval(0.0, 0.34, curve: Curves.easeOutCubic),
+        curve: const Interval(0.0, 0.45, curve: Curves.easeOutBack),
       ),
     );
-    _squircleOpacity = Tween<double>(begin: 0.0, end: 1.0).animate(
+    _squircleOpacity = Tween<double>(begin: 0.25, end: 1.0).animate(
       CurvedAnimation(
         parent: _controller,
-        curve: const Interval(0.0, 0.28, curve: Curves.easeOut),
+        curve: const Interval(0.0, 0.18, curve: Curves.easeOut),
+      ),
+    );
+    _logoReveal = Tween<double>(begin: 0.15, end: 1.0).animate(
+      CurvedAnimation(
+        parent: _controller,
+        curve: const Interval(0.0, 0.56, curve: Curves.easeOutCubic),
       ),
     );
     _arcDraw = Tween<double>(begin: 0.0, end: 1.0).animate(
       CurvedAnimation(
         parent: _controller,
-        curve: const Interval(0.10, 0.72, curve: Curves.easeOutCubic),
-      ),
-    );
-    _strokeDraw = Tween<double>(begin: 0.0, end: 1.0).animate(
-      CurvedAnimation(
-        parent: _controller,
-        curve: const Interval(0.24, 0.68, curve: Curves.easeInOutCubic),
-      ),
-    );
-    _dotScale = Tween<double>(begin: 0.0, end: 1.0).animate(
-      CurvedAnimation(
-        parent: _controller,
-        curve: const Interval(0.62, 0.82, curve: Curves.easeOutBack),
+        curve: const Interval(0.05, 0.70, curve: Curves.easeOutCubic),
       ),
     );
     _wordmarkOpacity = Tween<double>(begin: 0.0, end: 1.0).animate(
       CurvedAnimation(
         parent: _controller,
-        curve: const Interval(0.64, 0.94, curve: Curves.easeOut),
+        curve: const Interval(0.32, 0.72, curve: Curves.easeOut),
       ),
     );
     _wordmarkSlide = Tween<Offset>(
-      begin: const Offset(0, 0.24),
+      begin: const Offset(0, 0.20),
       end: Offset.zero,
     ).animate(
       CurvedAnimation(
         parent: _controller,
-        curve: const Interval(0.64, 0.96, curve: Curves.easeOutCubic),
+        curve: const Interval(0.32, 0.76, curve: Curves.easeOutCubic),
       ),
     );
 
@@ -95,8 +91,8 @@ class _VerujiSplashScreenState extends State<VerujiSplashScreen>
       if (status == AnimationStatus.completed) {
         _finishTimer = Timer(
           widget.reduceMotion
-              ? const Duration(milliseconds: 250)
-              : const Duration(milliseconds: 480),
+              ? const Duration(milliseconds: 700)
+              : const Duration(milliseconds: 1800),
           () {
             if (mounted) widget.onFinished();
           },
@@ -105,6 +101,15 @@ class _VerujiSplashScreenState extends State<VerujiSplashScreen>
     });
 
     _controller.forward();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_precached) {
+      _precached = true;
+      precacheImage(const AssetImage(VerujiLogoMark.assetPath), context);
+    }
   }
 
   @override
@@ -117,13 +122,12 @@ class _VerujiSplashScreenState extends State<VerujiSplashScreen>
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: Colors.white,
+      backgroundColor: AppColors.background,
       body: AnimatedBuilder(
         animation: _controller,
         builder: (context, _) {
           return Stack(
             children: [
-              // Aksen lingkaran & garis lengkung organik kanan atas + kiri bawah.
               Positioned.fill(
                 child: CustomPaint(
                   painter: _SplashBackdropPainter(
@@ -136,14 +140,14 @@ class _VerujiSplashScreenState extends State<VerujiSplashScreen>
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Opacity(
-                      opacity: widget.reduceMotion ? 1.0 : _squircleOpacity.value,
+                      opacity:
+                          widget.reduceMotion ? 1.0 : _squircleOpacity.value,
                       child: Transform.scale(
                         scale: widget.reduceMotion ? 1.0 : _squircleScale.value,
                         child: VerujiLogoMark(
-                          size: 86,
+                          size: 96,
                           drawProgress:
-                              widget.reduceMotion ? 1.0 : _strokeDraw.value,
-                          dotScale: widget.reduceMotion ? 1.0 : _dotScale.value,
+                              widget.reduceMotion ? 1.0 : _logoReveal.value,
                         ),
                       ),
                     ),
@@ -157,11 +161,11 @@ class _VerujiSplashScreenState extends State<VerujiSplashScreen>
                             : _wordmarkSlide,
                         child: Text(
                           'VERUJI',
-                          style: GoogleFonts.plusJakartaSans(
-                            fontSize: 27,
-                            fontWeight: FontWeight.w800,
-                            letterSpacing: 1.2,
-                            color: const Color(0xFF1F2320),
+                          style: GoogleFonts.bricolageGrotesque(
+                            fontSize: 28,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: 0.6,
+                            color: AppColors.textPrimary,
                           ),
                         ),
                       ),
@@ -185,24 +189,21 @@ class _SplashBackdropPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final softBlobPaint = Paint()
-      ..color = const Color(0xFFF7F8F4)
+      ..color = AppColors.surfaceSubtle.withValues(alpha: 0.72)
       ..style = PaintingStyle.fill;
 
-    // Lingkaran halus kanan atas
     canvas.drawCircle(
       Offset(size.width * 0.90, size.height * 0.08),
       size.width * 0.28,
       softBlobPaint,
     );
 
-    // Lingkaran halus kiri bawah
     canvas.drawCircle(
       Offset(size.width * 0.06, size.height * 0.96),
       size.width * 0.26,
       softBlobPaint,
     );
 
-    // Garis lengkung tipis di kanan atas yang menggambar halus saat masuk
     if (arcProgress > 0) {
       final arcPath = Path()
         ..moveTo(size.width * 0.54, size.height * 0.19)
@@ -214,7 +215,7 @@ class _SplashBackdropPainter extends CustomPainter {
         );
 
       final arcPaint = Paint()
-        ..color = const Color(0xFFE5E7E1)
+        ..color = AppColors.border
         ..style = PaintingStyle.stroke
         ..strokeWidth = 1.4
         ..strokeCap = StrokeCap.round;

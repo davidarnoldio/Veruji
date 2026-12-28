@@ -1,10 +1,11 @@
 import 'package:flutter/material.dart';
-import 'package:google_fonts/google_fonts.dart';
 import 'package:langkah_karier/app/state/app_state.dart';
 import 'package:langkah_karier/app/state/proposal_models.dart';
 import 'package:langkah_karier/app/theme/app_colors.dart';
+import 'package:langkah_karier/app/theme/app_typography.dart';
 import 'package:langkah_karier/core/utils/duration_formatter.dart';
 import 'package:langkah_karier/core/widgets/veruji_logo_mark.dart';
+import 'package:langkah_karier/core/widgets/veruji_stitch_widgets.dart';
 import 'package:langkah_karier/features/cv_analysis/presentation/cv_analysis_screen.dart';
 import 'package:langkah_karier/features/home/presentation/daily_quest_screen.dart';
 import 'package:langkah_karier/features/home/presentation/review_h1_screen.dart';
@@ -12,7 +13,8 @@ import 'package:langkah_karier/features/interview/presentation/interview_screen.
 import 'package:langkah_karier/features/level_map/domain/level_node.dart';
 import 'package:langkah_karier/features/profile/presentation/notifications_screen.dart';
 
-/// Beranda Veruji dimulai dari kondisi nol (pengguna baru tanpa data dummy).
+/// Beranda Veruji sesuai desain editorial Stitch (`01_beranda`), dimulai dari
+/// kondisi nol (pengguna baru tanpa data dummy).
 class HomeScreen extends StatefulWidget {
   const HomeScreen({
     super.key,
@@ -49,12 +51,12 @@ class _HomeScreenState extends State<HomeScreen> {
           child: CustomScrollView(
             slivers: [
               SliverPadding(
-                padding: const EdgeInsets.fromLTRB(20, 14, 20, 28),
+                padding: const EdgeInsets.fromLTRB(24, 14, 24, 120),
                 sliver: SliverList.list(
                   children: [
                     _TopBrandBar(
                       hasNotification: widget.appState.notifications.isNotEmpty,
-                      onOpenSettings: () => _showAccessibilitySheet(context),
+                      onOpenSettings: () => _showRuleAndMotionSheet(context),
                       onOpenNotifications: () {
                         Navigator.of(context).push(
                           MaterialPageRoute<void>(
@@ -64,7 +66,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         );
                       },
                     ),
-                    const SizedBox(height: 20),
+                    const SizedBox(height: 24),
                     if (showH1Card) ...[
                       _InterviewPrepCard(
                         application: upcomingInterview,
@@ -78,7 +80,7 @@ class _HomeScreenState extends State<HomeScreen> {
                           );
                         },
                       ),
-                      const SizedBox(height: 22),
+                      const SizedBox(height: 28),
                     ],
                     if (track == null)
                       _FreshUserHero(
@@ -93,45 +95,49 @@ class _HomeScreenState extends State<HomeScreen> {
                         onPickTrackManually: () => _showTrackPicker(context),
                       )
                     else ...[
+                      // 1. Career Direction: Open Editorial Hero + Organic Journey Path
                       Row(
                         children: [
-                          const Text(
+                          Text(
                             'Arah Karier Aktif',
-                            style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w500,
-                              color: AppColors.textSecondary,
-                            ),
+                            style: Theme.of(context)
+                                .textTheme
+                                .labelMedium
+                                ?.copyWith(
+                                  color: AppColors.primaryInk,
+                                  fontWeight: FontWeight.w500,
+                                ),
                           ),
                           const Spacer(),
                           InkWell(
                             onTap: () => _showTrackPicker(context),
-                            borderRadius: BorderRadius.circular(999),
+                            borderRadius: BorderRadius.circular(8),
                             child: Padding(
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 6,
-                                vertical: 2,
+                                vertical: 4,
                               ),
                               child: Row(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
                                   Icon(
                                     widget.appState.isTrackLocked
-                                        ? Icons.lock_outline
+                                        ? Icons.lock_outline_rounded
                                         : Icons.swap_horiz_rounded,
                                     size: 14,
-                                    color: AppColors.textSecondary,
+                                    color: AppColors.primaryInk,
                                   ),
                                   const SizedBox(width: 4),
                                   Text(
                                     widget.appState.isTrackLocked
                                         ? 'Terkonfirmasi'
                                         : 'Ganti bidang',
-                                    style: const TextStyle(
-                                      fontSize: 12.5,
-                                      fontWeight: FontWeight.w500,
-                                      color: AppColors.textSecondary,
-                                    ),
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .labelSmall
+                                        ?.copyWith(
+                                          color: AppColors.textSecondary,
+                                        ),
                                   ),
                                 ],
                               ),
@@ -142,14 +148,15 @@ class _HomeScreenState extends State<HomeScreen> {
                       const SizedBox(height: 6),
                       Text(
                         track.fullName,
-                        style: Theme.of(context).textTheme.headlineLarge,
+                        style: Theme.of(context).textTheme.displaySmall,
                       ),
-                      const SizedBox(height: 16),
-                      _HorizontalJourneyTrack(
-                        completedStageCount: completedCount ~/ 2,
-                        activeStageIndex: ((currentLevel - 1) ~/ 2).clamp(0, 4),
+                      const SizedBox(height: 14),
+                      VerujiOrganicJourneyPath(
+                        completedCount: completedCount ~/ 2,
                       ),
-                      const SizedBox(height: 22),
+                      const SizedBox(height: 28),
+
+                      // 2. Learning Progress: Clean White Bordered Block
                       _ActiveModuleCard(
                         currentLevel: currentLevel,
                         completedCount: completedCount,
@@ -157,103 +164,146 @@ class _HomeScreenState extends State<HomeScreen> {
                         trackSummary: track.summary,
                         onContinue: widget.onOpenLearn,
                       ),
-                      const SizedBox(height: 24),
-                      Row(
-                        children: [
-                          Container(
-                            width: 2.5,
-                            height: 18,
-                            decoration: BoxDecoration(
+                      const SizedBox(height: 28),
+
+                      // 3. Next Relevant Activity: Daily Quest (Asymmetric Left Accent)
+                      Container(
+                        padding: const EdgeInsets.only(left: 16),
+                        decoration: const BoxDecoration(
+                          border: Border(
+                            left: BorderSide(
                               color: AppColors.primary,
-                              borderRadius: BorderRadius.circular(2),
+                              width: 2.5,
                             ),
                           ),
-                          const SizedBox(width: 10),
-                          const Text(
-                            'Aktivitas Berikutnya',
-                            style: TextStyle(
-                              fontSize: 14.5,
-                              fontWeight: FontWeight.w600,
-                              color: AppColors.textPrimary,
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Text(
+                                  'Aktivitas Berikutnya',
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .labelMedium
+                                      ?.copyWith(
+                                        color: AppColors.primaryInk,
+                                        fontWeight: FontWeight.w500,
+                                      ),
+                                ),
+                                const Spacer(),
+                                Text(
+                                  '${widget.appState.dailyQuestCompleted ? 1 : 0} dari 4 selesai',
+                                  style: Theme.of(context).textTheme.labelSmall,
+                                ),
+                              ],
                             ),
-                          ),
-                          const Spacer(),
-                          Text(
-                            '${widget.appState.dailyQuestCompleted ? 1 : 0} dari 4 selesai',
-                            style: const TextStyle(
-                              fontSize: 12.5,
-                              color: AppColors.textSecondary,
+                            const SizedBox(height: 6),
+                            Text(
+                              'Daily Quest Hari Ini',
+                              style: Theme.of(context).textTheme.titleLarge,
                             ),
-                          ),
-                        ],
+                            const SizedBox(height: 4),
+                            Text(
+                              widget.appState.dailyQuestCompleted &&
+                                      widget.appState.lastDailyQuestDuration !=
+                                          null
+                                  ? 'Selesai · Waktu tercatat ${formatStopwatch(widget.appState.lastDailyQuestDuration!)}'
+                                  : 'Latihan santai tanpa hitung mundur · Waktu pengerjaan dicatat',
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
+                            const SizedBox(height: 12),
+                            OutlinedButton(
+                              onPressed: widget.appState.dailyQuestCompleted
+                                  ? null
+                                  : () {
+                                      Navigator.of(context).push(
+                                        MaterialPageRoute<void>(
+                                          builder: (_) => DailyQuestScreen(
+                                            appState: widget.appState,
+                                          ),
+                                        ),
+                                      );
+                                    },
+                              child: Text(
+                                widget.appState.dailyQuestCompleted
+                                    ? 'Daily Quest Selesai'
+                                    : 'Kerjakan Daily Quest',
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 32),
+
+                      // 4. Career Preparation Status (Clean Typographic Ledger)
+                      Text(
+                        'Status Persiapan Karier',
+                        style: Theme.of(context).textTheme.titleLarge,
                       ),
                       const SizedBox(height: 12),
-                      _ActivityTile(
-                        title: 'Analisis CV & Penilaian Karier',
-                        subtitle: widget.appState.latestRecommendation != null
-                            ? widget.appState.latestRecommendation!.sourceLabel
-                            : 'Unggah CV (PDF/JPG) atau tes minat & bakat',
-                        actionLabel: 'Buka',
-                        onTap: () {
-                          Navigator.of(context).push(
-                            MaterialPageRoute<void>(
-                              builder: (_) =>
-                                  CvAnalysisScreen(appState: widget.appState),
+                      Container(
+                        decoration: const BoxDecoration(
+                          border: Border(
+                            top: BorderSide(color: AppColors.border),
+                            bottom: BorderSide(color: AppColors.border),
+                          ),
+                        ),
+                        child: Column(
+                          children: [
+                            _LedgerRow(
+                              eyebrow: 'Peta 10 Level & Tes Kompetensi',
+                              title:
+                                  'Level $currentLevel siap · Nilai lulus ${LevelNode.passingScore}',
+                              subtitle:
+                                  '$completedCount dari 10 level lulus verifikasi',
+                              badgeLabel: 'Siap',
+                              linkLabel: 'Buka Peta & Tes Kompetensi',
+                              onTap: widget.onOpenLevelMap,
                             ),
-                          );
-                        },
-                      ),
-                      const SizedBox(height: 10),
-                      _ActivityTile(
-                        title: 'Peta 10 Level',
-                        subtitle:
-                            'Level $currentLevel siap · Nilai lulus ${LevelNode.passingScore}',
-                        actionLabel: 'Buka Peta',
-                        onTap: widget.onOpenLevelMap,
-                      ),
-                      const SizedBox(height: 10),
-                      _ActivityTile(
-                        title: 'Daily Quest',
-                        subtitle:
-                            widget.appState.dailyQuestCompleted &&
-                                widget.appState.lastDailyQuestDuration != null
-                            ? 'Selesai · Waktu tercatat ${formatStopwatch(widget.appState.lastDailyQuestDuration!)}'
-                            : 'Tanpa batas waktu · Waktu pengerjaan tetap dicatat',
-                        actionLabel: widget.appState.dailyQuestCompleted
-                            ? 'Selesai'
-                            : 'Mulai',
-                        highlighted: widget.appState.dailyQuestCompleted,
-                        onTap: widget.appState.dailyQuestCompleted
-                            ? null
-                            : () {
+                            const Divider(),
+                            _LedgerRow(
+                              eyebrow: 'Analisis CV & Penilaian Karier',
+                              title: widget.appState.latestRecommendation != null
+                                  ? widget.appState.latestRecommendation!
+                                      .sourceLabel
+                                  : 'Unggah CV atau Tes Minat',
+                              subtitle: widget.appState.uploadedCvName ??
+                                  'Belum ada berkas CV diunggah',
+                              onTap: () {
                                 Navigator.of(context).push(
                                   MaterialPageRoute<void>(
-                                    builder: (_) => DailyQuestScreen(
+                                    builder: (_) => CvAnalysisScreen(
                                       appState: widget.appState,
                                     ),
                                   ),
                                 );
                               },
-                      ),
-                      const SizedBox(height: 10),
-                      _ActivityTile(
-                        title: 'Wawancara Verbal',
-                        subtitle: 'Latih isi jawaban, kelancaran, kepercayaan diri, & tatap kamera',
-                        actionLabel: 'Latih',
-                        onTap: () {
-                          Navigator.of(context).push(
-                            MaterialPageRoute<void>(
-                              builder: (_) => Scaffold(
-                                appBar: AppBar(
-                                  title: const Text('Wawancara Verbal'),
-                                ),
-                                body: InterviewScreen(
-                                  appState: widget.appState,
-                                ),
-                              ),
                             ),
-                          );
-                        },
+                            const Divider(),
+                            _LedgerRow(
+                              eyebrow: 'Wawancara Verbal AI',
+                              title: 'Latihan Wawancara Berkamera',
+                              subtitle:
+                                  'Evaluasi isi jawaban, kelancaran, & kontak mata',
+                              onTap: () {
+                                Navigator.of(context).push(
+                                  MaterialPageRoute<void>(
+                                    builder: (_) => Scaffold(
+                                      appBar: AppBar(
+                                        title: const Text('Wawancara Verbal'),
+                                      ),
+                                      body: InterviewScreen(
+                                        appState: widget.appState,
+                                      ),
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
+                          ],
+                        ),
                       ),
                     ],
                   ],
@@ -284,7 +334,7 @@ class _HomeScreenState extends State<HomeScreen> {
       builder: (sheetContext) {
         return SafeArea(
           child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(20, 20, 20, 24),
+            padding: const EdgeInsets.fromLTRB(24, 20, 24, 24),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -305,17 +355,22 @@ class _HomeScreenState extends State<HomeScreen> {
                       widget.appState.selectTrack(track);
                       Navigator.of(sheetContext).pop();
                     },
-                    borderRadius: BorderRadius.circular(18),
+                    borderRadius: BorderRadius.circular(12),
                     child: Container(
                       padding: const EdgeInsets.all(14),
                       decoration: BoxDecoration(
                         color: track == widget.appState.selectedTrack
-                            ? AppColors.mintSoft
+                            ? AppColors.softGreen
                             : AppColors.surface,
-                        borderRadius: BorderRadius.circular(18),
-                        border: track == widget.appState.selectedTrack
-                            ? Border.all(color: AppColors.primary, width: 1.4)
-                            : null,
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: track == widget.appState.selectedTrack
+                              ? AppColors.primary
+                              : AppColors.border,
+                          width: track == widget.appState.selectedTrack
+                              ? 1.5
+                              : 1.0,
+                        ),
                       ),
                       child: Row(
                         children: [
@@ -337,8 +392,8 @@ class _HomeScreenState extends State<HomeScreen> {
                           ),
                           if (track == widget.appState.selectedTrack)
                             const Icon(
-                              Icons.check_circle,
-                              color: AppColors.primary,
+                              Icons.check_circle_rounded,
+                              color: AppColors.primaryInk,
                               size: 20,
                             ),
                         ],
@@ -356,7 +411,7 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Future<void> _showAccessibilitySheet(BuildContext context) async {
+  Future<void> _showRuleAndMotionSheet(BuildContext context) async {
     await showModalBottomSheet<void>(
       context: context,
       builder: (sheetContext) {
@@ -365,16 +420,22 @@ class _HomeScreenState extends State<HomeScreen> {
           builder: (context, _) {
             return SafeArea(
               child: Padding(
-                padding: const EdgeInsets.fromLTRB(20, 20, 20, 24),
+                padding: const EdgeInsets.fromLTRB(24, 20, 24, 24),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'Preferensi tampilan',
+                      'Aturan belajar & tampilan',
                       style: Theme.of(context).textTheme.titleLarge,
                     ),
+                    const SizedBox(height: 8),
+                    Text(
+                      'Bidang dapat diganti selama progres masih 0%. Setelah mulai mengerjakan Level 1, bidang terkunci hingga 10 level selesai.',
+                      style: Theme.of(context).textTheme.bodyMedium,
+                    ),
                     const SizedBox(height: 12),
+                    const Divider(),
                     SwitchListTile.adaptive(
                       contentPadding: EdgeInsets.zero,
                       title: const Text('Kurangi gerakan'),
@@ -410,19 +471,17 @@ class _FreshUserHero extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Text(
+        Text(
           'Langkah pertama',
-          style: TextStyle(
-            fontSize: 13,
-            fontWeight: FontWeight.w500,
-            color: AppColors.textSecondary,
-          ),
+          style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                color: AppColors.primaryInk,
+                fontWeight: FontWeight.w500,
+              ),
         ),
         const SizedBox(height: 6),
         Text(
           'Mulai perjalanan\nkarier IT Anda.',
-          style: Theme.of(context).textTheme.headlineLarge
-              ?.copyWith(fontSize: 30),
+          style: Theme.of(context).textTheme.displaySmall,
         ),
         const SizedBox(height: 10),
         Text(
@@ -434,36 +493,44 @@ class _FreshUserHero extends StatelessWidget {
           padding: const EdgeInsets.all(20),
           decoration: BoxDecoration(
             color: AppColors.surface,
-            borderRadius: BorderRadius.circular(24),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: AppColors.border),
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(
-                'Progres perjalanan: 0%',
-                style: Theme.of(context).textTheme.titleMedium,
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                    'Progres perjalanan',
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                  Text(
+                    '0%',
+                    style: Theme.of(context).textTheme.headlineMedium?.copyWith(
+                          color: AppColors.primaryInk,
+                        ),
+                  ),
+                ],
               ),
-              const SizedBox(height: 6),
+              const SizedBox(height: 10),
+              const VerujiGradientProgressBar(progress: 0),
+              const SizedBox(height: 10),
               Text(
                 'Selama progres masih 0%, bidang dapat diganti kapan saja sebelum mulai mengerjakan Level 1.',
                 style: Theme.of(context).textTheme.bodySmall,
               ),
               const SizedBox(height: 18),
-              SizedBox(
-                width: double.infinity,
-                child: FilledButton(
-                  onPressed: onOpenCvAnalysis,
-                  child: const Text('Analisis CV & Tes Minat'),
-                ),
+              VerujiGradientButton(
+                label: 'Analisis CV & Tes Minat',
+                onPressed: onOpenCvAnalysis,
               ),
               const SizedBox(height: 10),
               SizedBox(
                 width: double.infinity,
                 child: OutlinedButton(
                   onPressed: onPickTrackManually,
-                  style: OutlinedButton.styleFrom(
-                    backgroundColor: AppColors.background,
-                  ),
                   child: const Text('Pilih Bidang Sendiri'),
                 ),
               ),
@@ -490,79 +557,26 @@ class _TopBrandBar extends StatelessWidget {
   Widget build(BuildContext context) {
     return Row(
       children: [
-        const VerujiLogoMark(size: 32),
-        const SizedBox(width: 8),
+        const VerujiLogoMark(size: 28, showContainer: false),
+        const SizedBox(width: 6),
         Text(
           'VERUJI',
-          style: GoogleFonts.plusJakartaSans(
-            fontSize: 17,
-            fontWeight: FontWeight.w800,
-            letterSpacing: 0.8,
-            color: AppColors.textPrimary,
-          ),
+          style: AppTypography.brandWordmark(fontSize: 16),
         ),
         const Spacer(),
-        _CircleIconButton(
+        VerujiCircleIconButton(
           icon: Icons.info_outline_rounded,
-          tooltip: 'Preferensi & kurangi gerakan',
-          onTap: onOpenSettings,
+          tooltip: 'Informasi aturan belajar & kurangi gerakan',
+          onPressed: onOpenSettings,
         ),
         const SizedBox(width: 8),
-        Stack(
-          children: [
-            _CircleIconButton(
-              icon: Icons.notifications_none_rounded,
-              tooltip: 'Notifikasi',
-              onTap: onOpenNotifications,
-            ),
-            if (hasNotification)
-              Positioned(
-                right: 9,
-                top: 9,
-                child: Container(
-                  width: 7,
-                  height: 7,
-                  decoration: const BoxDecoration(
-                    color: AppColors.primary,
-                    shape: BoxShape.circle,
-                  ),
-                ),
-              ),
-          ],
+        VerujiCircleIconButton(
+          icon: Icons.notifications_none_rounded,
+          tooltip: 'Notifikasi',
+          showBadgeDot: hasNotification,
+          onPressed: onOpenNotifications,
         ),
       ],
-    );
-  }
-}
-
-class _CircleIconButton extends StatelessWidget {
-  const _CircleIconButton({
-    required this.icon,
-    required this.tooltip,
-    required this.onTap,
-  });
-
-  final IconData icon;
-  final String tooltip;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return Tooltip(
-      message: tooltip,
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(999),
-        child: Container(
-          width: 40,
-          height: 40,
-          decoration: const BoxDecoration(
-            color: AppColors.surface,
-            shape: BoxShape.circle,
-          ),
-          child: Icon(icon, size: 19, color: AppColors.textPrimary),
-        ),
-      ),
     );
   }
 }
@@ -581,10 +595,10 @@ class _InterviewPrepCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.all(18),
+      padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
         color: AppColors.surface,
-        borderRadius: BorderRadius.circular(22),
+        borderRadius: BorderRadius.circular(12),
         border: Border.all(color: AppColors.border),
       ),
       child: Column(
@@ -597,12 +611,11 @@ class _InterviewPrepCard extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Text(
+                    Text(
                       'Persiapan H-1 Wawancara',
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        color: AppColors.textSecondary,
-                      ),
+                      style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                            color: AppColors.primaryInk,
+                          ),
                     ),
                     const SizedBox(height: 3),
                     Text(
@@ -617,148 +630,29 @@ class _InterviewPrepCard extends StatelessWidget {
                   ],
                 ),
               ),
-              InkWell(
-                onTap: onSkip,
-                borderRadius: BorderRadius.circular(999),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 14,
-                    vertical: 12,
-                  ),
-                  decoration: const BoxDecoration(
-                    color: AppColors.background,
-                    shape: BoxShape.circle,
-                  ),
-                  child: const Text(
-                    'Lewati',
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w500,
-                      color: AppColors.textPrimary,
-                    ),
-                  ),
+              TextButton(
+                onPressed: onSkip,
+                style: TextButton.styleFrom(
+                  backgroundColor: AppColors.surfaceSubtle,
+                  foregroundColor: AppColors.textSecondary,
+                  minimumSize: const Size(0, 44),
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                  shape: const StadiumBorder(),
                 ),
+                child: const Text('Lewati'),
               ),
             ],
           ),
-          const SizedBox(height: 14),
-          SizedBox(
-            width: double.infinity,
-            child: FilledButton(
-              onPressed: onReview,
-              child: const Text('Tinjau Materi & Latihan'),
-            ),
+          const SizedBox(height: 12),
+          VerujiGradientButton(
+            label: 'Tinjau Materi & Latihan',
+            minHeight: 48,
+            onPressed: onReview,
           ),
         ],
       ),
     );
   }
-}
-
-class _HorizontalJourneyTrack extends StatelessWidget {
-  const _HorizontalJourneyTrack({
-    required this.completedStageCount,
-    required this.activeStageIndex,
-  });
-
-  final int completedStageCount;
-  final int activeStageIndex;
-
-  @override
-  Widget build(BuildContext context) {
-    final labels = List.generate(5, (i) {
-      if (i < completedStageCount) return 'M${i + 1} Lulus';
-      if (i == activeStageIndex) return 'M${i + 1} Aktif';
-      return 'M${i + 1}';
-    });
-
-    return Column(
-      children: [
-        SizedBox(
-          height: 26,
-          width: double.infinity,
-          child: CustomPaint(
-            painter: _WaveJourneyPainter(activeIndex: activeStageIndex),
-          ),
-        ),
-        const SizedBox(height: 6),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: List.generate(labels.length, (i) {
-            final isActive = i == activeStageIndex;
-            return Text(
-              labels[i],
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: isActive ? FontWeight.w700 : FontWeight.w400,
-                color: isActive ? AppColors.primary : AppColors.textSecondary,
-              ),
-            );
-          }),
-        ),
-      ],
-    );
-  }
-}
-
-class _WaveJourneyPainter extends CustomPainter {
-  const _WaveJourneyPainter({required this.activeIndex});
-
-  final int activeIndex;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    const count = 5;
-    final points = List<Offset>.generate(count, (i) {
-      final x = 10 + (size.width - 20) * (i / (count - 1));
-      final y = size.height / 2 + (i.isEven ? 2.5 : -2.5);
-      return Offset(x, y);
-    });
-
-    final inactiveLine = Paint()
-      ..color = AppColors.border
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 2;
-
-    final activeLine = Paint()
-      ..color = AppColors.primary
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 2.2;
-
-    for (var i = 0; i < count - 1; i++) {
-      final p1 = points[i];
-      final p2 = points[i + 1];
-      final midX = (p1.dx + p2.dx) / 2;
-      final path = Path()
-        ..moveTo(p1.dx, p1.dy)
-        ..cubicTo(midX, p1.dy - 4, midX, p2.dy + 4, p2.dx, p2.dy);
-      canvas.drawPath(path, i < activeIndex ? activeLine : inactiveLine);
-    }
-
-    for (var i = 0; i < count; i++) {
-      final center = points[i];
-      if (i == activeIndex) {
-        canvas.drawCircle(center, 7, Paint()..color = AppColors.background);
-        canvas.drawCircle(
-          center,
-          7,
-          Paint()
-            ..color = AppColors.primary
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = 2.2,
-        );
-        canvas.drawCircle(center, 3, Paint()..color = AppColors.primary);
-      } else if (i < activeIndex) {
-        canvas.drawCircle(center, 4.5, Paint()..color = AppColors.primary);
-      } else {
-        canvas.drawCircle(center, 4, Paint()..color = AppColors.border);
-      }
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _WaveJourneyPainter oldDelegate) =>
-      oldDelegate.activeIndex != activeIndex;
 }
 
 class _ActiveModuleCard extends StatelessWidget {
@@ -782,7 +676,8 @@ class _ActiveModuleCard extends StatelessWidget {
       padding: const EdgeInsets.all(20),
       decoration: BoxDecoration(
         color: AppColors.surface,
-        borderRadius: BorderRadius.circular(24),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: AppColors.border),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -795,51 +690,40 @@ class _ActiveModuleCard extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      '$completedCount dari 10 level selesai · Level $currentLevel siap',
-                      style: Theme.of(context).textTheme.bodySmall,
+                      'Level $currentLevel dari 10 · $completedCount selesai',
+                      style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                            color: AppColors.primaryInk,
+                          ),
                     ),
-                    const SizedBox(height: 6),
+                    const SizedBox(height: 4),
                     Text(
-                      'Perjalanan Kompetensi',
-                      style: Theme.of(context).textTheme.headlineMedium,
+                      trackSummary,
+                      style: Theme.of(context).textTheme.titleLarge,
                     ),
                   ],
                 ),
               ),
+              const SizedBox(width: 12),
               Text(
                 '$progressPercent%',
-                style: GoogleFonts.plusJakartaSans(
-                  fontSize: 24,
-                  fontWeight: FontWeight.w600,
-                  color: AppColors.primary,
-                ),
+                style: Theme.of(context).textTheme.headlineMedium?.copyWith(
+                      color: AppColors.primaryInk,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
               ),
             ],
           ),
-          const SizedBox(height: 16),
-          ClipRRect(
-            borderRadius: BorderRadius.circular(999),
-            child: LinearProgressIndicator(
-              value: progressPercent / 100,
-              minHeight: 7,
-              backgroundColor: AppColors.border,
-              valueColor: const AlwaysStoppedAnimation<Color>(
-                AppColors.primary,
-              ),
-            ),
-          ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 14),
+          VerujiGradientProgressBar(progress: progressPercent / 100),
+          const SizedBox(height: 10),
           Text(
-            '$trackSummary Evaluasi min. skor 85.',
+            'Materi fondasi & evaluasi · Min. skor ${LevelNode.passingScore}.',
             style: Theme.of(context).textTheme.bodySmall,
           ),
-          const SizedBox(height: 18),
-          SizedBox(
-            width: double.infinity,
-            child: FilledButton(
-              onPressed: onContinue,
-              child: const Text('Lanjutkan Belajar'),
-            ),
+          const SizedBox(height: 16),
+          VerujiGradientButton(
+            label: 'Lanjutkan Belajar',
+            onPressed: onContinue,
           ),
         ],
       ),
@@ -847,53 +731,80 @@ class _ActiveModuleCard extends StatelessWidget {
   }
 }
 
-class _ActivityTile extends StatelessWidget {
-  const _ActivityTile({
+class _LedgerRow extends StatelessWidget {
+  const _LedgerRow({
+    required this.eyebrow,
     required this.title,
     required this.subtitle,
-    required this.actionLabel,
     required this.onTap,
-    this.highlighted = false,
+    this.badgeLabel,
+    this.linkLabel,
   });
 
+  final String eyebrow;
   final String title;
   final String subtitle;
-  final String actionLabel;
-  final VoidCallback? onTap;
-  final bool highlighted;
+  final VoidCallback onTap;
+  final String? badgeLabel;
+  final String? linkLabel;
 
   @override
   Widget build(BuildContext context) {
     return InkWell(
       onTap: onTap,
-      borderRadius: BorderRadius.circular(18),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-        decoration: BoxDecoration(
-          color: highlighted ? AppColors.mintSoft : AppColors.surface,
-          borderRadius: BorderRadius.circular(18),
-        ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 16),
         child: Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
           children: [
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(title, style: Theme.of(context).textTheme.titleSmall),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          eyebrow,
+                          style: Theme.of(context).textTheme.labelSmall,
+                        ),
+                      ),
+                      if (badgeLabel != null)
+                        VerujiStatusPill(label: badgeLabel!),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    title,
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
                   const SizedBox(height: 2),
-                  Text(subtitle, style: Theme.of(context).textTheme.bodySmall),
+                  Text(
+                    subtitle,
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                  if (linkLabel != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      linkLabel!,
+                      style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                            color: AppColors.primaryInk,
+                            decoration: TextDecoration.underline,
+                            decorationColor: AppColors.primaryInk,
+                          ),
+                    ),
+                  ],
                 ],
               ),
             ),
-            const SizedBox(width: 10),
-            Text(
-              actionLabel,
-              style: const TextStyle(
-                fontSize: 13,
-                fontWeight: FontWeight.w600,
-                color: AppColors.primary,
+            if (linkLabel == null) ...[
+              const SizedBox(width: 8),
+              const Icon(
+                Icons.chevron_right_rounded,
+                size: 20,
+                color: AppColors.textSecondary,
               ),
-            ),
+            ],
           ],
         ),
       ),

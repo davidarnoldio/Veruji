@@ -1,8 +1,11 @@
+import 'dart:ui';
+
 import 'package:flutter/material.dart';
 import 'package:langkah_karier/app/theme/app_colors.dart';
 
-/// Floating pill bottom navigation bar sesuai Figma Veruji (`navigasi_utama.png`).
-/// 5 tab: Beranda, Belajar, Lowongan, Progres, Profil.
+/// Floating translucent capsule bottom navigation bar sesuai desain Stitch:
+/// kaca buram (`bg-surface/75 backdrop-blur-xl`), border `#E2E3DC`,
+/// bayangan halus, dan pill aktif `#DCE8B5` dengan tinta charcoal `#20251E`.
 class VerujiFloatingNavBar extends StatelessWidget {
   const VerujiFloatingNavBar({
     super.key,
@@ -31,8 +34,8 @@ class VerujiFloatingNavBar extends StatelessWidget {
     ),
     _NavItemData(
       label: 'Progres',
-      icon: Icons.show_chart_rounded,
-      activeIcon: Icons.show_chart_rounded,
+      icon: Icons.trending_up_rounded,
+      activeIcon: Icons.trending_up_rounded,
     ),
     _NavItemData(
       label: 'Profil',
@@ -46,60 +49,85 @@ class VerujiFloatingNavBar extends StatelessWidget {
     return SafeArea(
       top: false,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 6, 16, 12),
+        padding: const EdgeInsets.fromLTRB(16, 4, 16, 14),
         child: Container(
-          padding: const EdgeInsets.all(5),
           decoration: BoxDecoration(
-            color: AppColors.background,
             borderRadius: BorderRadius.circular(999),
-            border: Border.all(color: AppColors.border, width: 1.1),
+            boxShadow: [
+              BoxShadow(
+                color: AppColors.textPrimary.withValues(alpha: 0.10),
+                blurRadius: 24,
+                offset: const Offset(0, 8),
+                spreadRadius: -4,
+              ),
+            ],
           ),
-          child: Row(
-            children: List.generate(_items.length, (index) {
-              final item = _items[index];
-              final isSelected = index == selectedIndex;
-              return Expanded(
-                child: InkWell(
-                  onTap: () => onSelect(index),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(999),
+            child: BackdropFilter(
+              filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+              child: Container(
+                padding: const EdgeInsets.all(6),
+                decoration: BoxDecoration(
+                  color: AppColors.surface.withValues(alpha: 0.82),
                   borderRadius: BorderRadius.circular(999),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(vertical: 8),
-                    decoration: BoxDecoration(
-                      color: isSelected
-                          ? AppColors.navActivePill
-                          : Colors.transparent,
-                      borderRadius: BorderRadius.circular(999),
-                    ),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          isSelected ? item.activeIcon : item.icon,
-                          size: 20,
-                          color: isSelected
-                              ? AppColors.primary
-                              : AppColors.textPrimary,
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          item.label,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight:
-                                isSelected ? FontWeight.w700 : FontWeight.w500,
+                  border: Border.all(color: AppColors.border, width: 1),
+                ),
+                child: Row(
+                  children: List.generate(_items.length, (index) {
+                    final item = _items[index];
+                    final isSelected = index == selectedIndex;
+                    return Expanded(
+                      child: InkWell(
+                        onTap: () => onSelect(index),
+                        borderRadius: BorderRadius.circular(999),
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 160),
+                          curve: Curves.easeOut,
+                          constraints: const BoxConstraints(minHeight: 48),
+                          padding: const EdgeInsets.symmetric(vertical: 6),
+                          decoration: BoxDecoration(
                             color: isSelected
-                                ? AppColors.textPrimary
-                                : AppColors.textSecondary,
+                                ? AppColors.softGreen
+                                : Colors.transparent,
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Icon(
+                                isSelected ? item.activeIcon : item.icon,
+                                size: 20,
+                                color: isSelected
+                                    ? AppColors.textPrimary
+                                    : AppColors.textSecondary,
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                item.label,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: isSelected
+                                      ? FontWeight.w600
+                                      : FontWeight.w500,
+                                  letterSpacing: -0.1,
+                                  color: isSelected
+                                      ? AppColors.textPrimary
+                                      : AppColors.textSecondary,
+                                ),
+                              ),
+                            ],
                           ),
                         ),
-                      ],
-                    ),
-                  ),
+                      ),
+                    );
+                  }),
                 ),
-              );
-            }),
+              ),
+            ),
           ),
         ),
       ),

@@ -4,15 +4,13 @@ import 'package:langkah_karier/app/theme/app_colors.dart';
 import 'package:langkah_karier/features/assessment/presentation/competency_prep_screen.dart';
 import 'package:langkah_karier/features/cv_analysis/presentation/cv_analysis_screen.dart';
 import 'package:langkah_karier/features/cv_analysis/presentation/track_confirmation_screen.dart';
+import 'package:langkah_karier/features/learn/presentation/material_screen.dart';
 import 'package:langkah_karier/features/level_map/domain/level_node.dart';
 import 'package:langkah_karier/features/level_map/presentation/widgets/level_node_tile.dart';
 import 'package:langkah_karier/features/level_map/presentation/widgets/level_path_painter.dart';
 
 class LevelMapScreen extends StatefulWidget {
-  const LevelMapScreen({
-    super.key,
-    required this.appState,
-  });
+  const LevelMapScreen({super.key, required this.appState});
 
   final AppState appState;
 
@@ -28,7 +26,7 @@ class _LevelMapScreenState extends State<LevelMapScreen>
 
   static const double _stepHeight = 118;
   static const double _topPadding = 44;
-  static const double _bottomPadding = 52;
+  static const double _bottomPadding = 128;
 
   @override
   void initState() {
@@ -77,7 +75,7 @@ class _LevelMapScreenState extends State<LevelMapScreen>
           return SafeArea(
             bottom: false,
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(20, 24, 20, 28),
+              padding: const EdgeInsets.fromLTRB(24, 24, 24, 116),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
@@ -141,7 +139,8 @@ class _LevelMapScreenState extends State<LevelMapScreen>
                 child: LayoutBuilder(
                   builder: (context, constraints) {
                     final mapWidth = constraints.maxWidth;
-                    final mapHeight = _topPadding +
+                    final mapHeight =
+                        _topPadding +
                         (levels.length - 1) * _stepHeight +
                         _bottomPadding;
 
@@ -158,7 +157,9 @@ class _LevelMapScreenState extends State<LevelMapScreen>
                       0.24,
                     ];
 
-                    final nodeCenters = List<Offset>.generate(levels.length, (i) {
+                    final nodeCenters = List<Offset>.generate(levels.length, (
+                      i,
+                    ) {
                       final dx = mapWidth * xFractions[i];
                       final dy = mapHeight - _bottomPadding - (i * _stepHeight);
                       return Offset(dx, dy);
@@ -183,8 +184,8 @@ class _LevelMapScreenState extends State<LevelMapScreen>
                                       filledSegments: filledSegments,
                                       activeFillProgress:
                                           widget.appState.reduceMotion
-                                              ? 1.0
-                                              : _pathFillAnimation.value,
+                                          ? 1.0
+                                          : _pathFillAnimation.value,
                                     ),
                                   );
                                 },
@@ -196,7 +197,8 @@ class _LevelMapScreenState extends State<LevelMapScreen>
                                 mapWidth: mapWidth,
                                 node: levels[i],
                                 alignLabelRight: xFractions[i] <= 0.5,
-                                onTap: () => _handleLevelTap(context, levels[i]),
+                                onTap: () =>
+                                    _handleLevelTap(context, levels[i]),
                               ),
                           ],
                         ),
@@ -254,14 +256,12 @@ class _LevelMapScreenState extends State<LevelMapScreen>
                 const SizedBox(height: 8),
                 const _RuleLine(
                   icon: Icons.timer_outlined,
-                  text:
-                      'Timer per soal mengikuti tingkat kesulitan (Mudah 60 dtk, Sedang 90 dtk, Sulit 120 dtk). Jawaban & waktu menentukan kesulitan berikutnya.',
+                  text: 'Timer per soal mengikuti tingkat kesulitan (Mudah 60 dtk, Sedang 90 dtk, Sulit 120 dtk). Jawaban & waktu menentukan kesulitan berikutnya.',
                 ),
                 const SizedBox(height: 8),
                 const _RuleLine(
                   icon: Icons.videocam_outlined,
-                  text:
-                      'Kamera & mikrofon wajib aktif dan tetap di aplikasi. Setelah 3 peringatan, tes ditutup dengan nilai 0.',
+                  text: 'Kamera & mikrofon wajib aktif dan tetap di aplikasi. Setelah 3 peringatan, tes ditutup dengan nilai 0.',
                 ),
                 const SizedBox(height: 20),
                 SizedBox(
@@ -272,6 +272,25 @@ class _LevelMapScreenState extends State<LevelMapScreen>
                       await _startLevelAssessment(context, node);
                     },
                     child: Text('Mulai Level ${node.level}'),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton(
+                    onPressed: () {
+                      Navigator.of(sheetContext).pop();
+                      Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => MaterialScreen(
+                            appState: widget.appState,
+                            levelNode: node,
+                            openedFromLevelMap: true,
+                          ),
+                        ),
+                      );
+                    },
+                    child: const Text('Baca Materi Fondasi Dulu'),
                   ),
                 ),
               ],
@@ -302,10 +321,8 @@ class _LevelMapScreenState extends State<LevelMapScreen>
     if (!context.mounted) return;
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) => CompetencyPrepScreen(
-          appState: widget.appState,
-          levelNode: node,
-        ),
+        builder: (_) =>
+            CompetencyPrepScreen(appState: widget.appState, levelNode: node),
       ),
     );
   }
@@ -343,10 +360,7 @@ class _PositionedLevelTile extends StatelessWidget {
 }
 
 class _RuleLine extends StatelessWidget {
-  const _RuleLine({
-    required this.icon,
-    required this.text,
-  });
+  const _RuleLine({required this.icon, required this.text});
 
   final IconData icon;
   final String text;
@@ -361,9 +375,8 @@ class _RuleLine extends StatelessWidget {
         Expanded(
           child: Text(
             text,
-            style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                  color: AppColors.textPrimary,
-                ),
+            style: Theme.of(context).textTheme.bodySmall
+                ?.copyWith(color: AppColors.textPrimary),
           ),
         ),
       ],

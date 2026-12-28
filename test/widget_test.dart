@@ -15,15 +15,16 @@ void main() {
 
       // 1. Splash screen
       expect(find.text('VERUJI'), findsOneWidget);
-      await tester.pump(const Duration(milliseconds: 1600));
-      await tester.pump(const Duration(milliseconds: 600));
+      await tester.pump(const Duration(milliseconds: 2300));
+      await tester.pump(const Duration(milliseconds: 1900));
       await tester.pumpAndSettle();
 
-      // 2. Layar Selamat Datang
-      expect(find.text('Daftar Akun'), findsOneWidget);
-      expect(find.text('Masuk'), findsOneWidget);
+      // 2. Layar Selamat Datang (sesuai Figma 8:605 & 8:622)
+      expect(find.text('Mulai Perjalanan Baru'), findsOneWidget);
+      expect(find.text('Sudah Punya Akun? Masuk'), findsOneWidget);
+      expect(find.text('Pemetaan Arah & CV'), findsOneWidget);
 
-      await tester.tap(find.text('Masuk'));
+      await tester.tap(find.text('Sudah Punya Akun? Masuk'));
       await tester.pumpAndSettle();
 
       // 3. Layar Masuk
@@ -39,7 +40,8 @@ void main() {
       await tester.pumpAndSettle();
 
       // 4. Beranda kondisi nol (0%)
-      expect(find.text('Progres perjalanan: 0%'), findsOneWidget);
+      expect(find.text('Progres perjalanan'), findsOneWidget);
+      expect(find.text('0%'), findsOneWidget);
       await tester.tap(find.text('Pilih Bidang Sendiri'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Frontend Development'));

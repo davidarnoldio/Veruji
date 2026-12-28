@@ -1,4 +1,3 @@
-import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 import 'package:langkah_karier/app/theme/app_colors.dart';
 import 'package:langkah_karier/app/theme/app_typography.dart';
@@ -42,14 +41,7 @@ class CbtCameraFrame extends StatelessWidget {
               fit: StackFit.expand,
               children: [
                 if (controller.isCameraReady)
-                  FittedBox(
-                    fit: BoxFit.cover,
-                    child: SizedBox(
-                      width: controller.cameraController!.value.previewSize?.height ?? 320,
-                      height: controller.cameraController!.value.previewSize?.width ?? 480,
-                      child: CameraPreview(controller.cameraController!),
-                    ),
-                  )
+                  controller.buildPreviewWidget()
                 else
                   Center(
                     child: Padding(
@@ -207,16 +199,7 @@ class CbtLiveProctoringMonitor extends StatelessWidget {
                       height: 48,
                       color: AppColors.cameraFrame,
                       child: isLive
-                          ? FittedBox(
-                              fit: BoxFit.cover,
-                              child: SizedBox(
-                                width: controller.cameraController!.value.previewSize?.height ?? 60,
-                                height: controller.cameraController!.value.previewSize?.width ?? 80,
-                                child: CameraPreview(
-                                  controller.cameraController!,
-                                ),
-                              ),
-                            )
+                          ? controller.buildPreviewWidget()
                           : const Icon(
                               Icons.videocam_outlined,
                               color: Colors.white70,

@@ -28,14 +28,18 @@ class LevelPathPainter extends CustomPainter {
       ..strokeWidth = 6
       ..strokeCap = StrokeCap.round;
 
+    final gradientShader = AppColors.primaryGradient.createShader(
+      Rect.fromLTWH(0, 0, size.width, size.height),
+    );
+
     final completedPaint = Paint()
-      ..color = AppColors.emerald
+      ..shader = gradientShader
       ..style = PaintingStyle.stroke
       ..strokeWidth = 6
       ..strokeCap = StrokeCap.round;
 
     final activePaint = Paint()
-      ..color = const Color.fromARGB(255, 1, 1, 1)
+      ..shader = gradientShader
       ..style = PaintingStyle.stroke
       ..strokeWidth = 6
       ..strokeCap = StrokeCap.round;

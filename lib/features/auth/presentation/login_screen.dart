@@ -21,6 +21,7 @@ class _LoginScreenState extends State<LoginScreen> {
   final TextEditingController _emailController = TextEditingController();
   final TextEditingController _passwordController = TextEditingController();
   bool _obscurePassword = true;
+  bool _isSubmitting = false;
   String? _error;
 
   @override
@@ -30,7 +31,8 @@ class _LoginScreenState extends State<LoginScreen> {
     super.dispose();
   }
 
-  void _submit() {
+  Future<void> _submit() async {
+    if (_isSubmitting) return;
     final email = _emailController.text.trim();
     final password = _passwordController.text;
     if (email.isEmpty || !email.contains('@')) {
@@ -42,7 +44,23 @@ class _LoginScreenState extends State<LoginScreen> {
       return;
     }
 
-    widget.appState.signIn(email: email);
+    setState(() {
+      _isSubmitting = true;
+      _error = null;
+    });
+
+    final authError = await widget.appState.signInWithFirebase(
+      email: email,
+      password: password,
+    );
+    if (!mounted) return;
+    if (authError != null) {
+      setState(() {
+        _isSubmitting = false;
+        _error = authError;
+      });
+      return;
+    }
     Navigator.of(context).popUntil((route) => route.isFirst);
   }
 
@@ -117,8 +135,8 @@ class _LoginScreenState extends State<LoginScreen> {
             SizedBox(
               width: double.infinity,
               child: FilledButton(
-                onPressed: _submit,
-                child: const Text('Masuk'),
+                onPressed: _isSubmitting ? null : _submit,
+                child: Text(_isSubmitting ? 'Memproses...' : 'Masuk'),
               ),
             ),
             const SizedBox(height: 16),
