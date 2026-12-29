@@ -44,9 +44,56 @@ interface AssessmentSession {
   createdAt: number;
 }
 
-// Penyimpanan sementara in-memory (di produksi diganti Cloud Firestore).
+// Penyimpanan sesi aktif, bank soal lintas pengguna (hemat biaya AI), & batas percobaan.
 const sessions = new Map<string, AssessmentSession>();
 const reportedQuestions = new Set<string>();
+const questionBank = new Map<string, Array<Omit<StoredQuestion, 'id'>>>();
+const attemptLimits = new Map<string, { windowStart: number; count: number }>();
+
+const QUESTION_BANK_MAX_PER_BUCKET = 30;
+const ATTEMPT_WINDOW_MS = 60 * 60 * 1000; // 1 jam
+const MAX_ATTEMPTS_PER_WINDOW = 10;
+
+function pickUnseenFromBank(
+  bucketKey: string,
+  count: number,
+  seenPrompts: string[],
+): Array<Omit<StoredQuestion, 'id'>> | null {
+  const pool = questionBank.get(bucketKey);
+  if (!pool || pool.length < count) return null;
+  const seenSet = new Set(seenPrompts.map((p) => p.trim().toLowerCase()));
+  const unseen = pool.filter((q) => !seenSet.has(q.prompt.trim().toLowerCase()));
+  if (unseen.length < count) return null;
+
+  // Acak Fisher-Yates agar tiap pengguna mendapat kombinasi soal berbeda.
+  const shuffled = [...unseen];
+  for (let i = shuffled.length - 1; i > 0; i--) {
+    const j = crypto.randomInt(0, i + 1);
+    [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+  }
+  return shuffled.slice(0, count);
+}
+
+function saveToQuestionBank(
+  bucketKey: string,
+  questions: Array<Omit<StoredQuestion, 'id'>>,
+): void {
+  const existing = questionBank.get(bucketKey) ?? [];
+  const existingPrompts = new Set(
+    existing.map((q) => q.prompt.trim().toLowerCase()),
+  );
+  for (const q of questions) {
+    const norm = q.prompt.trim().toLowerCase();
+    if (!existingPrompts.has(norm)) {
+      existing.push(q);
+      existingPrompts.add(norm);
+    }
+  }
+  if (existing.length > QUESTION_BANK_MAX_PER_BUCKET) {
+    existing.splice(0, existing.length - QUESTION_BANK_MAX_PER_BUCKET);
+  }
+  questionBank.set(bucketKey, existing);
+}
 
 function questionCountFor(level: number, mode: string): number {
   if (mode === 'daily_quest') return 4;
@@ -576,11 +623,6 @@ app.post('/api/cv/analyze', async (req, res) => {
 
 app.post('/api/assessment/generate', async (req, res) => {
   try {
-    if (!apiKey) {
-      res.status(503).json({ error: 'GEMINI_API_KEY belum dikonfigurasi di server.' });
-      return;
-    }
-
     const {
       track = 'frontend',
       level = 1,
@@ -590,7 +632,25 @@ app.post('/api/assessment/generate', async (req, res) => {
       seenQuestionPrompts = [],
       targetJobRequirements = '',
       moduleMaterialContext = '',
+      userId = '',
     } = req.body ?? {};
+
+    // Batasi percobaan per pengguna/IP (maks. 10x/jam) untuk menjaga biaya AI.
+    const rateKey = String(userId || req.ip || 'anonymous');
+    const now = Date.now();
+    const entry = attemptLimits.get(rateKey);
+    if (entry && now - entry.windowStart < ATTEMPT_WINDOW_MS) {
+      if (entry.count >= MAX_ATTEMPTS_PER_WINDOW) {
+        res.status(429).json({
+          error:
+            'Batas percobaan tes per jam tercapai (maks. 10 kali/jam). Istirahat sejenak lalu coba lagi.',
+        });
+        return;
+      }
+      entry.count += 1;
+    } else {
+      attemptLimits.set(rateKey, { windowStart: now, count: 1 });
+    }
 
     const count = questionCountFor(Number(level), String(mode));
     const plan = difficultyPlanFor(
@@ -599,48 +659,82 @@ app.post('/api/assessment/generate', async (req, res) => {
       count,
     );
 
-    const prompt = [
-      'Kamu adalah pembuat soal asesmen karier TI untuk aplikasi Veruji dalam bahasa Indonesia.',
-      `Bidang karier: ${track}. Level: ${level} dari 10. Mode: ${mode}.`,
-      `Buat tepat ${count} soal unik dengan urutan tingkat kesulitan: ${plan.join(', ')}.`,
-      'ATURAN WAJIB:',
-      '- HANYA gunakan tipe "essay" atau "syntaxCompletion" (JANGAN pernah membuat pilihan ganda).',
-      '- Untuk "syntaxCompletion", isi codeBefore dan codeAfter dengan potongan kode realistis di mana pengguna cukup melengkapi bagian sintaks yang kosong.',
-      '- Untuk "essay", kosongkan codeBefore dan codeAfter.',
-      '- Sertakan "rubric" penilaian objektif yang jelas untuk setiap soal.',
-      moduleMaterialContext
-        ? `- WAJIB SELARAS DENGAN MATERI MODUL: Semua soal harus menguji konsep dan sintaks yang diajarkan dalam materi fondasi berikut agar mahasiswa yang membaca modul dapat menjawab dengan baik:\n${moduleMaterialContext}`
-        : '',
-      retrainTopics.length > 0
-        ? `- Wajib sisipkan variasi soal baru untuk topik yang sebelumnya salah/lambat: ${retrainTopics.join(', ')}.`
-        : '',
-      targetJobRequirements
-        ? `- Sesuaikan konteks soal dengan syarat lowongan target: ${targetJobRequirements}.`
-        : '',
-      seenQuestionPrompts.length > 0
-        ? `- JANGAN mengulang soal yang mirip dengan daftar ini: ${seenQuestionPrompts.slice(0, 10).join(' | ')}.`
-        : '',
-    ]
-      .filter(Boolean)
-      .join('\n');
+    const bucketKey = `${track}:L${level}:${mode}:${adaptiveDifficulty}`;
+    const hasCustomContext =
+      String(targetJobRequirements).trim().length > 0 ||
+      (Array.isArray(retrainTopics) && retrainTopics.length > 0);
+    const seenList = Array.isArray(seenQuestionPrompts)
+      ? seenQuestionPrompts.map((s) => String(s))
+      : [];
 
-    const response = await ai.models.generateContent({
-      model: MODEL,
-      contents: prompt,
-      config: {
-        responseMimeType: 'application/json',
-        responseJsonSchema: generateResponseSchema,
-      },
-    });
+    // 1. Coba layani dari bank soal lintas pengguna (0 biaya AI) jika tersedia soal yang belum pernah dilihat user.
+    let rawQuestions: Array<Omit<StoredQuestion, 'id'>> | null = null;
+    let source: 'question_bank' | 'gemini_ai' = 'gemini_ai';
+    if (!hasCustomContext) {
+      rawQuestions = pickUnseenFromBank(bucketKey, count, seenList);
+      if (rawQuestions) {
+        source = 'question_bank';
+      }
+    }
 
-    const parsed = JSON.parse(response.text ?? '{}') as {
-      questions?: Array<Omit<StoredQuestion, 'id'>>;
-    };
+    // 2. Jika bank soal belum cukup untuk pengguna ini, buat soal baru via Gemini API lalu simpan ke bank soal.
+    if (!rawQuestions) {
+      if (!apiKey) {
+        res.status(503).json({
+          error: 'GEMINI_API_KEY belum dikonfigurasi di server.',
+        });
+        return;
+      }
 
-    const rawQuestions = parsed.questions ?? [];
-    if (rawQuestions.length === 0) {
-      res.status(502).json({ error: 'AI tidak mengembalikan daftar soal yang valid.' });
-      return;
+      const prompt = [
+        'Kamu adalah pembuat soal asesmen karier TI untuk aplikasi Veruji dalam bahasa Indonesia.',
+        `Bidang karier: ${track}. Level: ${level} dari 10. Mode: ${mode}.`,
+        `Buat tepat ${count} soal unik dengan urutan tingkat kesulitan: ${plan.join(', ')}.`,
+        'ATURAN WAJIB:',
+        '- HANYA gunakan tipe "essay" atau "syntaxCompletion" (JANGAN pernah membuat pilihan ganda).',
+        '- Untuk "syntaxCompletion", isi codeBefore dan codeAfter dengan potongan kode realistis di mana pengguna cukup melengkapi bagian sintaks yang kosong.',
+        '- Untuk "essay", kosongkan codeBefore dan codeAfter.',
+        '- Sertakan "rubric" penilaian objektif yang jelas untuk setiap soal.',
+        moduleMaterialContext
+          ? `- WAJIB SELARAS DENGAN MATERI MODUL: Semua soal harus menguji konsep dan sintaks yang diajarkan dalam materi fondasi berikut agar mahasiswa yang membaca modul dapat menjawab dengan baik:\n${moduleMaterialContext}`
+          : '',
+        retrainTopics.length > 0
+          ? `- Wajib sisipkan variasi soal baru untuk topik yang sebelumnya salah/lambat: ${retrainTopics.join(', ')}.`
+          : '',
+        targetJobRequirements
+          ? `- Sesuaikan konteks soal dengan syarat lowongan target: ${targetJobRequirements}.`
+          : '',
+        seenList.length > 0
+          ? `- JANGAN mengulang soal yang mirip dengan daftar ini: ${seenList.slice(0, 10).join(' | ')}.`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const response = await ai.models.generateContent({
+        model: MODEL,
+        contents: prompt,
+        config: {
+          responseMimeType: 'application/json',
+          responseJsonSchema: generateResponseSchema,
+        },
+      });
+
+      const parsed = JSON.parse(response.text ?? '{}') as {
+        questions?: Array<Omit<StoredQuestion, 'id'>>;
+      };
+
+      rawQuestions = parsed.questions ?? [];
+      if (rawQuestions.length === 0) {
+        res.status(502).json({
+          error: 'AI tidak mengembalikan daftar soal yang valid.',
+        });
+        return;
+      }
+
+      if (!hasCustomContext) {
+        saveToQuestionBank(bucketKey, rawQuestions);
+      }
     }
 
     const sessionId = crypto.randomUUID();
@@ -667,7 +761,10 @@ app.post('/api/assessment/generate', async (req, res) => {
     // Kirim soal ke Flutter TANPA rubrik/kunci jawaban.
     res.json({
       sessionId,
-      questions: storedQuestions.map(({ rubric: _rubric, ...clientQuestion }) => clientQuestion),
+      source,
+      questions: storedQuestions.map(
+        ({ rubric: _rubric, ...clientQuestion }) => clientQuestion,
+      ),
     });
   } catch (err) {
     console.error('[generate]', err);

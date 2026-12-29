@@ -430,6 +430,23 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  /// Memeriksa lintas akun di `face_registry` apakah wajah [candidate] sudah
+  /// terdaftar pada akun VERUJI lain (aturan 1 wajah = 1 akun).
+  Future<bool> isFaceDuplicateOnAnotherAccount(
+    FaceBiometricSignature candidate,
+  ) async {
+    if (!_firebase.isReady) return false;
+    final otherSigs =
+        await _firebase.fetchOtherFaceSignatures(_firebase.currentUid);
+    for (final raw in otherSigs) {
+      final existing = FaceBiometricSignature.fromJson(raw);
+      if (candidate.distanceTo(existing) <= 0.12) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   Future<void> saveRegisteredFaceProfile({
     required String ownerEmail,
     required FaceBiometricSignature signature,
@@ -448,6 +465,10 @@ class AppState extends ChangeNotifier {
     );
     notifyListeners();
     _syncToFirestore();
+    final uid = _firebase.currentUid;
+    if (uid != null) {
+      unawaited(_firebase.saveFaceSignatureToRegistry(uid, signature.toJson()));
+    }
   }
 
   void markFaceRegistered() {

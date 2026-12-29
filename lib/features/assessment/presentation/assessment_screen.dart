@@ -12,6 +12,7 @@ import 'package:langkah_karier/features/assessment/presentation/assessment_resul
 import 'package:langkah_karier/features/assessment/presentation/widgets/code_completion_field.dart';
 import 'package:langkah_karier/features/learn/data/module_material_data.dart';
 import 'package:langkah_karier/features/level_map/domain/level_node.dart';
+import 'package:langkah_karier/features/proctoring/cbt_audio_proctoring_monitor.dart';
 import 'package:langkah_karier/features/proctoring/cbt_face_proctoring_controller.dart';
 import 'package:langkah_karier/features/proctoring/widgets/cbt_camera_overlay.dart';
 
@@ -43,6 +44,7 @@ class _AssessmentScreenState extends State<AssessmentScreen>
 
   late final TextEditingController _answerController;
   late final CbtFaceProctoringController _proctoringController;
+  late final CbtAudioProctoringMonitor _audioMonitor;
 
   int _currentIndex = 0;
   int _violationCount = 0;
@@ -69,6 +71,13 @@ class _AssessmentScreenState extends State<AssessmentScreen>
       onViolationTriggered: (reason) => _handleViolation(reason: reason),
       onCameraObstructedTriggered: _handleCameraObstructed,
     )..initialize();
+    _audioMonitor = CbtAudioProctoringMonitor(
+      onSuspiciousAudio: (reason) {
+        if (!_isFinished && !_isDialogOpen && !_isLoadingQuestions) {
+          _handleViolation(reason: reason);
+        }
+      },
+    )..start();
     _loadQuestions();
   }
 
@@ -107,6 +116,7 @@ class _AssessmentScreenState extends State<AssessmentScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _questionTimer?.cancel();
+    _audioMonitor.dispose();
     _proctoringController.dispose();
     _answerController.dispose();
     super.dispose();
@@ -223,6 +233,7 @@ class _AssessmentScreenState extends State<AssessmentScreen>
   Future<void> _terminateExamFailed() async {
     _isFinished = true;
     _questionTimer?.cancel();
+    await _audioMonitor.stop();
     await _proctoringController.releaseCamera();
     final terminatedResult = AssessmentResult(
       level: widget.levelNode.level,

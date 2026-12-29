@@ -212,6 +212,50 @@ class VerujiFirebaseService {
     } catch (_) {}
   }
 
+  /// Menyimpan tanda tangan rasio wajah (tanpa foto/PII) di `face_registry/{uid}`
+  /// untuk menegakkan aturan "1 wajah hanya untuk 1 akun" lintas pengguna.
+  Future<void> saveFaceSignatureToRegistry(
+    String uid,
+    Map<String, dynamic> signatureJson,
+  ) async {
+    final db = _db;
+    if (db == null || uid.isEmpty) return;
+    try {
+      await db.collection('face_registry').doc(uid).set(
+        {
+          'uid': uid,
+          'signature': signatureJson,
+          'updatedAt': FieldValue.serverTimestamp(),
+        },
+        SetOptions(merge: true),
+      );
+    } catch (_) {}
+  }
+
+  /// Mengambil daftar tanda tangan wajah akun lain (bukan milik [excludeUid])
+  /// untuk mendeteksi percobaan pendaftaran akun ganda dengan wajah yang sama.
+  Future<List<Map<String, dynamic>>> fetchOtherFaceSignatures(
+    String? excludeUid,
+  ) async {
+    final db = _db;
+    if (db == null) return const [];
+    try {
+      final snap = await db.collection('face_registry').limit(200).get();
+      final results = <Map<String, dynamic>>[];
+      for (final doc in snap.docs) {
+        if (excludeUid != null && doc.id == excludeUid) continue;
+        final data = doc.data();
+        final sig = data['signature'];
+        if (sig is Map<String, dynamic>) {
+          results.add(sig);
+        }
+      }
+      return results;
+    } catch (_) {
+      return const [];
+    }
+  }
+
   /// Memeriksa apakah akun Google yang baru dipilih sudah pernah menyelesaikan
   /// pendaftaran VERUJI (sudah memiliki kata sandi atau dokumen profil Firestore).
   Future<bool> isCurrentAccountAlreadyRegistered() async {
@@ -517,6 +561,7 @@ class VerujiFirebaseService {
           await doc.reference.delete();
         }
         await db.collection('users').doc(uid).delete();
+        await db.collection('face_registry').doc(uid).delete();
         final email = user?.email;
         if (email != null && email.contains('@')) {
           await db

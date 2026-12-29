@@ -57,6 +57,16 @@ rules_version = '2';
 //   - `create` requires authentication and uid == request.auth.uid.
 //   - `update` and `delete` require ownership (resource.data.uid == request.auth.uid).
 //
+// Collection: face_registry
+// Document ID: {userId} (must equal request.auth.uid on writes)
+// Fields (strictly only these allowed; NO raw photo, NO email, NO PII):
+//   - uid: string (required, 1..128 chars, must equal {userId} and request.auth.uid, immutable)
+//   - signature: map (required, 5 numeric landmark ratios validated by isValidFaceSignature)
+//   - updatedAt: timestamp | ISO-8601 string (optional)
+// Access:
+//   - `read` requires authentication so newly registering users can check duplicate face signatures ("1 wajah = 1 akun").
+//   - `create`, `update`, `delete` require ownership (request.auth.uid == {userId}) and full schema validation.
+//
 // ===============================================================
 
 service cloud.firestore {
@@ -315,6 +325,18 @@ service cloud.firestore {
         (!('updatedAt' in data) || isValidTimestampOrDateString(data.updatedAt));
     }
 
+    function isValidFaceRegistryEntry(data, userId) {
+      return hasRequiredFields(['uid', 'signature']) &&
+        hasOnlyAllowedFields(['uid', 'signature', 'updatedAt']) &&
+        data.uid is string &&
+        data.uid.size() >= 1 &&
+        data.uid.size() <= 128 &&
+        data.uid == userId &&
+        data.uid == request.auth.uid &&
+        isValidFaceSignature(data.signature) &&
+        (!('updatedAt' in data) || isValidTimestampOrDateString(data.updatedAt));
+    }
+
     // ===============================================================
     // Collection Rules
     // ===============================================================
@@ -349,6 +371,17 @@ service cloud.firestore {
         isValidEmailRegistryEntry(request.resource.data) &&
         request.resource.data.uid == resource.data.uid;
       allow delete: if isOwner(resource.data.uid);
+    }
+
+    // Cross-account duplicate face signature registry ("1 wajah = 1 akun"; PII-free 5-ratio geometry only)
+    match /face_registry/{userId} {
+      allow read: if isAuthenticated();
+      allow create: if isOwner(userId) &&
+        isValidFaceRegistryEntry(request.resource.data, userId);
+      allow update: if isOwner(userId) &&
+        isValidFaceRegistryEntry(request.resource.data, userId) &&
+        request.resource.data.uid == resource.data.uid;
+      allow delete: if isOwner(userId);
     }
 
     // Default deny-all rule for all other paths

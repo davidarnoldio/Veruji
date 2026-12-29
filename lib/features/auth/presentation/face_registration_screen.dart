@@ -131,7 +131,6 @@ class _FaceRegistrationScreenState extends State<FaceRegistrationScreen> {
     if (_isSaving) return;
     setState(() => _isSaving = true);
 
-    final photoPath = await _proctoringController.captureReferencePhoto();
     final email = widget.pendingEmail ?? widget.appState.userEmail;
     final signature = _capturedSignature ??
         const FaceBiometricSignature(
@@ -142,6 +141,40 @@ class _FaceRegistrationScreenState extends State<FaceRegistrationScreen> {
           mouthToNoseRatio: 0.26,
         );
 
+    // Aturan 1 wajah = 1 akun: cek duplikasi wajah lintas akun sebelum menyimpan.
+    if (_capturedSignature != null) {
+      final isDuplicate =
+          await widget.appState.isFaceDuplicateOnAnotherAccount(signature);
+      if (!mounted) return;
+      if (isDuplicate) {
+        setState(() {
+          _isSaving = false;
+          _stableStartedAt = null;
+          _capturedSignature = null;
+          _stage = _RegistrationStage.alignStraight;
+        });
+        await showDialog<void>(
+          context: context,
+          builder: (dialogContext) {
+            return AlertDialog(
+              title: const Text('Wajah Sudah Terdaftar'),
+              content: const Text(
+                'Wajah ini sudah terdaftar pada akun VERUJI lain. Satu wajah hanya dapat digunakan untuk satu akun. Silakan masuk menggunakan akun Anda yang sudah terdaftar.',
+              ),
+              actions: [
+                FilledButton(
+                  onPressed: () => Navigator.of(dialogContext).pop(),
+                  child: const Text('Mengerti'),
+                ),
+              ],
+            );
+          },
+        );
+        return;
+      }
+    }
+
+    final photoPath = await _proctoringController.captureReferencePhoto();
     await widget.appState.saveRegisteredFaceProfile(
       ownerEmail: email,
       signature: signature,
