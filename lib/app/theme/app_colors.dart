@@ -75,6 +75,27 @@ abstract final class AppColors {
     colors: [primary, primaryGradientEnd],
   );
 
+  // Token khusus sistem desain autentikasi VERUJI (Swiss Minimalism + Editorial).
+  static const Color authPrimary = Color(0xFFA8BF4F);
+  static const Color authPrimaryLight = Color(0xFFE7F2A0);
+  static const Color authPrimaryDark = Color(0xFF52651E);
+  static const Color authSelectedSurface = Color(0xFFF2F6E4);
+  static const Color authBackground = Color(0xFFF8F9F6);
+  static const Color authSurface = Color(0xFFFFFFFF);
+  static const Color authTextPrimary = Color(0xFF191C18);
+  static const Color authTextSecondary = Color(0xFF777C73);
+  static const Color authBorder = Color(0xFFE3E6DE);
+  static const Color authError = Color(0xFFDC4444);
+  static const Color authErrorSurface = Color(0xFFFEF2F2);
+  static const Color authSuccess = Color(0xFF388E3C);
+  static const Color authSuccessSurface = Color(0xFFEDF7EE);
+
+  static const LinearGradient authPrimaryGradient = LinearGradient(
+    begin: Alignment.centerLeft,
+    end: Alignment.centerRight,
+    colors: [authPrimary, authPrimaryLight],
+  );
+
   // Alias kompatibilitas lintas fitur.
   static const Color navy = textPrimary;
   static const Color blue = primaryInk;

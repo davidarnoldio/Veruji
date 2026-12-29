@@ -1,7 +1,10 @@
 import 'package:flutter/material.dart';
+import 'package:langkah_karier/core/widgets/editorial_stagger.dart';
 
-/// Transisi halaman halus Veruji (fade + geser tipis yang tenang).
-/// Otomatis nonaktif saat preferensi "Kurangi gerakan" aktif (`disableAnimations`).
+/// Transisi halaman global VERUJI bergaya Editorial Stagger (duration 1x).
+/// - Halaman masuk: fade + lift vertikal halus + scale ringan dengan kurva editorial.
+/// - Halaman keluar: mundur lembut agar terasa berlapis dan tenang.
+/// - Otomatis nonaktif saat preferensi "Kurangi gerakan" aktif (`disableAnimations`).
 class VerujiPageTransitionsBuilder extends PageTransitionsBuilder {
   const VerujiPageTransitionsBuilder();
 
@@ -17,33 +20,58 @@ class VerujiPageTransitionsBuilder extends PageTransitionsBuilder {
       return child;
     }
 
-    final curved = CurvedAnimation(
+    final enterCurved = CurvedAnimation(
       parent: animation,
-      curve: Curves.easeOutCubic,
-      reverseCurve: Curves.easeInCubic,
+      curve: EditorialMotion.enterCurve,
+      reverseCurve: EditorialMotion.exitCurve,
+    );
+
+    final enterFade = Tween<double>(begin: 0.0, end: 1.0).animate(
+      CurvedAnimation(
+        parent: animation,
+        curve: const Interval(0.0, 0.78, curve: Curves.easeOut),
+        reverseCurve: EditorialMotion.exitCurve,
+      ),
     );
 
     final slideIn = Tween<Offset>(
-      begin: const Offset(0.04, 0),
+      begin: const Offset(0, 0.032),
       end: Offset.zero,
-    ).animate(curved);
+    ).animate(enterCurved);
+
+    final scaleIn = Tween<double>(
+      begin: 0.988,
+      end: 1.0,
+    ).animate(enterCurved);
 
     final secondaryCurved = CurvedAnimation(
       parent: secondaryAnimation,
-      curve: Curves.easeOutCubic,
+      curve: EditorialMotion.enterCurve,
     );
+
     final slideOut = Tween<Offset>(
       begin: Offset.zero,
-      end: const Offset(-0.025, 0),
+      end: const Offset(0, -0.015),
+    ).animate(secondaryCurved);
+
+    final scaleOut = Tween<double>(
+      begin: 1.0,
+      end: 0.985,
     ).animate(secondaryCurved);
 
     return SlideTransition(
       position: slideOut,
-      child: FadeTransition(
-        opacity: curved,
-        child: SlideTransition(
-          position: slideIn,
-          child: child,
+      child: ScaleTransition(
+        scale: scaleOut,
+        child: FadeTransition(
+          opacity: enterFade,
+          child: SlideTransition(
+            position: slideIn,
+            child: ScaleTransition(
+              scale: scaleIn,
+              child: child,
+            ),
+          ),
         ),
       ),
     );

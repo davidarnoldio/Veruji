@@ -26,16 +26,21 @@ class VerujiLogoMark extends StatelessWidget {
     final hasContainer = showContainer ?? true;
     final progress = drawProgress.clamp(0.0, 1.0);
     final padding = hasContainer ? size * 0.14 : 0.0;
+    final renderDim = (size - padding * 2).clamp(16.0, 512.0);
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final cachePx = (renderDim * dpr).round().clamp(32, 512);
 
     Widget logo = Padding(
       padding: EdgeInsets.all(padding),
       child: Image.asset(
         assetPath,
-        width: size - padding * 2,
-        height: size - padding * 2,
+        width: renderDim,
+        height: renderDim,
+        cacheWidth: cachePx,
+        cacheHeight: cachePx,
         fit: BoxFit.contain,
         gaplessPlayback: true,
-        filterQuality: FilterQuality.high,
+        filterQuality: FilterQuality.medium,
       ),
     );
 
@@ -44,8 +49,8 @@ class VerujiLogoMark extends StatelessWidget {
         child: Align(
           alignment: Alignment.centerLeft,
           widthFactor: progress.clamp(0.01, 1.0),
-          child: Opacity(
-            opacity: progress.clamp(0.0, 1.0),
+          child: FadeTransition(
+            opacity: AlwaysStoppedAnimation<double>(progress.clamp(0.0, 1.0)),
             child: logo,
           ),
         ),

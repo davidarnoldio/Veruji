@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:langkah_karier/app/state/app_state.dart';
 import 'package:langkah_karier/app/state/proposal_models.dart';
 import 'package:langkah_karier/app/theme/app_colors.dart';
+import 'package:langkah_karier/core/widgets/editorial_stagger.dart';
 import 'package:langkah_karier/core/widgets/veruji_skeletons.dart';
 import 'package:langkah_karier/core/widgets/veruji_stitch_widgets.dart';
 import 'package:langkah_karier/features/level_map/domain/level_node.dart';
@@ -410,7 +411,7 @@ class _CvAnalysisScreenState extends State<CvAnalysisScreen> {
           body: SafeArea(
             child: ListView(
               padding: const EdgeInsets.fromLTRB(24, 8, 24, 32),
-              children: [
+              children: buildEditorialStaggerChildren([
                 // 1. Single CV Upload Zone
                 Text(
                   'Temukan arah karier IT Anda.',
@@ -963,7 +964,7 @@ class _CvAnalysisScreenState extends State<CvAnalysisScreen> {
                     ),
                   ),
                 ],
-              ],
+              ]),
             ),
           ),
         );

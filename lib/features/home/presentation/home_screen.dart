@@ -4,6 +4,7 @@ import 'package:langkah_karier/app/state/proposal_models.dart';
 import 'package:langkah_karier/app/theme/app_colors.dart';
 import 'package:langkah_karier/app/theme/app_typography.dart';
 import 'package:langkah_karier/core/utils/duration_formatter.dart';
+import 'package:langkah_karier/core/widgets/editorial_stagger.dart';
 import 'package:langkah_karier/core/widgets/veruji_logo_mark.dart';
 import 'package:langkah_karier/core/widgets/veruji_stitch_widgets.dart';
 import 'package:langkah_karier/features/cv_analysis/presentation/cv_analysis_screen.dart';
@@ -53,7 +54,7 @@ class _HomeScreenState extends State<HomeScreen> {
               SliverPadding(
                 padding: const EdgeInsets.fromLTRB(24, 14, 24, 120),
                 sliver: SliverList.list(
-                  children: [
+                  children: buildEditorialStaggerChildren([
                     _TopBrandBar(
                       hasNotification: widget.appState.notifications.isNotEmpty,
                       onOpenSettings: () => _showRuleAndMotionSheet(context),
@@ -306,7 +307,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         ),
                       ),
                     ],
-                  ],
+                  ]),
                 ),
               ),
             ],

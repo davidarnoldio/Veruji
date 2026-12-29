@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:langkah_karier/app/state/app_state.dart';
 import 'package:langkah_karier/app/theme/app_colors.dart';
+import 'package:langkah_karier/core/widgets/editorial_stagger.dart';
 import 'package:langkah_karier/features/assessment/presentation/competency_prep_screen.dart';
 import 'package:langkah_karier/features/cv_analysis/presentation/cv_analysis_screen.dart';
 import 'package:langkah_karier/features/cv_analysis/presentation/track_confirmation_screen.dart';
@@ -78,7 +79,7 @@ class _LevelMapScreenState extends State<LevelMapScreen>
               padding: const EdgeInsets.fromLTRB(24, 24, 24, 116),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
+                children: buildEditorialStaggerChildren([
                   Text(
                     'Peta 10 Level',
                     style: Theme.of(context).textTheme.headlineLarge,
@@ -103,7 +104,7 @@ class _LevelMapScreenState extends State<LevelMapScreen>
                       child: const Text('Tentukan Arah Karier'),
                     ),
                   ),
-                ],
+                ]),
               ),
             ),
           );
@@ -117,21 +118,24 @@ class _LevelMapScreenState extends State<LevelMapScreen>
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(20, 18, 20, 14),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Peta 10 Level',
-                      style: Theme.of(context).textTheme.headlineMedium,
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      '${track.fullName} · Nilai lulus ${LevelNode.passingScore}',
-                      style: Theme.of(context).textTheme.bodySmall,
-                    ),
-                  ],
+              EditorialStaggerItem(
+                index: 0,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 18, 20, 14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Peta 10 Level',
+                        style: Theme.of(context).textTheme.headlineMedium,
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        '${track.fullName} · Nilai lulus ${LevelNode.passingScore}',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ],
+                  ),
                 ),
               ),
               const Divider(),
@@ -175,20 +179,25 @@ class _LevelMapScreenState extends State<LevelMapScreen>
                           clipBehavior: Clip.none,
                           children: [
                             Positioned.fill(
-                              child: AnimatedBuilder(
-                                animation: _pathFillAnimation,
-                                builder: (context, _) {
-                                  return CustomPaint(
-                                    painter: LevelPathPainter(
-                                      nodeCenters: nodeCenters,
-                                      filledSegments: filledSegments,
-                                      activeFillProgress:
-                                          widget.appState.reduceMotion
-                                          ? 1.0
-                                          : _pathFillAnimation.value,
-                                    ),
-                                  );
-                                },
+                              child: RepaintBoundary(
+                                child: AnimatedBuilder(
+                                  animation: _pathFillAnimation,
+                                  builder: (context, _) {
+                                    return CustomPaint(
+                                      isComplex: true,
+                                      willChange:
+                                          _pathFillController.isAnimating,
+                                      painter: LevelPathPainter(
+                                        nodeCenters: nodeCenters,
+                                        filledSegments: filledSegments,
+                                        activeFillProgress:
+                                            widget.appState.reduceMotion
+                                            ? 1.0
+                                            : _pathFillAnimation.value,
+                                      ),
+                                    );
+                                  },
+                                ),
                               ),
                             ),
                             for (var i = 0; i < levels.length; i++)

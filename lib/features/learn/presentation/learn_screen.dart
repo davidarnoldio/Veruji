@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:langkah_karier/app/state/app_state.dart';
 import 'package:langkah_karier/app/theme/app_colors.dart';
+import 'package:langkah_karier/core/widgets/editorial_stagger.dart';
 import 'package:langkah_karier/features/cv_analysis/presentation/cv_analysis_screen.dart';
 import 'package:langkah_karier/features/learn/presentation/chapter_test_screen.dart';
 import 'package:langkah_karier/features/learn/presentation/material_screen.dart';
@@ -30,7 +31,7 @@ class LearnScreen extends StatelessWidget {
               padding: const EdgeInsets.fromLTRB(24, 24, 24, 116),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
+                children: buildEditorialStaggerChildren([
                   const Text(
                     'Pusat Pembelajaran',
                     style: TextStyle(
@@ -63,7 +64,7 @@ class LearnScreen extends StatelessWidget {
                       child: const Text('Tentukan Arah Karier'),
                     ),
                   ),
-                ],
+                ]),
               ),
             ),
           );
@@ -76,7 +77,7 @@ class LearnScreen extends StatelessWidget {
           bottom: false,
           child: ListView(
             padding: const EdgeInsets.fromLTRB(24, 18, 24, 116),
-            children: [
+            children: buildEditorialStaggerChildren([
               Row(
                 children: [
                   const Text(
@@ -205,7 +206,7 @@ class LearnScreen extends StatelessWidget {
                   },
                 ),
               ],
-            ],
+            ]),
           ),
         );
       },

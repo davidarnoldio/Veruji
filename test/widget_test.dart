@@ -13,10 +13,10 @@ void main() {
     (tester) async {
       await tester.pumpWidget(const LangkahKarierApp());
 
-      // 1. Splash screen
+      // 1. Splash screen (tepat 4 detik)
       expect(find.text('VERUJI'), findsOneWidget);
-      await tester.pump(const Duration(milliseconds: 2300));
-      await tester.pump(const Duration(milliseconds: 1900));
+      await tester.pump(const Duration(milliseconds: 2500));
+      await tester.pump(const Duration(milliseconds: 1700));
       await tester.pumpAndSettle();
 
       // 2. Layar Selamat Datang (sesuai Figma 8:605 & 8:622)

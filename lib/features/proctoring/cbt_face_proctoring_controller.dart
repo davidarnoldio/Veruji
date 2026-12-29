@@ -57,19 +57,19 @@ class CbtFaceTelemetry {
 
   bool get hasAnomaly => anomalyReason != null;
 
-  /// Jarak wajah proporsional di dalam bingkai oval (tidak terlalu jauh/dekat).
-  bool get isGoodDistance => faceWidthRatio >= 0.22 && faceWidthRatio <= 0.78;
+  /// Jarak wajah proporsional di dalam bingkai oval (kompatibel webcam laptop & HP).
+  bool get isGoodDistance => faceWidthRatio >= 0.14 && faceWidthRatio <= 0.86;
 
   /// Syarat ketat registrasi wajah: tepat 1 wajah, kamera tidak terhalang,
-  /// lurus (≤10°), kedua mata terbuka, jarak proporsional, dan di tengah bingkai.
+  /// lurus (≤14°), kedua mata terbuka, jarak proporsional, dan di tengah bingkai.
   bool get isAlignedForRegistration =>
       !isCameraObstructed &&
       faceCount == 1 &&
-      yawDegrees.abs() <= 10 &&
-      pitchDegrees.abs() <= 10 &&
-      rollDegrees.abs() <= 10 &&
-      leftEyeOpenProb >= 0.50 &&
-      rightEyeOpenProb >= 0.50 &&
+      yawDegrees.abs() <= 14 &&
+      pitchDegrees.abs() <= 14 &&
+      rollDegrees.abs() <= 14 &&
+      leftEyeOpenProb >= 0.40 &&
+      rightEyeOpenProb >= 0.40 &&
       isFaceCentered &&
       isGoodDistance;
 
@@ -332,6 +332,18 @@ class CbtFaceProctoringController extends ChangeNotifier {
       return;
     }
 
+    // Jika model MediaPipe masih diunduh di latar belakang, tampilkan status informatif
+    // tanpa memicu anomali palsu!
+    final modelReady = raw['modelReady'] == true;
+    if (!modelReady) {
+      final err = raw['error'] as String?;
+      _telemetry = CbtFaceTelemetry(
+        anomalyReason: err ?? 'Menyiapkan deteksi wajah AI...',
+      );
+      notifyListeners();
+      return;
+    }
+
     final faceCount = (raw['faceCount'] as num?)?.toInt() ?? 0;
     final yaw = (raw['yawDegrees'] as num?)?.toDouble() ?? 0;
     final pitch = (raw['pitchDegrees'] as num?)?.toDouble() ?? 0;
@@ -589,17 +601,14 @@ class CbtFaceProctoringController extends ChangeNotifier {
     required bool cameraObstructed,
     required DateTime now,
   }) {
-    String? anomalyReason;
     double yaw = 0;
     double pitch = 0;
     double roll = 0;
     double leftEyeProb = 1.0;
     double rightEyeProb = 1.0;
-    bool eyesOpen = true;
     bool centered = false;
     double faceWidthRatio = 0;
     FaceBiometricSignature? signature;
-    bool identityMismatch = false;
 
     if (faces.isNotEmpty) {
       final face = faces.first;

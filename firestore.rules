@@ -45,6 +45,18 @@ rules_version = '2';
 //   - createdAt: timestamp | ISO-8601 string (optional on legacy, immutable once set)
 //   - updatedAt: timestamp | ISO-8601 string (optional)
 //
+// Collection: email_registry
+// Document ID: {emailKey} (base64url-encoded lowercase email, 1..350 chars)
+// Fields (strictly only these allowed):
+//   - uid: string (required, must equal request.auth.uid, immutable)
+//   - exists: bool (required, must be true)
+//   - updatedAt: timestamp | ISO-8601 string (optional)
+// Access:
+//   - Single-document `get` is publicly allowed for login existence checks.
+//   - `list` is strictly forbidden to prevent enumerating all registered emails.
+//   - `create` requires authentication and uid == request.auth.uid.
+//   - `update` and `delete` require ownership (resource.data.uid == request.auth.uid).
+//
 // ===============================================================
 
 service cloud.firestore {
@@ -107,6 +119,13 @@ service cloud.firestore {
 
     function isScoreInRange(val) {
       return val is int && val >= 0 && val <= 100;
+    }
+
+    function isValidEmailKey(emailKey) {
+      return emailKey is string &&
+        emailKey.size() >= 1 &&
+        emailKey.size() <= 350 &&
+        emailKey.matches("^[A-Za-z0-9_-]+={0,2}$");
     }
 
     // ===============================================================
@@ -286,6 +305,16 @@ service cloud.firestore {
         (!('id' in resource.data) || request.resource.data.id == resource.data.id);
     }
 
+    function isValidEmailRegistryEntry(data) {
+      return hasRequiredFields(['uid', 'exists']) &&
+        hasOnlyAllowedFields(['uid', 'exists', 'updatedAt']) &&
+        data.uid is string &&
+        data.uid == request.auth.uid &&
+        data.exists is bool &&
+        data.exists == true &&
+        (!('updatedAt' in data) || isValidTimestampOrDateString(data.updatedAt));
+    }
+
     // ===============================================================
     // Collection Rules
     // ===============================================================
@@ -306,6 +335,20 @@ service cloud.firestore {
           areApplicationImmutableFieldsUnchanged();
         allow delete: if isOwner(userId);
       }
+    }
+
+    // Minimal email existence registry (single-doc get for login UX, no listing)
+    match /email_registry/{emailKey} {
+      allow get: if true;
+      allow list: if false;
+      allow create: if isAuthenticated() &&
+        isValidEmailKey(emailKey) &&
+        isValidEmailRegistryEntry(request.resource.data);
+      allow update: if isOwner(resource.data.uid) &&
+        isValidEmailKey(emailKey) &&
+        isValidEmailRegistryEntry(request.resource.data) &&
+        request.resource.data.uid == resource.data.uid;
+      allow delete: if isOwner(resource.data.uid);
     }
 
     // Default deny-all rule for all other paths

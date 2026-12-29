@@ -3,6 +3,7 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:langkah_karier/app/state/app_state.dart';
 import 'package:langkah_karier/app/theme/app_colors.dart';
 import 'package:langkah_karier/app/theme/app_typography.dart';
+import 'package:langkah_karier/core/widgets/editorial_stagger.dart';
 import 'package:langkah_karier/core/widgets/veruji_logo_mark.dart';
 import 'package:langkah_karier/core/widgets/veruji_stitch_widgets.dart';
 import 'package:langkah_karier/features/assessment/presentation/widgets/device_check_dialog.dart';
@@ -36,7 +37,7 @@ class ProfileScreen extends StatelessWidget {
           bottom: false,
           child: ListView(
             padding: const EdgeInsets.fromLTRB(24, 20, 24, 120),
-            children: [
+            children: buildEditorialStaggerChildren([
               InkWell(
                 onTap: () => _showEditNameDialog(context),
                 borderRadius: BorderRadius.circular(12),
@@ -230,7 +231,7 @@ class ProfileScreen extends StatelessWidget {
                   child: const Text('Hapus Akun dan Data'),
                 ),
               ),
-            ],
+            ]),
           ),
         );
       },

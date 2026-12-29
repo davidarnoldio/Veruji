@@ -1,10 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:langkah_karier/app/state/app_state.dart';
 import 'package:langkah_karier/app/theme/app_colors.dart';
-import 'package:langkah_karier/features/auth/presentation/face_registration_screen.dart';
+import 'package:langkah_karier/features/auth/data/veruji_otp_service.dart';
 import 'package:langkah_karier/features/auth/presentation/login_screen.dart';
+import 'package:langkah_karier/features/auth/presentation/otp_verification_screen.dart';
+import 'package:langkah_karier/features/auth/presentation/widgets/auth_brand_icons.dart';
+import 'package:langkah_karier/features/auth/presentation/widgets/auth_components.dart';
+import 'package:langkah_karier/features/auth/presentation/widgets/auth_page_transition.dart';
 
-/// Layar Daftar Akun (`daftar_akun.png`).
+/// Langkah 1 Registrasi — Daftar akun VERUJI menggunakan akun Google + OTP Gmail.
 class RegisterScreen extends StatefulWidget {
   const RegisterScreen({
     super.key,
@@ -18,195 +22,209 @@ class RegisterScreen extends StatefulWidget {
 }
 
 class _RegisterScreenState extends State<RegisterScreen> {
-  final TextEditingController _nameController = TextEditingController();
-  final TextEditingController _emailController = TextEditingController();
-  final TextEditingController _passwordController = TextEditingController();
-  bool _privacyAccepted = false;
+  final VerujiOtpService _otpService = VerujiOtpService();
+
   bool _isSubmitting = false;
   String? _error;
 
-  @override
-  void dispose() {
-    _nameController.dispose();
-    _emailController.dispose();
-    _passwordController.dispose();
-    super.dispose();
-  }
-
-  Future<void> _continueToFaceRegistration() async {
+  Future<void> _handleContinue() async {
     if (_isSubmitting) return;
-    final name = _nameController.text.trim();
-    final email = _emailController.text.trim();
-    final password = _passwordController.text;
-
-    if (name.isEmpty) {
-      setState(() => _error = 'Masukkan nama lengkap Anda.');
-      return;
-    }
-    if (email.isEmpty || !email.contains('@')) {
-      setState(() => _error = 'Masukkan alamat email yang valid.');
-      return;
-    }
-    if (password.length < 6) {
-      setState(() => _error = 'Kata sandi minimal 6 karakter.');
-      return;
-    }
-    if (!_privacyAccepted) {
-      setState(
-        () => _error =
-            'Setujui persetujuan privasi data wajah dan CV untuk melanjutkan.',
-      );
-      return;
-    }
-
     setState(() {
-      _isSubmitting = true;
       _error = null;
+      _isSubmitting = true;
     });
 
-    final authError = await widget.appState.registerWithFirebase(
-      name: name,
-      email: email,
-      password: password,
-    );
+    final googleResult = await widget.appState.authenticateWithGoogle();
     if (!mounted) return;
-    if (authError != null) {
+
+    if (googleResult.error != null) {
       setState(() {
         _isSubmitting = false;
-        _error = authError;
+        _error = googleResult.error;
       });
       return;
     }
 
+    final verifiedEmail = googleResult.email?.trim();
+    if (verifiedEmail == null || verifiedEmail.isEmpty) {
+      setState(() {
+        _isSubmitting = false;
+        _error =
+            'Pemilihan akun Google belum tersedia pada perangkat ini. Pastikan akun Google aktif.';
+      });
+      return;
+    }
+
+    // Cek apakah email Google ini sudah pernah terdaftar di VERUJI.
+    final alreadyRegistered =
+        await widget.appState.checkCurrentAccountAlreadyRegistered();
+    if (!mounted) return;
+    if (alreadyRegistered) {
+      await widget.appState.signOutSilently();
+      if (!mounted) return;
+      setState(() => _isSubmitting = false);
+      await _showEmailAlreadyUsedDialog(verifiedEmail);
+      return;
+    }
+
+    final otpRes = await _otpService.requestOtp(
+      method: AuthMethod.google,
+      target: verifiedEmail,
+      isRegistration: true,
+    );
+
+    if (!mounted) return;
     setState(() => _isSubmitting = false);
+
+    if (otpRes.error != null || otpRes.challenge == null) {
+      setState(
+        () => _error =
+            otpRes.error ?? 'Gagal mengirim kode verifikasi ke email Anda.',
+      );
+      return;
+    }
+
     Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => FaceRegistrationScreen(
+      AuthPageTransition<void>(
+        builder: (_) => OtpVerificationScreen(
           appState: widget.appState,
-          pendingName: name,
-          pendingEmail: email,
+          otpService: _otpService,
+          initialChallenge: otpRes.challenge!,
+          isRegistration: true,
+          prefilledName: googleResult.displayName,
+          prefilledEmail: verifiedEmail,
         ),
       ),
     );
   }
 
+  Future<void> _showEmailAlreadyUsedDialog(String email) async {
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          title: const Text('Email Sudah Digunakan'),
+          content: Text(
+            'Email $email sudah digunakan pada akun VERUJI. Silakan login menggunakan email dan kata sandi Anda.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('Tutup'),
+            ),
+            FilledButton(
+              onPressed: () {
+                Navigator.of(dialogContext).pop();
+                Navigator.of(context).pushReplacement(
+                  AuthPageTransition<void>(
+                    builder: (_) => LoginScreen(
+                      appState: widget.appState,
+                      initialEmail: email,
+                    ),
+                  ),
+                );
+              },
+              child: const Text('Silakan Login'),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: AppColors.background,
-      appBar: AppBar(title: const Text('Daftar Akun')),
-      body: SafeArea(
-        child: ListView(
-          padding: const EdgeInsets.fromLTRB(20, 14, 20, 28),
-          children: [
-            Text(
-              'Buat akun baru',
-              style: Theme.of(context).textTheme.headlineMedium,
-            ),
-            const SizedBox(height: 6),
-            Text(
-              'Setelah mengisi data dasar, Anda akan diarahkan untuk registrasi wajah (1 wajah untuk 1 akun).',
-              style: Theme.of(context).textTheme.bodyMedium,
-            ),
-            const SizedBox(height: 20),
-            TextField(
-              controller: _nameController,
-              decoration: const InputDecoration(hintText: 'Nama lengkap'),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: _emailController,
-              keyboardType: TextInputType.emailAddress,
-              decoration: const InputDecoration(hintText: 'Alamat email'),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: _passwordController,
-              obscureText: true,
-              decoration: const InputDecoration(
-                hintText: 'Kata sandi (min. 6 karakter)',
-              ),
-            ),
-            const SizedBox(height: 14),
-            InkWell(
-              onTap: () => setState(() => _privacyAccepted = !_privacyAccepted),
-              borderRadius: BorderRadius.circular(14),
-              child: Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: AppColors.surface,
-                  borderRadius: BorderRadius.circular(14),
+    return AuthScaffold(
+      header: const AuthHeader(title: 'Daftar Akun'),
+      body: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const AuthProgressIndicator(currentStep: 1, totalSteps: 4),
+          const SizedBox(height: 28),
+          Text(
+            'Buat akun VERUJI',
+            style: Theme.of(context).textTheme.displaySmall?.copyWith(
+                  fontSize: 30,
+                  fontWeight: FontWeight.w700,
+                  color: AppColors.authTextPrimary,
+                  height: 1.18,
                 ),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Checkbox(
-                      value: _privacyAccepted,
-                      activeColor: AppColors.primary,
-                      onChanged: (v) =>
-                          setState(() => _privacyAccepted = v == true),
-                    ),
-                    const Expanded(
-                      child: Padding(
-                        padding: EdgeInsets.only(top: 10),
-                        child: Text(
-                          'Saya menyetujui pengolahan data wajah, suara, dan CV secara terenkripsi. Saya dapat menghapus akun beserta datanya kapan saja.',
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            color: AppColors.textSecondary,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            'Verifikasi akun Google Anda untuk memulai pendaftaran.',
+            style: Theme.of(context).textTheme.bodyLarge?.copyWith(
+                  color: AppColors.authTextSecondary,
+                  fontSize: 15,
+                  height: 1.45,
                 ),
-              ),
-            ),
-            if (_error != null) ...[
-              const SizedBox(height: 10),
-              Text(
-                _error!,
-                style: const TextStyle(
+          ),
+          const SizedBox(height: 28),
+          AuthMethodCard(
+            icon: const GoogleBrandIcon(size: 22),
+            title: 'Google',
+            description: 'Verifikasi melalui akun Google & OTP Gmail',
+            selected: true,
+            onTap: _handleContinue,
+          ),
+          const SizedBox(height: 14),
+          Text(
+            'Kami akan mengirimkan kode verifikasi 6 digit ke Gmail Anda.',
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: AppColors.authTextSecondary,
                   fontSize: 13,
-                  color: AppColors.danger,
-                  fontWeight: FontWeight.w500,
+                ),
+          ),
+          if (_error != null) ...[
+            const SizedBox(height: 16),
+            AuthInlineMessage(message: _error!, tone: AuthMessageTone.error),
+          ],
+        ],
+      ),
+      footer: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          PrimaryActionButton(
+            label: 'Lanjutkan',
+            showArrow: true,
+            isLoading: _isSubmitting,
+            onPressed: _handleContinue,
+          ),
+          const SizedBox(height: 14),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Text(
+                'Sudah punya akun? ',
+                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                      color: AppColors.authTextSecondary,
+                      fontSize: 14,
+                    ),
+              ),
+              TextButton(
+                onPressed: _isSubmitting
+                    ? null
+                    : () {
+                        Navigator.of(context).pushReplacement(
+                          AuthPageTransition<void>(
+                            builder: (_) =>
+                                LoginScreen(appState: widget.appState),
+                          ),
+                        );
+                      },
+                style: TextButton.styleFrom(
+                  foregroundColor: AppColors.authPrimaryDark,
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                  minimumSize: const Size(48, 48),
+                ),
+                child: const Text(
+                  'Masuk',
+                  style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
                 ),
               ),
             ],
-            const SizedBox(height: 20),
-            SizedBox(
-              width: double.infinity,
-              child: FilledButton(
-                onPressed: _isSubmitting ? null : _continueToFaceRegistration,
-                child: Text(
-                  _isSubmitting
-                      ? 'Mendaftarkan akun...'
-                      : 'Lanjut Registrasi Wajah',
-                ),
-              ),
-            ),
-            const SizedBox(height: 14),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Text(
-                  'Sudah punya akun? ',
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
-                TextButton(
-                  onPressed: () {
-                    Navigator.of(context).pushReplacement(
-                      MaterialPageRoute<void>(
-                        builder: (_) => LoginScreen(appState: widget.appState),
-                      ),
-                    );
-                  },
-                  child: const Text('Masuk'),
-                ),
-              ],
-            ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }

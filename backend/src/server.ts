@@ -2,6 +2,7 @@ import 'dotenv/config';
 import cors from 'cors';
 import express from 'express';
 import crypto from 'node:crypto';
+import nodemailer from 'nodemailer';
 import { GoogleGenAI } from '@google/genai';
 
 const app = express();
@@ -180,6 +181,266 @@ const cvAnalyzeResponseSchema = {
     'improvementAreas',
   ],
 };
+
+interface OtpStoreRecord {
+  challengeId: string;
+  channel: 'google_email';
+  target: string;
+  codeHash: string;
+  salt: string;
+  expiresAt: number;
+  remainingAttempts: number;
+}
+
+const otpChallenges = new Map<string, OtpStoreRecord>();
+const otpRateLimits = new Map<string, { lastSentAt: number; count: number }>();
+
+const OTP_TTL_MS = 5 * 60 * 1000; // 5 menit
+const OTP_RESEND_COOLDOWN_MS = 60 * 1000; // 60 detik
+const OTP_MAX_ATTEMPTS = 5;
+const OTP_MAX_RESENDS = 3;
+const OTP_SIGNING_SECRET =
+  process.env.OTP_SIGNING_SECRET ??
+  process.env.GEMINI_API_KEY ??
+  'veruji-otp-signing-secret-v1';
+
+function hashOtp(code: string, salt: string): string {
+  return crypto.createHash('sha256').update(`${salt}:${code}`).digest('hex');
+}
+
+function signChallengePayload(payload: object): string {
+  const b64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', OTP_SIGNING_SECRET)
+    .update(b64)
+    .digest('base64url');
+  return `${b64}.${sig}`;
+}
+
+function verifyChallengeToken(token: string): {
+  channel: 'google_email';
+  target: string;
+  codeHash: string;
+  salt: string;
+  expiresAt: number;
+} | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [b64, sig] = parts;
+  const expected = crypto
+    .createHmac('sha256', OTP_SIGNING_SECRET)
+    .update(b64)
+    .digest('base64url');
+  if (sig !== expected) return null;
+  try {
+    return JSON.parse(Buffer.from(b64, 'base64url').toString('utf8'));
+  } catch {
+    return null;
+  }
+}
+
+async function deliverOtpViaGmail(
+  toEmail: string,
+  code: string,
+  purpose: string,
+): Promise<void> {
+  const user = process.env.GMAIL_USER?.trim();
+  const pass = process.env.GMAIL_APP_PASSWORD?.trim();
+  if (!user || !pass) {
+    throw new Error(
+      'Pengiriman OTP Gmail belum dikonfigurasi (isi GMAIL_USER dan GMAIL_APP_PASSWORD di backend/.env).',
+    );
+  }
+
+  const isForgotPassword = purpose === 'forgot_password';
+  const heading = isForgotPassword
+    ? 'VERUJI — Atur Ulang Kata Sandi'
+    : 'VERUJI — Kode Verifikasi';
+  const intro = isForgotPassword
+    ? 'Gunakan kode OTP berikut untuk memverifikasi pengaturan ulang kata sandi akun VERUJI Anda:'
+    : 'Gunakan kode OTP berikut untuk melanjutkan pendaftaran akun VERUJI Anda:';
+
+  const transporter = nodemailer.createTransport({
+    service: 'gmail',
+    auth: { user, pass },
+  });
+
+  await transporter.sendMail({
+    from: `"VERUJI" <${user}>`,
+    to: toEmail,
+    subject: isForgotPassword
+      ? `${code} adalah kode atur ulang kata sandi VERUJI Anda`
+      : `${code} adalah kode verifikasi VERUJI Anda`,
+    text:
+      `${heading}\n\n` +
+      `Kode OTP VERUJI Anda adalah: ${code}\n\n` +
+      `Kode berlaku selama 5 menit (maksimal 5 percobaan).\n` +
+      `Jangan bagikan kode ini kepada siapa pun.`,
+    html: `
+      <div style="font-family:sans-serif;max-width:460px;margin:0 auto;padding:24px;background:#FAFAF7;border:1px solid #E8EAE1;border-radius:12px;color:#20251E">
+        <h2 style="margin:0 0 8px 0">${heading}</h2>
+        <p style="margin:0 0 16px 0;color:#73786E">${intro}</p>
+        <div style="font-size:28px;font-weight:700;letter-spacing:6px;padding:14px 18px;background:#DCE8B5;border-radius:10px;text-align:center;color:#20251E">${code}</div>
+        <p style="margin:16px 0 0 0;font-size:12px;color:#73786E">Kode berlaku 5 menit (maks. 5 percobaan). Jangan bagikan kode ini kepada siapa pun.</p>
+      </div>
+    `,
+  });
+}
+
+app.post('/api/auth/otp/request', async (req, res) => {
+  const { target = '', purpose = 'register' } = req.body ?? {};
+  const normalizedChannel = 'google_email' as const;
+  const normalizedTarget = String(target).trim().toLowerCase();
+  if (!normalizedTarget || !normalizedTarget.includes('@')) {
+    res.status(400).json({ error: 'Alamat email Gmail yang valid wajib diisi.' });
+    return;
+  }
+
+  const rateKey = `${normalizedChannel}:${normalizedTarget}`;
+  const now = Date.now();
+  const rate = otpRateLimits.get(rateKey);
+  if (rate) {
+    const elapsed = now - rate.lastSentAt;
+    if (elapsed < OTP_RESEND_COOLDOWN_MS) {
+      const waitSec = Math.ceil((OTP_RESEND_COOLDOWN_MS - elapsed) / 1000);
+      res.status(429).json({
+        error: `Tunggu ${waitSec} detik sebelum mengirim ulang kode OTP.`,
+      });
+      return;
+    }
+    if (rate.count >= OTP_MAX_RESENDS && elapsed < 15 * 60 * 1000) {
+      res.status(429).json({
+        error: `Batas pengiriman ulang OTP (${OTP_MAX_RESENDS}x) tercapai. Coba lagi nanti.`,
+      });
+      return;
+    }
+  }
+
+  const code = String(crypto.randomInt(100000, 1000000));
+  const salt = crypto.randomBytes(12).toString('hex');
+  const expiresAt = now + OTP_TTL_MS;
+  const codeHash = hashOtp(code, salt);
+  const challengeId = signChallengePayload({
+    channel: normalizedChannel,
+    target: normalizedTarget,
+    codeHash,
+    salt,
+    expiresAt,
+  });
+
+  try {
+    await deliverOtpViaGmail(normalizedTarget, code, String(purpose));
+  } catch (err) {
+    const message =
+      err instanceof Error ? err.message : 'Gagal mengirim kode OTP ke Gmail.';
+    res.status(503).json({ error: message });
+    return;
+  }
+
+  otpChallenges.set(challengeId, {
+    challengeId,
+    channel: normalizedChannel,
+    target: normalizedTarget,
+    codeHash,
+    salt,
+    expiresAt,
+    remainingAttempts: OTP_MAX_ATTEMPTS,
+  });
+
+  otpRateLimits.set(rateKey, {
+    lastSentAt: now,
+    count: rate && now - rate.lastSentAt < 15 * 60 * 1000 ? rate.count + 1 : 1,
+  });
+
+  // Kode OTP TIDAK pernah dikembalikan ke aplikasi — pengguna wajib mengecek Gmail.
+  res.json({
+    challengeId,
+    channel: normalizedChannel,
+    purpose,
+    expiresInSeconds: 300,
+    resendCooldownSeconds: 60,
+    maxAttempts: OTP_MAX_ATTEMPTS,
+  });
+});
+
+app.post('/api/auth/otp/verify', (req, res) => {
+  const { challengeId = '', code = '' } = req.body ?? {};
+  const token = String(challengeId);
+  let record = otpChallenges.get(token);
+
+  // Dukungan stateless serverless (Vercel): pulihkan tantangan terverifikasi HMAC jika instance baru.
+  if (!record) {
+    const decoded = verifyChallengeToken(token);
+    if (decoded) {
+      record = {
+        challengeId: token,
+        channel: decoded.channel,
+        target: decoded.target,
+        codeHash: decoded.codeHash,
+        salt: decoded.salt,
+        expiresAt: decoded.expiresAt,
+        remainingAttempts: OTP_MAX_ATTEMPTS,
+      };
+      otpChallenges.set(token, record);
+    }
+  }
+
+  if (!record) {
+    res.status(404).json({
+      verified: false,
+      expired: true,
+      remainingAttempts: 0,
+      error: 'Sesi OTP tidak ditemukan atau sudah kedaluwarsa.',
+    });
+    return;
+  }
+
+  if (Date.now() > record.expiresAt) {
+    otpChallenges.delete(record.challengeId);
+    res.status(410).json({
+      verified: false,
+      expired: true,
+      remainingAttempts: 0,
+      error: 'Kode OTP sudah kedaluwarsa (melebihi 5 menit). Minta kode baru.',
+    });
+    return;
+  }
+
+  if (record.remainingAttempts <= 0) {
+    otpChallenges.delete(record.challengeId);
+    res.status(429).json({
+      verified: false,
+      lockedOut: true,
+      remainingAttempts: 0,
+      error: 'Batas 5 percobaan telah habis. Silakan minta kode OTP baru.',
+    });
+    return;
+  }
+
+  const candidateHash = hashOtp(String(code).trim(), record.salt);
+  if (candidateHash === record.codeHash) {
+    otpChallenges.delete(record.challengeId);
+    res.json({
+      verified: true,
+      remainingAttempts: record.remainingAttempts,
+    });
+    return;
+  }
+
+  record.remainingAttempts -= 1;
+  const lockedOut = record.remainingAttempts <= 0;
+  if (lockedOut) {
+    otpChallenges.delete(record.challengeId);
+  }
+  res.status(400).json({
+    verified: false,
+    lockedOut,
+    remainingAttempts: record.remainingAttempts,
+    error: lockedOut
+      ? 'Kode salah 5 kali. Kode OTP dibatalkan — silakan minta kode baru.'
+      : `Kode OTP salah. Sisa percobaan: ${record.remainingAttempts} dari ${OTP_MAX_ATTEMPTS}.`,
+  });
+});
 
 app.get('/health', (_req, res) => {
   res.json({
@@ -554,6 +815,10 @@ app.post('/api/questions/report', (req, res) => {
   res.json({ ok: true, totalReported: reportedQuestions.size });
 });
 
-app.listen(PORT, () => {
-  console.log(`[Veruji Backend] Berjalan di http://localhost:${PORT}`);
-});
+if (!process.env.VERCEL) {
+  app.listen(PORT, () => {
+    console.log(`[Veruji Backend] Berjalan di http://localhost:${PORT}`);
+  });
+}
+
+export default app;

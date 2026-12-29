@@ -44,7 +44,10 @@ class AiAssessmentRepository {
     String? baseUrl,
     http.Client? client,
   })  : _baseUrl = (baseUrl ??
-                const String.fromEnvironment('VERUJI_API_BASE_URL'))
+                const String.fromEnvironment(
+                  'VERUJI_API_BASE_URL',
+                  defaultValue: 'https://backend-nine-flame-69.vercel.app',
+                ))
             .trim(),
         _client = client ?? http.Client();
 

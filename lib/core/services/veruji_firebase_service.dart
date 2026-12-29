@@ -1,17 +1,46 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/foundation.dart';
+import 'package:google_sign_in/google_sign_in.dart';
 import 'package:langkah_karier/firebase_options.dart';
+
+enum FirebaseSignInStatus {
+  success,
+  accountNotFound,
+  wrongPassword,
+  error,
+}
+
+class FirebaseSignInResult {
+  const FirebaseSignInResult({
+    required this.status,
+    this.message,
+  });
+
+  final FirebaseSignInStatus status;
+  final String? message;
+
+  bool get isSuccess => status == FirebaseSignInStatus.success;
+}
 
 /// Layanan Firebase (Authentication + Cloud Firestore) untuk menyimpan seluruh
 /// data akun, biometrik wajah, progres 10 level, dan pelacak lamaran VERUJI.
 class VerujiFirebaseService {
   VerujiFirebaseService();
 
+  static const String _googleServerClientId =
+      '1066034671346-9813bemaiat713a15a4d87cddb03aqld.apps.googleusercontent.com';
+
+  static String emailRegistryKey(String email) {
+    return base64Url.encode(utf8.encode(email.trim().toLowerCase()));
+  }
+
   bool _initialized = false;
+  bool _googleSignInInitialized = false;
 
   bool get isReady => _initialized;
 
@@ -21,19 +50,245 @@ class VerujiFirebaseService {
 
   User? get currentUser => _auth?.currentUser;
   String? get currentUid => currentUser?.uid;
+  Stream<User?> get authStateChanges =>
+      _auth?.authStateChanges() ?? const Stream<User?>.empty();
 
   Future<void> initialize() async {
     if (_initialized) return;
-    if (!kIsWeb && !Platform.isAndroid) return;
+    if (!kIsWeb && !Platform.isAndroid && !Platform.isIOS) return;
     try {
       if (Firebase.apps.isEmpty) {
         await Firebase.initializeApp(
           options: DefaultFirebaseOptions.currentPlatform,
         );
       }
+      if (kIsWeb) {
+        // Pastikan sesi persisten Web (IndexedDB) termuat sebelum UI pertama tampil
+        // agar pengguna yang sudah login langsung masuk Beranda tanpa login ulang.
+        await FirebaseAuth.instance.setPersistence(Persistence.LOCAL);
+      }
+      try {
+        await FirebaseAuth.instance
+            .authStateChanges()
+            .first
+            .timeout(const Duration(seconds: 2));
+      } catch (_) {}
       _initialized = true;
     } catch (_) {
       _initialized = false;
+    }
+  }
+
+  /// Autentikasi Google:
+  /// - Web: `signInWithPopup(GoogleAuthProvider())`
+  /// - Android/iOS: native `GoogleSignIn` bottom sheet (tanpa redirect browser / tanpa error sessionStorage)
+  /// OTP tambahan tetap dikirim oleh sistem VERUJI ke email terverifikasi.
+  Future<({String? email, String? displayName, String? error})>
+      signInWithGoogleOAuth() async {
+    final auth = _auth;
+    if (auth == null) {
+      return (
+        email: null,
+        displayName: null,
+        error: 'Layanan autentikasi belum siap. Muat ulang aplikasi.',
+      );
+    }
+    try {
+      if (kIsWeb) {
+        final provider = GoogleAuthProvider();
+        provider.setCustomParameters({'prompt': 'select_account'});
+        final cred = await auth.signInWithPopup(provider);
+        return (
+          email: cred.user?.email,
+          displayName: cred.user?.displayName,
+          error: null,
+        );
+      }
+
+      if (!_googleSignInInitialized) {
+        await GoogleSignIn.instance.initialize(
+          serverClientId: _googleServerClientId,
+        );
+        _googleSignInInitialized = true;
+      }
+
+      final GoogleSignInAccount googleUser =
+          await GoogleSignIn.instance.authenticate();
+      final GoogleSignInAuthentication googleAuth = googleUser.authentication;
+      final idToken = googleAuth.idToken;
+      if (idToken == null || idToken.isEmpty) {
+        return (
+          email: null,
+          displayName: null,
+          error: 'Token akun Google tidak ditemukan. Coba pilih akun lagi.',
+        );
+      }
+
+      final credential = GoogleAuthProvider.credential(idToken: idToken);
+      final cred = await auth.signInWithCredential(credential);
+      return (
+        email: cred.user?.email ?? googleUser.email,
+        displayName: cred.user?.displayName ?? googleUser.displayName,
+        error: null,
+      );
+    } on GoogleSignInException catch (e) {
+      if (e.code == GoogleSignInExceptionCode.canceled) {
+        return (
+          email: null,
+          displayName: null,
+          error: 'Pemilihan akun Google dibatalkan.',
+        );
+      }
+      return (
+        email: null,
+        displayName: null,
+        error: 'Gagal masuk dengan Google (${e.code.name}). Pastikan akun Google aktif di perangkat.',
+      );
+    } on FirebaseAuthException catch (e) {
+      if (e.code == 'popup-closed-by-user' ||
+          e.code == 'canceled' ||
+          e.code == 'web-context-canceled') {
+        return (
+          email: null,
+          displayName: null,
+          error: 'Pemilihan akun Google dibatalkan.',
+        );
+      }
+      if (e.code == 'popup-blocked') {
+        return (
+          email: null,
+          displayName: null,
+          error: 'Popup Google diblokir browser. Izinkan popup lalu coba lagi.',
+        );
+      }
+      return (
+        email: null,
+        displayName: null,
+        error: _friendlyAuthError(e),
+      );
+    } catch (_) {
+      return (
+        email: null,
+        displayName: null,
+        error: 'Gagal membuka pemilihan akun Google. Pastikan akun Google sudah login di perangkat.',
+      );
+    }
+  }
+
+  /// Memeriksa apakah suatu email sudah terdaftar pada `email_registry/{key}`.
+  Future<bool> isEmailRegistered(String email) async {
+    final db = _db;
+    final normalized = email.trim().toLowerCase();
+    if (db == null || !normalized.contains('@')) return false;
+    try {
+      final snap = await db
+          .collection('email_registry')
+          .doc(emailRegistryKey(normalized))
+          .get();
+      return snap.exists;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Mencatat keberadaan email terdaftar di `email_registry/{key}` agar login
+  /// dapat membedakan "akun tidak ditemukan" dengan "kata sandi salah".
+  Future<void> registerEmailInRegistry(String uid, String email) async {
+    final db = _db;
+    final normalized = email.trim().toLowerCase();
+    if (db == null || uid.isEmpty || !normalized.contains('@')) return;
+    try {
+      await db
+          .collection('email_registry')
+          .doc(emailRegistryKey(normalized))
+          .set(
+        {
+          'uid': uid,
+          'exists': true,
+          'updatedAt': FieldValue.serverTimestamp(),
+        },
+        SetOptions(merge: true),
+      );
+    } catch (_) {}
+  }
+
+  /// Memeriksa apakah akun Google yang baru dipilih sudah pernah menyelesaikan
+  /// pendaftaran VERUJI (sudah memiliki kata sandi atau dokumen profil Firestore).
+  Future<bool> isCurrentAccountAlreadyRegistered() async {
+    final user = _auth?.currentUser;
+    if (user == null) return false;
+    final hasPasswordProvider = user.providerData.any(
+      (p) => p.providerId == EmailAuthProvider.PROVIDER_ID,
+    );
+    if (hasPasswordProvider) return true;
+    final doc = await fetchUserDocument(user.uid);
+    if (doc != null) return true;
+    final email = user.email;
+    if (email != null && email.isNotEmpty) {
+      return isEmailRegistered(email);
+    }
+    return false;
+  }
+
+  /// Masuk dengan Firebase Auth Email/Password dengan status rinci
+  /// (`accountNotFound` vs `wrongPassword` vs `success`).
+  Future<FirebaseSignInResult> signInWithEmailDetailed({
+    required String email,
+    required String password,
+  }) async {
+    final auth = _auth;
+    if (auth == null) {
+      return const FirebaseSignInResult(
+        status: FirebaseSignInStatus.error,
+        message: 'Layanan autentikasi belum siap. Periksa koneksi internet Anda.',
+      );
+    }
+    final normalized = email.trim().toLowerCase();
+    try {
+      final cred = await auth.signInWithEmailAndPassword(
+        email: normalized,
+        password: password,
+      );
+      final uid = cred.user?.uid;
+      if (uid != null) {
+        await registerEmailInRegistry(uid, normalized);
+      }
+      return const FirebaseSignInResult(status: FirebaseSignInStatus.success);
+    } on FirebaseAuthException catch (e) {
+      if (e.code == 'user-not-found') {
+        return const FirebaseSignInResult(
+          status: FirebaseSignInStatus.accountNotFound,
+          message: 'Akun tidak ditemukan. Silakan daftarkan terlebih dahulu.',
+        );
+      }
+      if (e.code == 'wrong-password') {
+        return const FirebaseSignInResult(
+          status: FirebaseSignInStatus.wrongPassword,
+          message: 'Kata sandi yang Anda masukkan salah.',
+        );
+      }
+      if (e.code == 'invalid-credential') {
+        final exists = await isEmailRegistered(normalized);
+        if (!exists) {
+          return const FirebaseSignInResult(
+            status: FirebaseSignInStatus.accountNotFound,
+            message: 'Akun tidak ditemukan. Silakan daftarkan terlebih dahulu.',
+          );
+        }
+        return const FirebaseSignInResult(
+          status: FirebaseSignInStatus.wrongPassword,
+          message: 'Kata sandi yang Anda masukkan salah.',
+        );
+      }
+      return FirebaseSignInResult(
+        status: FirebaseSignInStatus.error,
+        message: _friendlyAuthError(e),
+      );
+    } catch (_) {
+      return const FirebaseSignInResult(
+        status: FirebaseSignInStatus.error,
+        message: 'Gagal masuk. Periksa koneksi internet Anda lalu coba lagi.',
+      );
     }
   }
 
@@ -43,19 +298,8 @@ class VerujiFirebaseService {
     required String email,
     required String password,
   }) async {
-    final auth = _auth;
-    if (auth == null) return null;
-    try {
-      await auth.signInWithEmailAndPassword(
-        email: email.trim(),
-        password: password,
-      );
-      return null;
-    } on FirebaseAuthException catch (e) {
-      return _friendlyAuthError(e);
-    } catch (_) {
-      return 'Gagal masuk. Periksa koneksi internet Anda lalu coba lagi.';
-    }
+    final res = await signInWithEmailDetailed(email: email, password: password);
+    return res.isSuccess ? null : res.message;
   }
 
   /// Mendaftar akun baru dengan Firebase Auth Email/Password.
@@ -82,6 +326,66 @@ class VerujiFirebaseService {
     }
   }
 
+  /// Menyiapkan atau menautkan kata sandi akun pada tahap Lengkapi Profil:
+  /// - Jika pengguna sudah masuk via Google, tautkan kredensial Email/Password
+  ///   agar akun juga memiliki kata sandi sendiri.
+  /// - Jika pengguna mendaftar via WhatsApp (belum punya sesi Auth), buat akun
+  ///   Firebase Auth baru dengan kata sandi tersebut.
+  Future<String?> setupAccountPassword({
+    required String name,
+    required String email,
+    required String password,
+  }) async {
+    final auth = _auth;
+    if (auth == null) return null;
+
+    final current = auth.currentUser;
+    if (current != null) {
+      try {
+        if (name.trim().isNotEmpty) {
+          await current.updateDisplayName(name.trim());
+        }
+        final targetEmail =
+            (current.email != null && current.email!.trim().isNotEmpty)
+                ? current.email!.trim()
+                : email.trim();
+        final hasPasswordProvider = current.providerData.any(
+          (p) => p.providerId == EmailAuthProvider.PROVIDER_ID,
+        );
+        if (hasPasswordProvider) {
+          await current.updatePassword(password);
+        } else {
+          final cred = EmailAuthProvider.credential(
+            email: targetEmail,
+            password: password,
+          );
+          await current.linkWithCredential(cred);
+        }
+        await registerEmailInRegistry(current.uid, targetEmail);
+        return null;
+      } on FirebaseAuthException catch (e) {
+        if (e.code == 'provider-already-linked' ||
+            e.code == 'credential-already-in-use') {
+          try {
+            await current.updatePassword(password);
+            return null;
+          } on FirebaseAuthException catch (inner) {
+            return _friendlyAuthError(inner);
+          }
+        }
+        return _friendlyAuthError(e);
+      } catch (_) {
+        return 'Gagal menyimpan kata sandi. Periksa koneksi internet Anda lalu coba lagi.';
+      }
+    }
+
+    return registerWithEmail(
+      name: name,
+      email: email,
+      password: password,
+    );
+  }
+
   Future<String?> sendPasswordResetEmail(String email) async {
     final auth = _auth;
     if (auth == null) return null;
@@ -97,6 +401,9 @@ class VerujiFirebaseService {
 
   Future<void> signOut() async {
     try {
+      if (!kIsWeb && _googleSignInInitialized) {
+        await GoogleSignIn.instance.signOut();
+      }
       await _auth?.signOut();
     } catch (_) {}
   }
@@ -171,8 +478,33 @@ class VerujiFirebaseService {
     } catch (_) {}
   }
 
-  /// Menghapus seluruh dokumen pengguna, subkoleksi lamaran, dan akun Auth.
-  Future<void> deleteUserDataAndAccount(String uid) async {
+  /// Menghapus seluruh dokumen pengguna, subkoleksi lamaran, dan akun Firebase Auth
+  /// secara permanen (dengan re-autentikasi kata sandi agar akun benar-benar terhapus
+  /// dan tidak dapat digunakan untuk login lagi).
+  /// Mengembalikan `null` jika berhasil, atau pesan galat jika gagal.
+  Future<String?> deleteUserDataAndAccount({
+    required String uid,
+    String? password,
+  }) async {
+    final user = _auth?.currentUser;
+    if (user != null && password != null && password.isNotEmpty) {
+      final email = user.email;
+      if (email != null && email.isNotEmpty) {
+        try {
+          final cred = EmailAuthProvider.credential(
+            email: email,
+            password: password,
+          );
+          await user.reauthenticateWithCredential(cred);
+        } on FirebaseAuthException catch (e) {
+          return _friendlyAuthError(e);
+        } catch (_) {
+          return 'Gagal memverifikasi kata sandi. Coba lagi.';
+        }
+      }
+    }
+
+    // Hapus seluruh data Firestore terlebih dahulu selagi token Auth masih aktif.
     final db = _db;
     if (db != null) {
       try {
@@ -185,13 +517,30 @@ class VerujiFirebaseService {
           await doc.reference.delete();
         }
         await db.collection('users').doc(uid).delete();
+        final email = user?.email;
+        if (email != null && email.contains('@')) {
+          await db
+              .collection('email_registry')
+              .doc(emailRegistryKey(email))
+              .delete();
+        }
       } catch (_) {}
     }
-    try {
-      await _auth?.currentUser?.delete();
-    } catch (_) {
-      await signOut();
+
+    // Hapus akun Firebase Auth secara permanen agar tidak bisa login kembali.
+    if (user != null) {
+      try {
+        await user.delete();
+      } on FirebaseAuthException catch (e) {
+        if (e.code == 'requires-recent-login') {
+          return 'Masukkan kata sandi akun Anda untuk menyelesaikan penghapusan permanen.';
+        }
+        return _friendlyAuthError(e);
+      } catch (_) {
+        return 'Gagal menghapus akun dari server autentikasi. Coba lagi.';
+      }
     }
+    return null;
   }
 
   String _friendlyAuthError(FirebaseAuthException e) {

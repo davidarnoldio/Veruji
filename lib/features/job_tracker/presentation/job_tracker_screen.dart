@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:langkah_karier/app/state/app_state.dart';
 import 'package:langkah_karier/app/state/proposal_models.dart';
 import 'package:langkah_karier/app/theme/app_colors.dart';
+import 'package:langkah_karier/core/widgets/editorial_stagger.dart';
 import 'package:langkah_karier/core/widgets/veruji_stitch_widgets.dart';
 import 'package:langkah_karier/features/level_map/domain/level_node.dart';
 import 'package:skeletonizer/skeletonizer.dart';
@@ -104,42 +105,71 @@ class _JobTrackerScreenState extends State<JobTrackerScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(20, 18, 20, 10),
-                child: Text(
-                  'Lowongan dan Lamaran',
-                  style: Theme.of(context).textTheme.headlineLarge,
+              EditorialStaggerItem(
+                index: 0,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 18, 20, 10),
+                  child: Text(
+                    'Lowongan dan Lamaran',
+                    style: Theme.of(context).textTheme.headlineLarge,
+                  ),
                 ),
               ),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 20),
-                child: Row(
-                  children: [
-                    _SubTabButton(
-                      label: 'Rekomendasi',
-                      active: _subTab == 0,
-                      onTap: () => setState(() => _subTab = 0),
-                    ),
-                    _SubTabButton(
-                      label: 'Tambah Manual',
-                      active: _subTab == 1,
-                      onTap: () => setState(() => _subTab = 1),
-                    ),
-                    _SubTabButton(
-                      label: 'Riwayat',
-                      active: _subTab == 2,
-                      onTap: () => setState(() => _subTab = 2),
-                    ),
-                  ],
+              EditorialStaggerItem(
+                index: 1,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 20),
+                  child: Row(
+                    children: [
+                      _SubTabButton(
+                        label: 'Rekomendasi',
+                        active: _subTab == 0,
+                        onTap: () => setState(() => _subTab = 0),
+                      ),
+                      _SubTabButton(
+                        label: 'Tambah Manual',
+                        active: _subTab == 1,
+                        onTap: () => setState(() => _subTab = 1),
+                      ),
+                      _SubTabButton(
+                        label: 'Riwayat',
+                        active: _subTab == 2,
+                        onTap: () => setState(() => _subTab = 2),
+                      ),
+                    ],
+                  ),
                 ),
               ),
               const Divider(),
               Expanded(
-                child: switch (_subTab) {
-                  0 => _buildRecommendationsTab(context),
-                  1 => _buildAddManualTab(context),
-                  _ => _buildHistoryTab(context, applications),
-                },
+                child: AnimatedSwitcher(
+                  duration: MediaQuery.of(context).disableAnimations
+                      ? Duration.zero
+                      : EditorialMotion.tabDuration,
+                  switchInCurve: EditorialMotion.enterCurve,
+                  switchOutCurve: EditorialMotion.exitCurve,
+                  transitionBuilder: (child, animation) {
+                    if (MediaQuery.of(context).disableAnimations) return child;
+                    return FadeTransition(
+                      opacity: animation,
+                      child: SlideTransition(
+                        position: Tween<Offset>(
+                          begin: const Offset(0, 0.025),
+                          end: Offset.zero,
+                        ).animate(animation),
+                        child: child,
+                      ),
+                    );
+                  },
+                  child: KeyedSubtree(
+                    key: ValueKey('job_subtab_$_subTab'),
+                    child: switch (_subTab) {
+                      0 => _buildRecommendationsTab(context),
+                      1 => _buildAddManualTab(context),
+                      _ => _buildHistoryTab(context, applications),
+                    },
+                  ),
+                ),
               ),
             ],
           ),

@@ -12,7 +12,20 @@
           "package_name": "com.langkahkarier.langkah_karier"
         }
       },
-      "oauth_client": [],
+      "oauth_client": [
+        {
+          "client_id": "1066034671346-v8eb0915bhoa64om8n3s6r4gqo7q3ij4.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.langkahkarier.langkah_karier",
+            "certificate_hash": "ea599eca680a56b870e141aceb9d6eab53aba729"
+          }
+        },
+        {
+          "client_id": "1066034671346-9813bemaiat713a15a4d87cddb03aqld.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
       "api_key": [
         {
           "current_key": "AIzaSyAuPDLOhdrBEdcfb7r5wcJY_rgv2YD6Tz0"
@@ -20,7 +33,12 @@
       ],
       "services": {
         "appinvite_service": {
-          "other_platform_oauth_client": []
+          "other_platform_oauth_client": [
+            {
+              "client_id": "1066034671346-9813bemaiat713a15a4d87cddb03aqld.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
         }
       }
     }

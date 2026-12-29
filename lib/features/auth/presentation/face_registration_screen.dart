@@ -4,7 +4,9 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:langkah_karier/app/state/app_state.dart';
 import 'package:langkah_karier/app/theme/app_colors.dart';
+import 'package:langkah_karier/core/widgets/brand_curtain_reveal.dart';
 import 'package:langkah_karier/core/widgets/veruji_stitch_widgets.dart';
+import 'package:langkah_karier/features/auth/presentation/widgets/auth_components.dart';
 import 'package:langkah_karier/features/proctoring/cbt_face_proctoring_controller.dart';
 import 'package:langkah_karier/features/proctoring/face_profile_storage.dart';
 import 'package:langkah_karier/features/proctoring/widgets/cbt_camera_overlay.dart';
@@ -156,14 +158,23 @@ class _FaceRegistrationScreenState extends State<FaceRegistrationScreen> {
 
   Future<void> _completeRegistration() async {
     await _proctoringController.releaseCamera();
-    if (widget.pendingEmail != null) {
-      widget.appState.signIn(
-        email: widget.pendingEmail!,
-        name: widget.pendingName,
-      );
-    }
     if (!mounted) return;
-    Navigator.of(context).popUntil((route) => route.isFirst);
+    await BrandCurtainHost.reveal(
+      context,
+      subtitle: 'Registrasi berhasil',
+      showCheckmark: true,
+      onMidpoint: () {
+        if (widget.pendingEmail != null) {
+          widget.appState.signIn(
+            email: widget.pendingEmail!,
+            name: widget.pendingName,
+          );
+        }
+        if (mounted) {
+          Navigator.of(context).popUntil((route) => route.isFirst);
+        }
+      },
+    );
   }
 
   double _currentStageProgress() {
@@ -214,6 +225,10 @@ class _FaceRegistrationScreenState extends State<FaceRegistrationScreen> {
             child: ListView(
               padding: const EdgeInsets.fromLTRB(24, 12, 24, 28),
               children: [
+                if (widget.pendingEmail != null) ...[
+                  const AuthProgressIndicator(currentStep: 4, totalSteps: 4),
+                  const SizedBox(height: 20),
+                ],
                 Text(
                   'Verifikasi satu wajah satu akun',
                   style: Theme.of(context).textTheme.headlineMedium,
@@ -261,20 +276,20 @@ class _FaceRegistrationScreenState extends State<FaceRegistrationScreen> {
                           (isLive && telemetry.faceCount == 1),
                     ),
                     _CheckPill(
-                      label: 'Lurus ≤10°',
+                      label: 'Lurus ≤14°',
                       ok: _stage == _RegistrationStage.saved ||
                           (isLive &&
                               telemetry.faceCount == 1 &&
-                              telemetry.yawDegrees.abs() <= 10 &&
-                              telemetry.pitchDegrees.abs() <= 10),
+                              telemetry.yawDegrees.abs() <= 14 &&
+                              telemetry.pitchDegrees.abs() <= 14),
                     ),
                     _CheckPill(
                       label: 'Mata terbuka',
                       ok: _stage == _RegistrationStage.saved ||
                           (isLive &&
                               telemetry.faceCount == 1 &&
-                              telemetry.leftEyeOpenProb >= 0.50 &&
-                              telemetry.rightEyeOpenProb >= 0.50),
+                              telemetry.leftEyeOpenProb >= 0.40 &&
+                              telemetry.rightEyeOpenProb >= 0.40),
                     ),
                     _CheckPill(
                       label: 'Jarak & tengah',

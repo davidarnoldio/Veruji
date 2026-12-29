@@ -1,18 +1,28 @@
-// VERUJI Web CBT Proctoring Engine (getUserMedia + MediaPipe FaceLandmarker + Anti-Cheat)
+// VERUJI Web CBT Proctoring Engine
+// - getUserMedia front camera (iOS Safari + Chrome/Edge)
+// - MediaPipe FaceLandmarker on-device (landmark-based yaw/pitch/roll + EAR/blendshapes)
+// - Camera obstruction detection (Canvas luminance + variance)
+// - Browser anti-cheat (tab switch, window blur, split-screen resize, paste block)
+// - Web Speech API (id-ID continuous live transcript)
 (function () {
   let stream = null;
+  let containerEl = null;
   let videoEl = null;
   let sampleCanvas = null;
   let sampleCtx = null;
   let landmarker = null;
   let loadingPromise = null;
+  let modelReady = false;
+  let modelError = null;
   let running = false;
   let examAntiCheatActive = false;
   let lastViolationEvent = null;
   let lastVideoTime = -1;
+  let lastDetectTs = 0;
 
   let latestTelemetry = {
     ready: false,
+    modelReady: false,
     error: null,
     faceCount: 0,
     yawDegrees: 0,
@@ -26,9 +36,39 @@
     signature: null,
   };
 
+  function ensureContainerAndVideo() {
+    if (!containerEl) {
+      containerEl = document.createElement('div');
+      containerEl.style.width = '100%';
+      containerEl.style.height = '100%';
+      containerEl.style.overflow = 'hidden';
+      containerEl.style.position = 'relative';
+      containerEl.style.backgroundColor = '#20251E';
+    }
+    if (!videoEl) {
+      videoEl = document.createElement('video');
+      videoEl.setAttribute('playsinline', 'true');
+      videoEl.setAttribute('webkit-playsinline', 'true');
+      videoEl.setAttribute('autoplay', 'true');
+      videoEl.muted = true;
+      videoEl.style.width = '100%';
+      videoEl.style.height = '100%';
+      videoEl.style.objectFit = 'cover';
+      videoEl.style.transform = 'scaleX(-1)';
+      videoEl.style.display = 'block';
+      containerEl.appendChild(videoEl);
+    }
+    return containerEl;
+  }
+
   async function ensureLandmarker() {
-    if (landmarker) return landmarker;
+    if (landmarker) {
+      modelReady = true;
+      return landmarker;
+    }
     if (loadingPromise) return loadingPromise;
+    modelError = null;
+
     loadingPromise = (async () => {
       const vision = await import(
         'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/+esm'
@@ -36,57 +76,42 @@
       const fileset = await vision.FilesetResolver.forVisionTasks(
         'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm'
       );
-      landmarker = await vision.FaceLandmarker.createFromOptions(fileset, {
-        baseOptions: {
-          modelAssetPath:
-            'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',
-          delegate: 'GPU',
-        },
-        outputFaceBlendshapes: true,
-        outputFacialTransformationMatrixes: true,
-        runningMode: 'VIDEO',
-        numFaces: 3,
-      });
+      const modelUrl =
+        'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+
+      try {
+        landmarker = await vision.FaceLandmarker.createFromOptions(fileset, {
+          baseOptions: { modelAssetPath: modelUrl, delegate: 'GPU' },
+          outputFaceBlendshapes: true,
+          runningMode: 'VIDEO',
+          numFaces: 3,
+        });
+      } catch (_) {
+        landmarker = await vision.FaceLandmarker.createFromOptions(fileset, {
+          baseOptions: { modelAssetPath: modelUrl, delegate: 'CPU' },
+          outputFaceBlendshapes: true,
+          runningMode: 'VIDEO',
+          numFaces: 3,
+        });
+      }
+      modelReady = true;
+      latestTelemetry.modelReady = true;
       return landmarker;
-    })().catch(async () => {
-      // Fallback CPU delegate jika GPU WebGL tidak tersedia (mis. beberapa iOS lama)
-      const vision = await import(
-        'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/+esm'
-      );
-      const fileset = await vision.FilesetResolver.forVisionTasks(
-        'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm'
-      );
-      landmarker = await vision.FaceLandmarker.createFromOptions(fileset, {
-        baseOptions: {
-          modelAssetPath:
-            'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',
-          delegate: 'CPU',
-        },
-        outputFaceBlendshapes: true,
-        outputFacialTransformationMatrixes: true,
-        runningMode: 'VIDEO',
-        numFaces: 3,
-      });
-      return landmarker;
+    })().catch((err) => {
+      loadingPromise = null;
+      modelReady = false;
+      modelError = 'Gagal memuat model deteksi wajah AI. Periksa koneksi internet.';
+      console.error('[VerujiWebProctor] MediaPipe load error:', err);
+      return null;
     });
+
     return loadingPromise;
   }
 
-  function extractEulerFromMatrix(m) {
-    // 4x4 column-major or row-major rotation matrix -> approximate yaw/pitch/roll in degrees
-    if (!m || m.length < 16) return { yaw: 0, pitch: 0, roll: 0 };
-    const r00 = m[0], r01 = m[1], r02 = m[2];
-    const r10 = m[4], r11 = m[5], r12 = m[6];
-    const r20 = m[8], r21 = m[9], r22 = m[10];
-    const sy = Math.sqrt(r00 * r00 + r10 * r10);
-    const pitch = Math.atan2(-r20, sy) * (180 / Math.PI);
-    const yaw = Math.atan2(r02, r22) * (180 / Math.PI);
-    const roll = Math.atan2(r10, r00) * (180 / Math.PI);
-    return { yaw: yaw, pitch: pitch, roll: roll };
-  }
-
   function checkCameraObstructed(faceCount) {
-    if (!videoEl || videoEl.readyState < 2) return false;
+    if (!videoEl || videoEl.readyState < 2 || videoEl.videoWidth === 0) {
+      return false;
+    }
     try {
       if (!sampleCanvas) {
         sampleCanvas = document.createElement('canvas');
@@ -115,12 +140,27 @@
   }
 
   function detectFrame() {
-    if (!running || !videoEl || videoEl.readyState < 2 || !landmarker) return;
+    if (!running || !videoEl || videoEl.readyState < 2 || videoEl.videoWidth === 0) {
+      return;
+    }
+    if (!landmarker) {
+      latestTelemetry = {
+        ...latestTelemetry,
+        ready: true,
+        modelReady: false,
+        error: modelError,
+      };
+      return;
+    }
     if (videoEl.currentTime === lastVideoTime) return;
     lastVideoTime = videoEl.currentTime;
 
     try {
-      const result = landmarker.detectForVideo(videoEl, performance.now());
+      const nowTs = Math.round(performance.now());
+      const ts = nowTs > lastDetectTs ? nowTs : lastDetectTs + 1;
+      lastDetectTs = ts;
+
+      const result = landmarker.detectForVideo(videoEl, ts);
       const faces = result.faceLandmarks || [];
       const count = faces.length;
       const obstructed = checkCameraObstructed(count);
@@ -129,7 +169,12 @@
         latestTelemetry = {
           ...latestTelemetry,
           ready: true,
+          modelReady: true,
+          error: null,
           faceCount: 0,
+          yawDegrees: 0,
+          pitchDegrees: 0,
+          rollDegrees: 0,
           isFaceCentered: false,
           faceWidthRatio: 0,
           cameraObstructed: obstructed,
@@ -152,38 +197,43 @@
       const centerX = (minX + maxX) / 2;
       const centerY = (minY + maxY) / 2;
       const centered =
-        centerX >= 0.22 && centerX <= 0.78 && centerY >= 0.16 && centerY <= 0.84;
+        centerX >= 0.20 && centerX <= 0.80 && centerY >= 0.14 && centerY <= 0.86;
 
-      // Landmark indices (MediaPipe 478 mesh):
-      // Left eye outer/inner: 33/133 -> midpoint, Right eye: 263/362, Nose tip: 1, Mouth left: 61, right: 291
+      // Key landmarks (MediaPipe 478 mesh):
+      // Left eye outer: 33, Right eye outer: 263, Nose tip: 1, Mouth corners: 61 & 291
       const leftEye = lm[33];
       const rightEye = lm[263];
       const nose = lm[1];
       const leftMouth = lm[61];
       const rightMouth = lm[291];
 
-      let yaw = 0, pitch = 0, roll = 0;
-      const mats = result.facialTransformationMatrixes || [];
-      if (mats.length > 0 && mats[0].data) {
-        const euler = extractEulerFromMatrix(mats[0].data);
-        yaw = euler.yaw;
-        pitch = euler.pitch;
-        roll = euler.roll;
-      } else if (leftEye && rightEye && nose) {
+      // Landmark-based Euler angles (100% consistent across all browsers/GPUs; 0° when straight)
+      let yaw = 0;
+      let pitch = 0;
+      let roll = 0;
+      if (leftEye && rightEye && nose) {
         const eyeMidX = (leftEye.x + rightEye.x) / 2;
-        const eyeDistX = Math.max(0.01, Math.abs(rightEye.x - leftEye.x));
-        yaw = ((nose.x - eyeMidX) / eyeDistX) * 45;
         const eyeMidY = (leftEye.y + rightEye.y) / 2;
-        pitch = ((nose.y - eyeMidY) / boxH - 0.30) * 60;
+        const eyeDistX = Math.max(0.01, Math.abs(rightEye.x - leftEye.x));
+        // Straight ahead -> nose.x ~= eyeMidX -> yaw ~= 0°
+        yaw = ((nose.x - eyeMidX) / eyeDistX) * 75;
+        // Straight ahead -> nose is ~32% of box height below eye midpoint -> pitch ~= 0°
+        pitch = (((nose.y - eyeMidY) / boxH) - 0.32) * 90;
+        roll = Math.atan2(rightEye.y - leftEye.y, rightEye.x - leftEye.x) * (180 / Math.PI);
       }
 
+      // Eye openness from blendshapes with landmark fallback
       let leftEyeOpen = 1.0;
       let rightEyeOpen = 1.0;
       const shapes = result.faceBlendshapes || [];
       if (shapes.length > 0 && shapes[0].categories) {
         for (const c of shapes[0].categories) {
-          if (c.categoryName === 'eyeBlinkLeft') leftEyeOpen = Math.max(0, 1 - c.score);
-          if (c.categoryName === 'eyeBlinkRight') rightEyeOpen = Math.max(0, 1 - c.score);
+          if (c.categoryName === 'eyeBlinkLeft') {
+            leftEyeOpen = Math.max(0, Math.min(1, 1 - c.score));
+          }
+          if (c.categoryName === 'eyeBlinkRight') {
+            rightEyeOpen = Math.max(0, Math.min(1, 1 - c.score));
+          }
         }
       }
 
@@ -206,6 +256,7 @@
 
       latestTelemetry = {
         ready: true,
+        modelReady: true,
         error: null,
         faceCount: count,
         yawDegrees: yaw,
@@ -248,7 +299,10 @@
       baselineWidth = Math.max(baselineWidth, window.innerWidth);
       return;
     }
-    const refWidth = Math.max(baselineWidth, window.screen ? window.screen.availWidth : 0);
+    const refWidth = Math.max(
+      baselineWidth,
+      window.screen ? window.screen.availWidth : 0
+    );
     if (refWidth > 0 && window.innerWidth < refWidth * 0.72) {
       lastViolationEvent =
         'Mode split-screen / layar terbagi terdeteksi saat ujian berlangsung.';
@@ -260,6 +314,7 @@
   document.addEventListener('paste', onPaste);
   window.addEventListener('resize', onResize);
 
+  // Web Speech API (id-ID continuous live transcript)
   let recognition = null;
   let speechActive = false;
   let speechFinal = '';
@@ -356,7 +411,12 @@
     async start(enableAntiCheat) {
       examAntiCheatActive = Boolean(enableAntiCheat);
       lastViolationEvent = null;
-      latestTelemetry = { ...latestTelemetry, ready: false, error: null };
+      latestTelemetry = {
+        ...latestTelemetry,
+        ready: false,
+        modelReady: modelReady,
+        error: null,
+      };
 
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         latestTelemetry.error =
@@ -365,7 +425,9 @@
       }
 
       try {
-        if (!stream) {
+        ensureContainerAndVideo();
+
+        if (!stream || stream.getTracks().every((t) => t.readyState === 'ended')) {
           stream = await navigator.mediaDevices.getUserMedia({
             video: {
               facingMode: 'user',
@@ -376,23 +438,19 @@
           });
         }
 
-        if (!videoEl) {
-          videoEl = document.createElement('video');
-          videoEl.setAttribute('playsinline', 'true');
-          videoEl.setAttribute('autoplay', 'true');
-          videoEl.muted = true;
-          videoEl.style.width = '100%';
-          videoEl.style.height = '100%';
-          videoEl.style.objectFit = 'cover';
-          videoEl.style.transform = 'scaleX(-1)';
-          videoEl.style.borderRadius = 'inherit';
-        }
         videoEl.srcObject = stream;
-        await videoEl.play();
+        try {
+          await videoEl.play();
+        } catch (_) {
+          // Safari kadang butuh play setelah attach ke DOM; akan dicoba ulang di poll.
+        }
 
-        await ensureLandmarker();
         running = true;
         latestTelemetry.ready = true;
+
+        // Muat MediaPipe FaceLandmarker secara asinkron agar video kamera langsung tampil!
+        ensureLandmarker();
+
         return JSON.stringify({ ok: true });
       } catch (err) {
         const msg =
@@ -405,25 +463,24 @@
     },
 
     getVideoElement() {
-      if (!videoEl) {
-        videoEl = document.createElement('video');
-        videoEl.setAttribute('playsinline', 'true');
-        videoEl.setAttribute('autoplay', 'true');
-        videoEl.muted = true;
-        videoEl.style.width = '100%';
-        videoEl.style.height = '100%';
-        videoEl.style.objectFit = 'cover';
-        videoEl.style.transform = 'scaleX(-1)';
+      const box = ensureContainerAndVideo();
+      if (videoEl && stream && videoEl.srcObject !== stream) {
+        videoEl.srcObject = stream;
+        videoEl.play().catch(() => {});
       }
-      return videoEl;
+      return box;
     },
 
     pollTelemetry() {
+      if (running && videoEl && videoEl.paused && stream) {
+        videoEl.play().catch(() => {});
+      }
       if (running) detectFrame();
       const violation = lastViolationEvent;
       lastViolationEvent = null;
       return JSON.stringify({
         ...latestTelemetry,
+        modelReady: modelReady,
         browserViolation: violation,
       });
     },
@@ -437,6 +494,7 @@
       running = false;
       examAntiCheatActive = false;
       lastViolationEvent = null;
+      lastVideoTime = -1;
       if (stream) {
         stream.getTracks().forEach((t) => t.stop());
         stream = null;

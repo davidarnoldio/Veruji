@@ -31,6 +31,28 @@
   </style>
 </head>
 <body>
+  <script>
+    // Pastikan service worker lama langsung dibersihkan agar browser selalu memuat versi terbaru.
+    (function () {
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.getRegistrations().then(function (regs) {
+          var hadOldSw = regs.length > 0;
+          Promise.all(regs.map(function (r) { return r.unregister(); })).then(function () {
+            if ('caches' in window) {
+              caches.keys().then(function (keys) {
+                return Promise.all(keys.map(function (k) { return caches.delete(k); }));
+              }).then(function () {
+                if (hadOldSw && !sessionStorage.getItem('veruji_sw_purged_v2')) {
+                  sessionStorage.setItem('veruji_sw_purged_v2', '1');
+                  window.location.reload();
+                }
+              });
+            }
+          });
+        });
+      }
+    })();
+  </script>
   <script src="veruji_proctor.js"></script>
   <script src="flutter_bootstrap.js" async></script>
 </body>

@@ -4,7 +4,15 @@
   },
   "auth": {
     "providers": {
-      "emailPassword": true
+      "emailPassword": true,
+      "googleSignIn": {
+        "oAuthBrandDisplayName": "VERUJI",
+        "supportEmail": "davidarnoldio45@gmail.com",
+        "authorizedRedirectUris": [
+          "https://veruji-gdgoc-app.firebaseapp.com/__/auth/handler",
+          "https://veruji-gdgoc-app.web.app/__/auth/handler"
+        ]
+      }
     }
   },
   "hosting": {
@@ -13,6 +21,17 @@
       "firebase.json",
       "**/.*",
       "**/node_modules/**"
+    ],
+    "headers": [
+      {
+        "source": "/@(index.html|flutter_bootstrap.js|flutter_service_worker.js|main.dart.js|version.json|veruji_proctor.js)",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "no-cache, no-store, must-revalidate"
+          }
+        ]
+      }
     ],
     "rewrites": [
       {

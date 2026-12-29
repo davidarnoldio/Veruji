@@ -20,11 +20,17 @@ class AppState extends ChangeNotifier {
         _firebase = firebaseService ?? VerujiFirebaseService() {
     loadPersistedFaceProfile();
     unawaited(_restoreFirebaseSession());
+    _authSubscription = _firebase.authStateChanges.listen((user) {
+      if (user != null && !_isAuthenticated) {
+        unawaited(_restoreFirebaseSession());
+      }
+    });
   }
 
   final AiAssessmentRepository aiRepository;
   final FaceProfileStorage _faceStorage;
   final VerujiFirebaseService _firebase;
+  StreamSubscription<dynamic>? _authSubscription;
 
   bool _isAuthenticated = false;
   String _userName = '';
@@ -55,6 +61,8 @@ class AppState extends ChangeNotifier {
   final List<String> _notifications = <String>[];
 
   bool get isAuthenticated => _isAuthenticated;
+  bool get isFirebaseSignedIn =>
+      _firebase.isReady && _firebase.currentUser != null;
   String get userName => _userName;
   String get userEmail => _userEmail;
   CareerTrack? get selectedTrack => _selectedTrack;
@@ -133,25 +141,61 @@ class AppState extends ChangeNotifier {
     await _hydrateFromFirestore(user.uid);
   }
 
-  /// Masuk melalui Firebase Auth (jika aktif) lalu memuat data dari Cloud Firestore.
-  Future<String?> signInWithFirebase({
+  /// Menjalankan autentikasi akun Google melalui Firebase Auth.
+  Future<({String? email, String? displayName, String? error})>
+      authenticateWithGoogle() {
+    return _firebase.signInWithGoogleOAuth();
+  }
+
+  /// Memeriksa apakah akun Google yang sedang aktif sudah terdaftar di VERUJI.
+  Future<bool> checkCurrentAccountAlreadyRegistered() {
+    return _firebase.isCurrentAccountAlreadyRegistered();
+  }
+
+  /// Keluar diam-diam dari sesi Auth sementara (mis. saat pendaftaran ditolak karena email sudah dipakai).
+  Future<void> signOutSilently() async {
+    await _firebase.signOut();
+  }
+
+  /// Masuk melalui Firebase Auth dengan status rinci (`accountNotFound` / `wrongPassword` / `success`)
+  /// lalu memuat seluruh progres tersimpan milik pengguna dari Cloud Firestore.
+  Future<FirebaseSignInResult> signInWithFirebaseDetailed({
     required String email,
     required String password,
   }) async {
-    if (_firebase.isReady) {
-      final error = await _firebase.signInWithEmail(
-        email: email,
-        password: password,
+    if (!_firebase.isReady) {
+      return const FirebaseSignInResult(
+        status: FirebaseSignInStatus.error,
+        message: 'Layanan autentikasi belum siap. Periksa koneksi internet Anda.',
       );
-      if (error != null) return error;
     }
+    final result = await _firebase.signInWithEmailDetailed(
+      email: email,
+      password: password,
+    );
+    if (!result.isSuccess) return result;
+
+    _resetInMemoryProgress();
     signIn(email: email, name: _firebase.currentUser?.displayName);
     final uid = _firebase.currentUid;
     if (uid != null) {
       await _hydrateFromFirestore(uid);
       _syncToFirestore();
     }
-    return null;
+    return result;
+  }
+
+  /// Masuk melalui Firebase Auth (email + kata sandi dicocokkan dengan database)
+  /// lalu memuat seluruh progres tersimpan milik pengguna dari Cloud Firestore.
+  Future<String?> signInWithFirebase({
+    required String email,
+    required String password,
+  }) async {
+    final result = await signInWithFirebaseDetailed(
+      email: email,
+      password: password,
+    );
+    return result.isSuccess ? null : result.message;
   }
 
   /// Mendaftar akun baru di Firebase Auth lalu menyinkronkan profil awal ke Cloud Firestore.
@@ -171,6 +215,21 @@ class AppState extends ChangeNotifier {
     signIn(email: email, name: name);
     _syncToFirestore();
     return null;
+  }
+
+  /// Menyimpan profil & menautkan kata sandi akun ke Firebase Auth pada tahap
+  /// Lengkapi Profil (Langkah 3 Registrasi).
+  Future<String?> completeProfileAndSetPassword({
+    required String name,
+    required String email,
+    required String password,
+  }) async {
+    if (!_firebase.isReady) return null;
+    return _firebase.setupAccountPassword(
+      name: name,
+      email: email,
+      password: password,
+    );
   }
 
   Future<String?> sendPasswordResetFirebase(String email) {
@@ -303,6 +362,9 @@ class AppState extends ChangeNotifier {
             },
     };
     unawaited(_firebase.saveUserDocument(uid, payload));
+    if (_userEmail.contains('@')) {
+      unawaited(_firebase.registerEmailInRegistry(uid, _userEmail));
+    }
   }
 
   void signIn({required String email, String? name}) {
@@ -317,10 +379,40 @@ class AppState extends ChangeNotifier {
     _syncToFirestore();
   }
 
+  void _resetInMemoryProgress() {
+    _userName = '';
+    _userEmail = '';
+    _selectedTrack = null;
+    _isTrackLocked = false;
+    _unlockedLevel = 1;
+    _dailyQuestCompleted = false;
+    _lastDailyQuestDuration = null;
+    _faceRegistered = false;
+    _registeredFaceProfile = null;
+    _deviceVerified = false;
+    _uploadedCvName = null;
+    _adaptiveDifficulty = QuestionDifficulty.medium;
+    _latestRecommendation = null;
+    _latestInterview = null;
+    _bestScores.clear();
+    _retrainTopics.clear();
+    _reportedQuestionIds.clear();
+    _appealedLevels.clear();
+    _applications.clear();
+    _notifications.clear();
+  }
+
   void signOut() {
     _isAuthenticated = false;
+    _resetInMemoryProgress();
     unawaited(_firebase.signOut());
     notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _authSubscription?.cancel();
+    super.dispose();
   }
 
   void setUserName(String name) {
@@ -526,12 +618,33 @@ class AppState extends ChangeNotifier {
     _syncToFirestore();
   }
 
+  /// Menghapus akun Firebase Auth, dokumen Firestore, dan biometrik lokal secara permanen.
+  /// Mengembalikan `null` jika berhasil, atau pesan galat jika gagal (mis. kata sandi salah).
+  Future<String?> deleteAccountPermanently({String? password}) async {
+    final uid = _firebase.currentUid;
+    if (uid != null) {
+      final err = await _firebase.deleteUserDataAndAccount(
+        uid: uid,
+        password: password,
+      );
+      if (err != null) return err;
+    }
+    await _faceStorage.clear();
+    _clearLocalState(signOutUser: true);
+    return null;
+  }
+
   /// Menghapus akun dan seluruh data pengguna kembali ke kondisi nol.
   void resetAllData({bool signOutUser = false}) {
     final uid = _firebase.currentUid;
     if (uid != null) {
-      unawaited(_firebase.deleteUserDataAndAccount(uid));
+      unawaited(_firebase.deleteUserDataAndAccount(uid: uid));
     }
+    unawaited(_faceStorage.clear());
+    _clearLocalState(signOutUser: signOutUser);
+  }
+
+  void _clearLocalState({required bool signOutUser}) {
     if (signOutUser) {
       _isAuthenticated = false;
       _userEmail = '';
@@ -546,7 +659,6 @@ class AppState extends ChangeNotifier {
     _justUnlockedLevel = null;
     _faceRegistered = false;
     _registeredFaceProfile = null;
-    _faceStorage.clear();
     _deviceVerified = false;
     _uploadedCvName = null;
     _adaptiveDifficulty = QuestionDifficulty.medium;

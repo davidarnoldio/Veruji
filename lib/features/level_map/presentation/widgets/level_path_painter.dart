@@ -38,12 +38,6 @@ class LevelPathPainter extends CustomPainter {
       ..strokeWidth = 6
       ..strokeCap = StrokeCap.round;
 
-    final activePaint = Paint()
-      ..shader = gradientShader
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 6
-      ..strokeCap = StrokeCap.round;
-
     for (var i = 0; i < nodeCenters.length - 1; i++) {
       final start = nodeCenters[i];
       final end = nodeCenters[i + 1];
@@ -56,13 +50,16 @@ class LevelPathPainter extends CustomPainter {
         // Segmen lama yang sudah dilewati -> hijau selesai
         canvas.drawPath(segmentPath, completedPaint);
       } else if (i == filledSegments - 1) {
-        // Segmen terbaru menuju level aktif -> terisi animasi warna biru
-        final metrics = segmentPath.computeMetrics();
-        for (final metric in metrics) {
-          final extractLength =
-              metric.length * activeFillProgress.clamp(0.0, 1.0);
-          final animatedPath = metric.extractPath(0, extractLength);
-          canvas.drawPath(animatedPath, activePaint);
+        // Segmen terbaru menuju level aktif -> terisi animasi warna gradien brand
+        final clamped = activeFillProgress.clamp(0.0, 1.0);
+        if (clamped >= 0.999) {
+          canvas.drawPath(segmentPath, completedPaint);
+        } else if (clamped > 0) {
+          for (final metric in segmentPath.computeMetrics()) {
+            final extractLength = metric.length * clamped;
+            final animatedPath = metric.extractPath(0, extractLength);
+            canvas.drawPath(animatedPath, completedPaint);
+          }
         }
       }
     }
