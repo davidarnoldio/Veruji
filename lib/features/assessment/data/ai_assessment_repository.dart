@@ -53,6 +53,19 @@ class AiAssessmentRepository {
 
   final String _baseUrl;
   final http.Client _client;
+  final List<String> _seenPrompts = <String>[];
+
+  void _rememberPrompts(List<AssessmentQuestion> questions) {
+    for (final q in questions) {
+      final prompt = q.prompt.trim();
+      if (prompt.isNotEmpty && !_seenPrompts.contains(prompt)) {
+        _seenPrompts.add(prompt);
+      }
+    }
+    if (_seenPrompts.length > 40) {
+      _seenPrompts.removeRange(0, _seenPrompts.length - 40);
+    }
+  }
 
   bool get isRemoteConfigured => _baseUrl.isNotEmpty;
 
@@ -78,6 +91,8 @@ class AiAssessmentRepository {
                 'mode': mode,
                 'adaptiveDifficulty': adaptiveDifficulty.name,
                 'retrainTopics': retrainTopics,
+                'seenQuestionPrompts': _seenPrompts,
+                'randomSeed': Random().nextInt(1 << 30),
                 'targetJobRequirements': targetJobRequirements ?? '',
                 'moduleMaterialContext': moduleMaterialContext ?? '',
               }),
@@ -106,6 +121,7 @@ class AiAssessmentRepository {
           }).toList(growable: false);
 
           if (questions.isNotEmpty) {
+            _rememberPrompts(questions);
             return GeneratedAssessmentSession(
               sessionId: sessionId,
               questions: questions,
@@ -118,12 +134,16 @@ class AiAssessmentRepository {
       }
     }
 
-    return GeneratedAssessmentSession(
-      questions: QuestionMockData.questionsFor(
+    final fallback = List<AssessmentQuestion>.from(
+      QuestionMockData.questionsFor(
         track: track,
         level: level,
         adaptiveDifficulty: adaptiveDifficulty,
       ),
+    )..shuffle(Random());
+    _rememberPrompts(fallback);
+    return GeneratedAssessmentSession(
+      questions: fallback,
       isFromAiBackend: false,
     );
   }
