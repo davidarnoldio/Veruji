@@ -269,34 +269,89 @@ class _RecordRow extends StatelessWidget {
             ? 'Perlu diperbaiki'
             : (record.isSlow ? 'Tepat · Lambat' : 'Tepat'));
 
+    final aiAdvice = (record.aiFeedback ?? '').trim().isNotEmpty
+        ? record.aiFeedback!.trim()
+        : (record.isCorrect
+            ? null
+            : 'Perlu penguatan pada topik ${record.question.topic}. Petunjuk: ${record.question.hint}');
+
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
       decoration: BoxDecoration(
         color: AppColors.surface,
         borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+          color: record.isCorrect ? AppColors.border : AppColors.dangerSoft,
+        ),
       ),
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'Soal $index · ${record.question.topic}',
-                  style: Theme.of(context).textTheme.titleSmall,
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Soal $index · ${record.question.topic}',
+                      style: Theme.of(context).textTheme.titleSmall,
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '${record.question.difficulty.label} · ${record.question.type.label} · $statusLabel',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color: record.isCorrect
+                                ? AppColors.textSecondary
+                                : AppColors.danger,
+                          ),
+                    ),
+                  ],
                 ),
-                const SizedBox(height: 2),
-                Text(
-                  '${record.question.difficulty.label} · ${record.question.type.label} · $statusLabel',
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
-              ],
+              ),
+              Text(
+                formatStopwatch(record.elapsed),
+                style: AppTypography.timer(),
+              ),
+            ],
+          ),
+          if (aiAdvice != null) ...[
+            const SizedBox(height: 10),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: record.isCorrect
+                    ? AppColors.surfaceSubtle
+                    : AppColors.dangerSoft.withValues(alpha: 0.45),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    record.isCorrect ? 'Catatan AI' : 'Saran Perbaikan AI',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                      color: record.isCorrect
+                          ? AppColors.primaryInk
+                          : AppColors.onDangerContainer,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    aiAdvice,
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      height: 1.45,
+                      color: AppColors.textPrimary,
+                    ),
+                  ),
+                ],
+              ),
             ),
-          ),
-          Text(
-            formatStopwatch(record.elapsed),
-            style: AppTypography.timer(),
-          ),
+          ],
         ],
       ),
     );

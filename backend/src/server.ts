@@ -50,9 +50,92 @@ const reportedQuestions = new Set<string>();
 const questionBank = new Map<string, Array<Omit<StoredQuestion, 'id'>>>();
 const attemptLimits = new Map<string, { windowStart: number; count: number }>();
 
-const QUESTION_BANK_MAX_PER_BUCKET = 30;
+const QUESTION_BANK_MAX_PER_BUCKET = 40;
 const ATTEMPT_WINDOW_MS = 60 * 60 * 1000; // 1 jam
 const MAX_ATTEMPTS_PER_WINDOW = 10;
+
+const ID_STOP_WORDS = new Set([
+  'yang', 'dan', 'di', 'ke', 'dari', 'untuk', 'pada', 'dengan', 'adalah',
+  'ini', 'itu', 'atau', 'sebagai', 'dalam', 'akan', 'oleh', 'agar', 'saat',
+  'ketika', 'apa', 'bagaimana', 'jelaskan', 'lengkapi', 'kode', 'berikut',
+  'sebuah', 'satu', 'cara', 'fungsi', 'mengapa', 'anda', 'kamu',
+]);
+
+function extractContentTokens(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z0-9\s_]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 2 && !ID_STOP_WORDS.has(w));
+}
+
+function buildBigrams(tokens: string[]): Set<string> {
+  const bigrams = new Set<string>();
+  for (let i = 0; i < tokens.length - 1; i++) {
+    bigrams.add(`${tokens[i]}_${tokens[i + 1]}`);
+  }
+  return bigrams;
+}
+
+function jaccardSimilarity(a: Set<string>, b: Set<string>): number {
+  if (a.size === 0 || b.size === 0) return 0;
+  let inter = 0;
+  for (const item of a) {
+    if (b.has(item)) inter += 1;
+  }
+  const union = a.size + b.size - inter;
+  return union === 0 ? 0 : inter / union;
+}
+
+/**
+ * Verifikasi ketat apakah soal kandidat duplikat atau terlalu mirip/parafrase
+ * dari daftar soal yang sudah pernah muncul (lintas bab & lintas percobaan).
+ */
+function isQuestionDuplicateOrTooSimilar(
+  candidate: { prompt: string; codeBefore?: string; codeAfter?: string },
+  forbiddenTexts: string[],
+): boolean {
+  const candPrompt = candidate.prompt.trim().toLowerCase();
+  if (!candPrompt) return true;
+
+  const candTokens = extractContentTokens(candPrompt);
+  const candSet = new Set(candTokens);
+  const candBigrams = buildBigrams(candTokens);
+  const candCode = `${candidate.codeBefore ?? ''} ${candidate.codeAfter ?? ''}`
+    .trim()
+    .toLowerCase();
+  const candCodeSet = new Set(extractContentTokens(candCode));
+
+  for (const raw of forbiddenTexts) {
+    const other = raw.trim().toLowerCase();
+    if (!other) continue;
+    if (candPrompt === other) return true;
+
+    const otherTokens = extractContentTokens(other);
+    const otherSet = new Set(otherTokens);
+
+    // 1. Kemiripan kata kunci >= 48% -> dianggap parafrase / duplikat
+    if (jaccardSimilarity(candSet, otherSet) >= 0.48) {
+      return true;
+    }
+
+    // 2. Kemiripan frasa 2-kata (bigram) >= 35% -> dianggap duplikat
+    const otherBigrams = buildBigrams(otherTokens);
+    if (
+      candBigrams.size >= 3 &&
+      otherBigrams.size >= 3 &&
+      jaccardSimilarity(candBigrams, otherBigrams) >= 0.35
+    ) {
+      return true;
+    }
+
+    // 3. Kemiripan potongan kode (untuk soal lengkapi sintaks)
+    if (candCodeSet.size >= 4 && jaccardSimilarity(candCodeSet, otherSet) >= 0.65) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function pickUnseenFromBank(
   bucketKey: string,
@@ -61,17 +144,30 @@ function pickUnseenFromBank(
 ): Array<Omit<StoredQuestion, 'id'>> | null {
   const pool = questionBank.get(bucketKey);
   if (!pool || pool.length < count) return null;
-  const seenSet = new Set(seenPrompts.map((p) => p.trim().toLowerCase()));
-  const unseen = pool.filter((q) => !seenSet.has(q.prompt.trim().toLowerCase()));
+
+  // Saring ketat dengan detektor kemiripan (bukan sekadar exact match)
+  const unseen = pool.filter(
+    (q) => !isQuestionDuplicateOrTooSimilar(q, seenPrompts),
+  );
   if (unseen.length < count) return null;
 
-  // Acak Fisher-Yates agar tiap pengguna mendapat kombinasi soal berbeda.
   const shuffled = [...unseen];
   for (let i = shuffled.length - 1; i > 0; i--) {
     const j = crypto.randomInt(0, i + 1);
     [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
   }
-  return shuffled.slice(0, count);
+
+  // Pastikan antar soal di dalam paket yang sama juga tidak saling mirip
+  const chosen: Array<Omit<StoredQuestion, 'id'>> = [];
+  const chosenPrompts: string[] = [...seenPrompts];
+  for (const q of shuffled) {
+    if (!isQuestionDuplicateOrTooSimilar(q, chosenPrompts)) {
+      chosen.push(q);
+      chosenPrompts.push(q.prompt);
+      if (chosen.length === count) break;
+    }
+  }
+  return chosen.length === count ? chosen : null;
 }
 
 function saveToQuestionBank(
@@ -79,14 +175,11 @@ function saveToQuestionBank(
   questions: Array<Omit<StoredQuestion, 'id'>>,
 ): void {
   const existing = questionBank.get(bucketKey) ?? [];
-  const existingPrompts = new Set(
-    existing.map((q) => q.prompt.trim().toLowerCase()),
-  );
+  const existingPrompts = existing.map((q) => q.prompt);
   for (const q of questions) {
-    const norm = q.prompt.trim().toLowerCase();
-    if (!existingPrompts.has(norm)) {
+    if (!isQuestionDuplicateOrTooSimilar(q, existingPrompts)) {
       existing.push(q);
-      existingPrompts.add(norm);
+      existingPrompts.push(q.prompt);
     }
   }
   if (existing.length > QUESTION_BANK_MAX_PER_BUCKET) {
@@ -489,6 +582,16 @@ app.post('/api/auth/otp/verify', (req, res) => {
   });
 });
 
+app.get('/', (_req, res) => {
+  res.json({
+    ok: true,
+    service: 'VERUJI AI & Auth API',
+    status: 'running',
+    webApp: 'https://veruji-gdgoc-app.web.app',
+    health: '/health',
+  });
+});
+
 app.get('/health', (_req, res) => {
   res.json({
     ok: true,
@@ -677,7 +780,8 @@ app.post('/api/assessment/generate', async (req, res) => {
       }
     }
 
-    // 2. Jika bank soal belum cukup untuk pengguna ini, buat soal baru via Gemini API lalu simpan ke bank soal.
+    // 2. Jika bank soal belum cukup untuk pengguna ini, buat soal baru via Gemini API
+    //    disertai verifikasi pasca-generasi ketat + regenerasi otomatis bila ada duplikat/parafrase.
     if (!rawQuestions) {
       if (!apiKey) {
         res.status(503).json({
@@ -686,52 +790,79 @@ app.post('/api/assessment/generate', async (req, res) => {
         return;
       }
 
-      const prompt = [
-        'Kamu adalah pembuat soal asesmen karier TI untuk aplikasi Veruji dalam bahasa Indonesia.',
-        `Bidang karier: ${track}. Level: ${level} dari 10. Mode: ${mode}.`,
-        `Buat tepat ${count} soal unik dengan urutan tingkat kesulitan: ${plan.join(', ')}.`,
-        'ATURAN WAJIB:',
-        '- HANYA gunakan tipe "essay" atau "syntaxCompletion" (JANGAN pernah membuat pilihan ganda).',
-        '- Untuk "syntaxCompletion", isi codeBefore dan codeAfter dengan potongan kode realistis di mana pengguna cukup melengkapi bagian sintaks yang kosong.',
-        '- Untuk "essay", kosongkan codeBefore dan codeAfter.',
-        '- Sertakan "rubric" penilaian objektif yang jelas untuk setiap soal.',
-        moduleMaterialContext
-          ? `- WAJIB SELARAS DENGAN MATERI MODUL: Semua soal harus menguji konsep dan sintaks yang diajarkan dalam materi fondasi berikut agar mahasiswa yang membaca modul dapat menjawab dengan baik:\n${moduleMaterialContext}`
-          : '',
-        retrainTopics.length > 0
-          ? `- Wajib sisipkan variasi soal baru untuk topik yang sebelumnya salah/lambat: ${retrainTopics.join(', ')}.`
-          : '',
-        targetJobRequirements
-          ? `- Sesuaikan konteks soal dengan syarat lowongan target: ${targetJobRequirements}.`
-          : '',
-        seenList.length > 0
-          ? `- JANGAN mengulang soal yang mirip dengan daftar ini: ${seenList.slice(0, 10).join(' | ')}.`
-          : '',
-      ]
-        .filter(Boolean)
-        .join('\n');
+      const verifiedQuestions: Array<Omit<StoredQuestion, 'id'>> = [];
+      const forbiddenList: string[] = [...seenList];
 
-      const response = await ai.models.generateContent({
-        model: MODEL,
-        contents: prompt,
-        config: {
-          responseMimeType: 'application/json',
-          responseJsonSchema: generateResponseSchema,
-        },
-      });
+      for (let pass = 0; pass < 3 && verifiedQuestions.length < count; pass++) {
+        const needed = count - verifiedQuestions.length;
+        const remainingPlan = plan.slice(
+          verifiedQuestions.length,
+          verifiedQuestions.length + needed,
+        );
 
-      const parsed = JSON.parse(response.text ?? '{}') as {
-        questions?: Array<Omit<StoredQuestion, 'id'>>;
-      };
+        const prompt = [
+          'Kamu adalah pembuat soal asesmen karier TI untuk aplikasi Veruji dalam bahasa Indonesia.',
+          `Bidang karier: ${track}. Bab/Level AKTIF: ${level} dari 10. Mode: ${mode}.`,
+          `Buat tepat ${needed} soal BARU & UNIK dengan urutan tingkat kesulitan: ${remainingPlan.join(', ')}.`,
+          `ID variasi acak sesi: ${crypto.randomUUID()} (percobaan verifikasi #${pass + 1}).`,
+          'ATURAN WAJIB (SANGAT KETAT):',
+          '- HANYA gunakan tipe "essay" atau "syntaxCompletion" (JANGAN pernah membuat pilihan ganda).',
+          '- Untuk "syntaxCompletion", isi codeBefore dan codeAfter dengan potongan kode realistis di mana pengguna cukup melengkapi bagian sintaks yang kosong.',
+          '- Untuk "essay", kosongkan codeBefore dan codeAfter.',
+          '- Sertakan "rubric" penilaian objektif yang jelas untuk setiap soal.',
+          `- FOKUS KHUSUS BAB/LEVEL ${level}: Jangan membuat soal umum yang biasanya muncul di bab/level lain; fokus spesifik pada materi bab ${level} ini saja.`,
+          moduleMaterialContext
+            ? `- WAJIB SELARAS DENGAN MATERI BAB ${level} BERIKUT:\n${moduleMaterialContext}`
+            : '',
+          retrainTopics.length > 0
+            ? `- Sisipkan sudut pandang/kasus BARU untuk topik latihan ulang: ${retrainTopics.join(', ')}.`
+            : '',
+          targetJobRequirements
+            ? `- Sesuaikan konteks soal dengan syarat lowongan target: ${targetJobRequirements}.`
+            : '',
+          forbiddenList.length > 0
+            ? `- DILARANG KERAS mengulang, memparafrase, atau memakai skenario/pertanyaan yang mirip dengan daftar soal yang SUDAH PERNAH MUNCUL lintas bab berikut (${forbiddenList.length} soal):\n${forbiddenList.slice(-35).map((p, idx) => `${idx + 1}. ${p}`).join('\n')}`
+            : '',
+        ]
+          .filter(Boolean)
+          .join('\n');
 
-      rawQuestions = parsed.questions ?? [];
-      if (rawQuestions.length === 0) {
+        const response = await ai.models.generateContent({
+          model: MODEL,
+          contents: prompt,
+          config: {
+            temperature: 0.9,
+            responseMimeType: 'application/json',
+            responseJsonSchema: generateResponseSchema,
+          },
+        });
+
+        const parsed = JSON.parse(response.text ?? '{}') as {
+          questions?: Array<Omit<StoredQuestion, 'id'>>;
+        };
+
+        const batch = parsed.questions ?? [];
+        for (const candidate of batch) {
+          if (verifiedQuestions.length >= count) break;
+          // Verifikasi pasca-generasi: tolak jika duplikat atau terlalu mirip dengan bab lain / sesi sebelumnya!
+          if (!isQuestionDuplicateOrTooSimilar(candidate, forbiddenList)) {
+            verifiedQuestions.push(candidate);
+            forbiddenList.push(candidate.prompt);
+          } else {
+            // Tambahkan kandidat yang ditolak ke daftar terlarang agar pass berikutnya tidak mengulanginya.
+            forbiddenList.push(candidate.prompt);
+          }
+        }
+      }
+
+      if (verifiedQuestions.length === 0) {
         res.status(502).json({
-          error: 'AI tidak mengembalikan daftar soal yang valid.',
+          error: 'AI tidak mengembalikan daftar soal unik yang valid.',
         });
         return;
       }
 
+      rawQuestions = verifiedQuestions;
       if (!hasCustomContext) {
         saveToQuestionBank(bucketKey, rawQuestions);
       }

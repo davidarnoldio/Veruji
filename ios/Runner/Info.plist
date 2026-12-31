@@ -7,7 +7,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>Langkah Karier</string>
+	<string>Veruji</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -15,17 +15,40 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>langkah_karier</string>
+	<string>Veruji</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
 	<string>$(FLUTTER_BUILD_NAME)</string>
 	<key>CFBundleSignature</key>
 	<string>????</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>com.googleusercontent.apps.1066034671346-2icqc9dj3lfk9j0ds0kpok7ed1k1sca8</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleVersion</key>
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
+	<key>GIDClientID</key>
+	<string>1066034671346-2icqc9dj3lfk9j0ds0kpok7ed1k1sca8.apps.googleusercontent.com</string>
+	<key>GIDServerClientID</key>
+	<string>1066034671346-9813bemaiat713a15a4d87cddb03aqld.apps.googleusercontent.com</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>VERUJI membutuhkan akses kamera untuk registrasi wajah, pengawasan tes kompetensi, dan wawancara verbal.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>VERUJI membutuhkan akses mikrofon untuk wawancara verbal dan pengawasan audio selama tes kompetensi.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>VERUJI membutuhkan akses galeri foto agar Anda dapat mengunggah berkas CV dan tangkapan layar lowongan kerja.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>VERUJI membutuhkan pengenalan suara untuk menyalin jawaban lisan Anda saat wawancara verbal dan pengawasan tes.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
@@ -56,8 +79,6 @@
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
-		<string>UIInterfaceOrientationLandscapeLeft</string>
-		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
 	<key>UISupportedInterfaceOrientations~ipad</key>
 	<array>

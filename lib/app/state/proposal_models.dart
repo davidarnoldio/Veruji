@@ -107,6 +107,97 @@ class InterviewEvaluation {
           .round();
 }
 
+/// Rincian evaluasi & saran AI per soal dalam satu riwayat pengerjaan.
+class AttemptQuestionFeedback {
+  const AttemptQuestionFeedback({
+    required this.topic,
+    required this.prompt,
+    required this.userAnswer,
+    required this.isCorrect,
+    required this.aiFeedback,
+  });
+
+  final String topic;
+  final String prompt;
+  final String userAnswer;
+  final bool isCorrect;
+  final String aiFeedback;
+
+  Map<String, dynamic> toJson() => {
+        'topic': topic,
+        'prompt': prompt,
+        'userAnswer': userAnswer,
+        'isCorrect': isCorrect,
+        'aiFeedback': aiFeedback,
+      };
+
+  factory AttemptQuestionFeedback.fromJson(Map<String, dynamic> json) {
+    return AttemptQuestionFeedback(
+      topic: (json['topic'] as String?) ?? 'Umum',
+      prompt: (json['prompt'] as String?) ?? '',
+      userAnswer: (json['userAnswer'] as String?) ?? '',
+      isCorrect: json['isCorrect'] == true,
+      aiFeedback: (json['aiFeedback'] as String?) ?? '',
+    );
+  }
+}
+
+/// Riwayat pengerjaan tes/bab tiap user beserta nilai dan saran AI.
+class AssessmentAttemptHistory {
+  const AssessmentAttemptHistory({
+    required this.id,
+    required this.modeLabel,
+    required this.level,
+    required this.score,
+    required this.passed,
+    required this.completedAt,
+    required this.items,
+  });
+
+  final String id;
+  final String modeLabel;
+  final int level;
+  final int score;
+  final bool passed;
+  final DateTime completedAt;
+  final List<AttemptQuestionFeedback> items;
+
+  List<AttemptQuestionFeedback> get wrongItems =>
+      items.where((e) => !e.isCorrect).toList(growable: false);
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'modeLabel': modeLabel,
+        'level': level,
+        'score': score,
+        'passed': passed,
+        'completedAt': completedAt.toIso8601String(),
+        'items': items.take(10).map((e) => e.toJson()).toList(),
+      };
+
+  factory AssessmentAttemptHistory.fromJson(Map<String, dynamic> json) {
+    final rawItems = (json['items'] as List?) ?? const [];
+    final items = rawItems
+        .whereType<Map<String, dynamic>>()
+        .map(AttemptQuestionFeedback.fromJson)
+        .toList(growable: false);
+    final rawDate = json['completedAt'];
+    final parsedDate = rawDate is String
+        ? (DateTime.tryParse(rawDate) ?? DateTime.now())
+        : DateTime.now();
+    return AssessmentAttemptHistory(
+      id: (json['id'] as String?) ??
+          'att_${DateTime.now().millisecondsSinceEpoch}',
+      modeLabel: (json['modeLabel'] as String?) ?? 'Tes Level',
+      level: ((json['level'] as num?)?.toInt() ?? 1).clamp(1, 10),
+      score: ((json['score'] as num?)?.toInt() ?? 0).clamp(0, 100),
+      passed: json['passed'] == true,
+      completedAt: parsedDate,
+      items: items,
+    );
+  }
+}
+
 /// Helper warna status lamaran.
 Color applicationStatusColor(ApplicationStatus status) {
   return switch (status) {

@@ -19,10 +19,32 @@ class AppState extends ChangeNotifier {
         _faceStorage = faceStorage ?? const FaceProfileStorage(),
         _firebase = firebaseService ?? VerujiFirebaseService() {
     loadPersistedFaceProfile();
-    unawaited(_restoreFirebaseSession());
+
+    // Pulihkan sesi login secara sinkron sejak frame pertama agar pengguna yang
+    // belum logout langsung masuk Beranda (tidak pernah diminta daftar/login ulang).
+    final existingUser = _firebase.currentUser;
+    if (existingUser != null) {
+      _isAuthenticated = true;
+      _userEmail = existingUser.email ?? '';
+      if ((existingUser.displayName ?? '').isNotEmpty) {
+        _userName = existingUser.displayName!;
+      }
+      unawaited(_hydrateFromFirestore(existingUser.uid));
+    }
+
     _authSubscription = _firebase.authStateChanges.listen((user) {
-      if (user != null && !_isAuthenticated) {
-        unawaited(_restoreFirebaseSession());
+      if (user != null) {
+        final needsHydrate = !_isAuthenticated ||
+            _lastHydratedUid != user.uid;
+        _isAuthenticated = true;
+        _userEmail = user.email ?? _userEmail;
+        if ((user.displayName ?? '').isNotEmpty && _userName.isEmpty) {
+          _userName = user.displayName!;
+        }
+        notifyListeners();
+        if (needsHydrate) {
+          unawaited(_hydrateFromFirestore(user.uid));
+        }
       }
     });
   }
@@ -31,6 +53,8 @@ class AppState extends ChangeNotifier {
   final FaceProfileStorage _faceStorage;
   final VerujiFirebaseService _firebase;
   StreamSubscription<dynamic>? _authSubscription;
+  bool _isHydrating = false;
+  String? _lastHydratedUid;
 
   bool _isAuthenticated = false;
   String _userName = '';
@@ -58,6 +82,8 @@ class AppState extends ChangeNotifier {
   final List<String> _reportedQuestionIds = <String>[];
   final List<String> _appealedLevels = <String>[];
   final List<JobApplication> _applications = <JobApplication>[];
+  final List<AssessmentAttemptHistory> _attemptHistory =
+      <AssessmentAttemptHistory>[];
   final List<String> _notifications = <String>[];
 
   bool get isAuthenticated => _isAuthenticated;
@@ -84,6 +110,9 @@ class AppState extends ChangeNotifier {
 
   List<JobApplication> get applications =>
       List<JobApplication>.unmodifiable(_applications);
+
+  List<AssessmentAttemptHistory> get attemptHistory =>
+      List<AssessmentAttemptHistory>.unmodifiable(_attemptHistory);
 
   List<String> get notifications => List<String>.unmodifiable(_notifications);
 
@@ -128,23 +157,15 @@ class AppState extends ChangeNotifier {
     }).toList(growable: false);
   }
 
-  Future<void> _restoreFirebaseSession() async {
-    if (!_firebase.isReady) return;
-    final user = _firebase.currentUser;
-    if (user == null) return;
-    _isAuthenticated = true;
-    _userEmail = user.email ?? _userEmail;
-    if ((user.displayName ?? '').isNotEmpty) {
-      _userName = user.displayName!;
-    }
-    notifyListeners();
-    await _hydrateFromFirestore(user.uid);
-  }
-
   /// Menjalankan autentikasi akun Google melalui Firebase Auth.
   Future<({String? email, String? displayName, String? error})>
       authenticateWithGoogle() {
     return _firebase.signInWithGoogleOAuth();
+  }
+
+  /// Memeriksa apakah alamat email sudah terdaftar di `email_registry`.
+  Future<bool> isEmailAlreadyRegistered(String email) {
+    return _firebase.isEmailRegistered(email);
   }
 
   /// Memeriksa apakah akun Google yang sedang aktif sudah terdaftar di VERUJI.
@@ -158,7 +179,8 @@ class AppState extends ChangeNotifier {
   }
 
   /// Masuk melalui Firebase Auth dengan status rinci (`accountNotFound` / `wrongPassword` / `success`)
-  /// lalu memuat seluruh progres tersimpan milik pengguna dari Cloud Firestore.
+  /// lalu memuat seluruh progres tersimpan milik pengguna dari Cloud Firestore
+  /// SEBELUM melakukan sinkronisasi balik (mencegah overwrite data kosong).
   Future<FirebaseSignInResult> signInWithFirebaseDetailed({
     required String email,
     required String password,
@@ -176,12 +198,21 @@ class AppState extends ChangeNotifier {
     if (!result.isSuccess) return result;
 
     _resetInMemoryProgress();
-    signIn(email: email, name: _firebase.currentUser?.displayName);
+    _isAuthenticated = true;
+    _userEmail = email.trim().toLowerCase();
+    final displayName = _firebase.currentUser?.displayName;
+    if (displayName != null && displayName.trim().isNotEmpty) {
+      _userName = displayName.trim();
+    } else if (_userEmail.contains('@')) {
+      _userName = _userEmail.split('@').first;
+    }
+
     final uid = _firebase.currentUid;
     if (uid != null) {
       await _hydrateFromFirestore(uid);
       _syncToFirestore();
     }
+    notifyListeners();
     return result;
   }
 
@@ -237,101 +268,175 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> _hydrateFromFirestore(String uid) async {
-    final data = await _firebase.fetchUserDocument(uid);
-    if (data != null) {
-      if (data['userName'] is String && (data['userName'] as String).isNotEmpty) {
-        _userName = data['userName'] as String;
+    if (_isHydrating && _lastHydratedUid == uid) return;
+    _isHydrating = true;
+    _lastHydratedUid = uid;
+    try {
+      final data = await _firebase.fetchUserDocument(uid);
+      if (data != null) {
+        if (data['userName'] is String &&
+            (data['userName'] as String).isNotEmpty) {
+          _userName = data['userName'] as String;
+        }
+        if (data['userEmail'] is String &&
+            (data['userEmail'] as String).isNotEmpty) {
+          _userEmail = data['userEmail'] as String;
+        }
+        final trackRaw = data['selectedTrack'] as String?;
+        if (trackRaw != null) {
+          _selectedTrack =
+              CareerTrack.values.where((t) => t.name == trackRaw).firstOrNull;
+        }
+        if (data['isTrackLocked'] is bool) {
+          _isTrackLocked = data['isTrackLocked'] as bool;
+        }
+        if (data['unlockedLevel'] is int) {
+          _unlockedLevel = (data['unlockedLevel'] as int).clamp(1, 10);
+        }
+        if (data['reduceMotion'] is bool) {
+          _reduceMotion = data['reduceMotion'] as bool;
+        }
+        if (data['dailyQuestCompleted'] is bool) {
+          _dailyQuestCompleted = data['dailyQuestCompleted'] as bool;
+        }
+        if (data['lastDailyQuestDurationSec'] is int) {
+          _lastDailyQuestDuration =
+              Duration(seconds: data['lastDailyQuestDurationSec'] as int);
+        }
+        if (data['faceRegistered'] is bool) {
+          _faceRegistered = data['faceRegistered'] as bool;
+        }
+        if (data['deviceVerified'] is bool) {
+          _deviceVerified = data['deviceVerified'] as bool;
+        }
+        if (data['uploadedCvName'] is String) {
+          _uploadedCvName = data['uploadedCvName'] as String;
+        }
+        final diffRaw = data['adaptiveDifficulty'] as String?;
+        if (diffRaw != null) {
+          _adaptiveDifficulty = QuestionDifficulty.values
+                  .where((d) => d.name == diffRaw)
+                  .firstOrNull ??
+              _adaptiveDifficulty;
+        }
+        if (data['registeredFaceProfile'] is Map<String, dynamic>) {
+          _registeredFaceProfile = RegisteredFaceProfile.fromJson(
+            data['registeredFaceProfile'] as Map<String, dynamic>,
+          );
+          _faceRegistered = true;
+        }
+        if (data['bestScores'] is Map) {
+          _bestScores.clear();
+          (data['bestScores'] as Map).forEach((k, v) {
+            final lvl = int.tryParse(k.toString());
+            if (lvl != null && v is num) {
+              _bestScores[lvl] = v.toInt();
+            }
+          });
+        }
+        if (data['retrainTopics'] is List) {
+          _retrainTopics
+            ..clear()
+            ..addAll((data['retrainTopics'] as List).map((e) => e.toString()));
+        }
+        if (data['reportedQuestionIds'] is List) {
+          _reportedQuestionIds
+            ..clear()
+            ..addAll(
+              (data['reportedQuestionIds'] as List).map((e) => e.toString()),
+            );
+        }
+        if (data['appealedLevels'] is List) {
+          _appealedLevels
+            ..clear()
+            ..addAll(
+              (data['appealedLevels'] as List).map((e) => e.toString()),
+            );
+        }
+        if (data['notifications'] is List) {
+          _notifications
+            ..clear()
+            ..addAll((data['notifications'] as List).map((e) => e.toString()));
+        }
+        if (data['latestRecommendation'] is Map<String, dynamic>) {
+          final rec = data['latestRecommendation'] as Map<String, dynamic>;
+          final primary = CareerTrack.values
+                  .where((t) => t.name == rec['primaryTrack'])
+                  .firstOrNull ??
+              CareerTrack.frontend;
+          final alt = CareerTrack.values
+                  .where((t) => t.name == rec['alternativeTrack'])
+                  .firstOrNull ??
+              CareerTrack.backend;
+          _latestRecommendation = CareerRecommendation(
+            sourceLabel: (rec['sourceLabel'] as String?) ?? 'Analisis CV',
+            primaryTrack: primary,
+            alternativeTrack: alt,
+            summary: (rec['summary'] as String?) ?? '',
+            detectedSkills: (rec['detectedSkills'] as List?)
+                    ?.map((e) => e.toString())
+                    .toList() ??
+                const <String>[],
+          );
+        }
+        if (data['latestInterview'] is Map<String, dynamic>) {
+          final iv = data['latestInterview'] as Map<String, dynamic>;
+          _latestInterview = InterviewEvaluation(
+            question: (iv['question'] as String?) ?? '',
+            transcript: (iv['transcript'] as String?) ?? '',
+            contentScore: (iv['contentScore'] as num?)?.toInt() ?? 0,
+            fluencyScore: (iv['fluencyScore'] as num?)?.toInt() ?? 0,
+            confidenceScore: (iv['confidenceScore'] as num?)?.toInt() ?? 0,
+            cameraFocusScore: (iv['cameraFocusScore'] as num?)?.toInt() ?? 0,
+            feedback: (iv['feedback'] as String?) ?? '',
+          );
+        }
       }
-      if (data['userEmail'] is String &&
-          (data['userEmail'] as String).isNotEmpty) {
-        _userEmail = data['userEmail'] as String;
-      }
-      final trackRaw = data['selectedTrack'] as String?;
-      if (trackRaw != null) {
-        _selectedTrack = CareerTrack.values.where((t) => t.name == trackRaw).firstOrNull;
-      }
-      if (data['isTrackLocked'] is bool) {
-        _isTrackLocked = data['isTrackLocked'] as bool;
-      }
-      if (data['unlockedLevel'] is int) {
-        _unlockedLevel = (data['unlockedLevel'] as int).clamp(1, 10);
-      }
-      if (data['reduceMotion'] is bool) {
-        _reduceMotion = data['reduceMotion'] as bool;
-      }
-      if (data['dailyQuestCompleted'] is bool) {
-        _dailyQuestCompleted = data['dailyQuestCompleted'] as bool;
-      }
-      if (data['lastDailyQuestDurationSec'] is int) {
-        _lastDailyQuestDuration =
-            Duration(seconds: data['lastDailyQuestDurationSec'] as int);
-      }
-      if (data['faceRegistered'] is bool) {
-        _faceRegistered = data['faceRegistered'] as bool;
-      }
-      if (data['deviceVerified'] is bool) {
-        _deviceVerified = data['deviceVerified'] as bool;
-      }
-      if (data['uploadedCvName'] is String) {
-        _uploadedCvName = data['uploadedCvName'] as String;
-      }
-      if (data['registeredFaceProfile'] is Map<String, dynamic>) {
-        _registeredFaceProfile = RegisteredFaceProfile.fromJson(
-          data['registeredFaceProfile'] as Map<String, dynamic>,
-        );
-        _faceRegistered = true;
-      }
-      if (data['bestScores'] is Map) {
-        _bestScores.clear();
-        (data['bestScores'] as Map).forEach((k, v) {
-          final lvl = int.tryParse(k.toString());
-          if (lvl != null && v is num) {
-            _bestScores[lvl] = v.toInt();
-          }
-        });
-      }
-      if (data['retrainTopics'] is List) {
-        _retrainTopics
-          ..clear()
-          ..addAll((data['retrainTopics'] as List).map((e) => e.toString()));
-      }
-      if (data['notifications'] is List) {
-        _notifications
-          ..clear()
-          ..addAll((data['notifications'] as List).map((e) => e.toString()));
-      }
-    }
 
-    final rawApps = await _firebase.fetchApplications(uid);
-    if (rawApps.isNotEmpty) {
-      _applications.clear();
-      for (final raw in rawApps) {
-        final track = CareerTrack.values
-                .where((t) => t.name == raw['track'])
-                .firstOrNull ??
-            CareerTrack.frontend;
-        final status = ApplicationStatus.values
-                .where((s) => s.name == raw['status'])
-                .firstOrNull ??
-            ApplicationStatus.waiting;
-        _applications.add(
-          JobApplication(
-            id: (raw['id'] as String?) ??
-                'app_${DateTime.now().millisecondsSinceEpoch}',
-            companyName: (raw['companyName'] as String?) ?? '',
-            position: (raw['position'] as String?) ?? '',
-            track: track,
-            status: status,
-            appliedAtLabel: (raw['appliedAtLabel'] as String?) ?? 'Tersimpan',
-            requirementsSummary: (raw['requirementsSummary'] as String?) ?? '',
-          ),
+      final rawApps = await _firebase.fetchApplications(uid);
+      if (rawApps.isNotEmpty) {
+        _applications.clear();
+        for (final raw in rawApps) {
+          final track = CareerTrack.values
+                  .where((t) => t.name == raw['track'])
+                  .firstOrNull ??
+              CareerTrack.frontend;
+          final status = ApplicationStatus.values
+                  .where((s) => s.name == raw['status'])
+                  .firstOrNull ??
+              ApplicationStatus.waiting;
+          _applications.add(
+            JobApplication(
+              id: (raw['id'] as String?) ??
+                  'app_${DateTime.now().millisecondsSinceEpoch}',
+              companyName: (raw['companyName'] as String?) ?? '',
+              position: (raw['position'] as String?) ?? '',
+              track: track,
+              status: status,
+              appliedAtLabel: (raw['appliedAtLabel'] as String?) ?? 'Tersimpan',
+              requirementsSummary: (raw['requirementsSummary'] as String?) ?? '',
+            ),
+          );
+        }
+      }
+
+      final rawAttempts = await _firebase.fetchAttempts(uid);
+      if (rawAttempts.isNotEmpty) {
+        _attemptHistory
+          ..clear()
+          ..addAll(rawAttempts.map(AssessmentAttemptHistory.fromJson));
+        aiRepository.seedSeenPrompts(
+          _attemptHistory.expand((a) => a.items.map((i) => i.prompt)),
         );
       }
+    } finally {
+      _isHydrating = false;
+      notifyListeners();
     }
-    notifyListeners();
   }
 
   void _syncToFirestore() {
+    if (_isHydrating) return;
     final uid = _firebase.currentUid;
     if (uid == null) return;
     final payload = <String, dynamic>{
@@ -352,6 +457,28 @@ class AppState extends ChangeNotifier {
       'reportedQuestionIds': _reportedQuestionIds,
       'appealedLevels': _appealedLevels,
       'notifications': _notifications.take(30).toList(),
+      'latestRecommendation': _latestRecommendation == null
+          ? null
+          : {
+              'sourceLabel': _latestRecommendation!.sourceLabel,
+              'primaryTrack': _latestRecommendation!.primaryTrack.name,
+              'alternativeTrack': _latestRecommendation!.alternativeTrack.name,
+              'summary': _latestRecommendation!.summary,
+              'detectedSkills':
+                  _latestRecommendation!.detectedSkills.take(50).toList(),
+            },
+      'latestInterview': _latestInterview == null
+          ? null
+          : {
+              'question': _latestInterview!.question,
+              'transcript': _latestInterview!.transcript,
+              'contentScore': _latestInterview!.contentScore.clamp(0, 100),
+              'fluencyScore': _latestInterview!.fluencyScore.clamp(0, 100),
+              'confidenceScore': _latestInterview!.confidenceScore.clamp(0, 100),
+              'cameraFocusScore':
+                  _latestInterview!.cameraFocusScore.clamp(0, 100),
+              'feedback': _latestInterview!.feedback,
+            },
       'registeredFaceProfile': _registeredFaceProfile == null
           ? null
           : {
@@ -399,11 +526,14 @@ class AppState extends ChangeNotifier {
     _reportedQuestionIds.clear();
     _appealedLevels.clear();
     _applications.clear();
+    _attemptHistory.clear();
+    aiRepository.clearSeenPrompts();
     _notifications.clear();
   }
 
   void signOut() {
     _isAuthenticated = false;
+    _lastHydratedUid = null;
     _resetInMemoryProgress();
     unawaited(_firebase.signOut());
     notifyListeners();
@@ -609,7 +739,10 @@ class AppState extends ChangeNotifier {
     return _appealedLevels.contains('${trackName}_lv$level');
   }
 
-  void recordAssessmentResult(AssessmentResult result) {
+  void recordAssessmentResult(
+    AssessmentResult result, {
+    String? modeLabel,
+  }) {
     final previousBest = _bestScores[result.level] ?? 0;
     if (result.score > previousBest) {
       _bestScores[result.level] = result.score;
@@ -626,13 +759,51 @@ class AppState extends ChangeNotifier {
     }
 
     if (result.passed && !result.terminatedByViolation) {
-      if (result.level == _unlockedLevel && _unlockedLevel < 10) {
-        _unlockedLevel += 1;
+      if (result.level >= _unlockedLevel && _unlockedLevel < 10) {
+        _unlockedLevel = (result.level + 1).clamp(1, 10);
         _justUnlockedLevel = _unlockedLevel;
         _recentUnlockRevision += 1;
       } else if (result.level == 10) {
         _isTrackLocked = false;
       }
+    }
+
+    // Simpan riwayat pengerjaan lengkap beserta saran AI untuk setiap soal.
+    final attemptId = 'att_${DateTime.now().millisecondsSinceEpoch}';
+    final items = result.records.map((r) {
+      final rawFeedback = (r.aiFeedback ?? '').trim();
+      final suggestion = rawFeedback.isNotEmpty
+          ? rawFeedback
+          : (r.isCorrect
+              ? 'Jawaban sudah tepat dan sesuai konsep ${r.question.topic}.'
+              : 'Perlu penguatan pada topik ${r.question.topic}. Saran: ${r.question.hint}');
+      return AttemptQuestionFeedback(
+        topic: r.question.topic,
+        prompt: r.question.prompt,
+        userAnswer: r.answer,
+        isCorrect: r.isCorrect,
+        aiFeedback: suggestion,
+      );
+    }).toList(growable: false);
+
+    final entry = AssessmentAttemptHistory(
+      id: attemptId,
+      modeLabel: modeLabel ?? 'Tes Kompeten Level ${result.level}',
+      level: result.level,
+      score: result.score,
+      passed: result.passed && !result.terminatedByViolation,
+      completedAt: DateTime.now(),
+      items: items,
+    );
+    _attemptHistory.insert(0, entry);
+    aiRepository.seedSeenPrompts(items.map((i) => i.prompt));
+    if (_attemptHistory.length > 30) {
+      _attemptHistory.removeRange(30, _attemptHistory.length);
+    }
+
+    final uid = _firebase.currentUid;
+    if (uid != null) {
+      unawaited(_firebase.saveAttempt(uid, attemptId, entry.toJson()));
     }
 
     notifyListeners();
@@ -690,6 +861,7 @@ class AppState extends ChangeNotifier {
     _reportedQuestionIds.clear();
     _appealedLevels.clear();
     _applications.clear();
+    _attemptHistory.clear();
     _notifications.clear();
     notifyListeners();
   }

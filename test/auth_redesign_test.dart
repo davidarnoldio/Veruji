@@ -15,7 +15,7 @@ void main() {
   });
 
   testWidgets(
-    'RegisterScreen: khusus Google (tanpa WhatsApp), navigasi ke Masuk',
+    'RegisterScreen: input Email langsung (kompatibel iOS/Android/Web) + opsi Google, navigasi ke Masuk',
     (tester) async {
       final appState = AppState();
       addTearDown(appState.dispose);
@@ -31,7 +31,8 @@ void main() {
       expect(find.text('Daftar Akun'), findsOneWidget);
       expect(find.text('Langkah 1 dari 4'), findsOneWidget);
       expect(find.text('Buat akun VERUJI'), findsOneWidget);
-      expect(find.text('Google'), findsOneWidget);
+      expect(find.text('Email'), findsOneWidget);
+      expect(find.text('Lanjutkan dengan Google'), findsOneWidget);
       expect(find.text('WhatsApp'), findsNothing);
       expect(find.text('Lanjutkan'), findsOneWidget);
       expect(find.text('Sudah punya akun? '), findsOneWidget);

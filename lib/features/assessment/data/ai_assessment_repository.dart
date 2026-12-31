@@ -55,16 +55,26 @@ class AiAssessmentRepository {
   final http.Client _client;
   final List<String> _seenPrompts = <String>[];
 
-  void _rememberPrompts(List<AssessmentQuestion> questions) {
-    for (final q in questions) {
-      final prompt = q.prompt.trim();
+  /// Memasukkan seluruh riwayat soal yang pernah dikerjakan user (lintas bab/level)
+  /// dari Firestore agar tidak pernah diulang kembali pada bab berbeda.
+  void seedSeenPrompts(Iterable<String> prompts) {
+    for (final raw in prompts) {
+      final prompt = raw.trim();
       if (prompt.isNotEmpty && !_seenPrompts.contains(prompt)) {
         _seenPrompts.add(prompt);
       }
     }
-    if (_seenPrompts.length > 40) {
-      _seenPrompts.removeRange(0, _seenPrompts.length - 40);
+    if (_seenPrompts.length > 80) {
+      _seenPrompts.removeRange(0, _seenPrompts.length - 80);
     }
+  }
+
+  void clearSeenPrompts() {
+    _seenPrompts.clear();
+  }
+
+  void _rememberPrompts(List<AssessmentQuestion> questions) {
+    seedSeenPrompts(questions.map((q) => q.prompt));
   }
 
   bool get isRemoteConfigured => _baseUrl.isNotEmpty;
@@ -91,7 +101,7 @@ class AiAssessmentRepository {
                 'mode': mode,
                 'adaptiveDifficulty': adaptiveDifficulty.name,
                 'retrainTopics': retrainTopics,
-                'seenQuestionPrompts': _seenPrompts,
+                'seenQuestionPrompts': _seenPrompts.take(50).toList(),
                 'randomSeed': Random().nextInt(1 << 30),
                 'targetJobRequirements': targetJobRequirements ?? '',
                 'moduleMaterialContext': moduleMaterialContext ?? '',
@@ -187,25 +197,29 @@ class AiAssessmentRepository {
           );
 
           final evalList = (data['evaluations'] as List<dynamic>? ?? const []);
-          final evalById = <String, bool>{};
+          final evalById = <String, ({bool isCorrect, String? feedback})>{};
           for (final e in evalList) {
             final map = e as Map<String, dynamic>;
             final qId = map['questionId'] as String?;
             if (qId != null) {
-              evalById[qId] = map['isCorrect'] as bool? ?? false;
+              evalById[qId] = (
+                isCorrect: map['isCorrect'] as bool? ?? false,
+                feedback: map['feedback'] as String?,
+              );
             }
           }
 
           final updatedRecords = records.map((r) {
-            final serverCorrect = evalById[r.question.id];
-            if (serverCorrect == null) return r;
+            final serverEval = evalById[r.question.id];
+            if (serverEval == null) return r;
             return QuestionAnswerRecord(
               question: r.question,
               answer: r.answer,
               elapsed: r.elapsed,
-              isCorrect: serverCorrect,
+              isCorrect: serverEval.isCorrect,
               isSlow: r.isSlow,
               timedOut: r.timedOut,
+              aiFeedback: serverEval.feedback,
             );
           }).toList(growable: false);
 

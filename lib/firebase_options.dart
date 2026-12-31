@@ -2,7 +2,7 @@ import 'package:firebase_core/firebase_core.dart' show FirebaseOptions;
 import 'package:flutter/foundation.dart'
     show defaultTargetPlatform, kIsWeb, TargetPlatform;
 
-/// Konfigurasi Firebase proyek VERUJI (`veruji-gdgoc-app`) untuk Android & Web.
+/// Konfigurasi Firebase proyek VERUJI (`veruji-gdgoc-app`) untuk Android, iOS, & Web.
 class DefaultFirebaseOptions {
   static FirebaseOptions get currentPlatform {
     if (kIsWeb) {
@@ -11,6 +11,8 @@ class DefaultFirebaseOptions {
     switch (defaultTargetPlatform) {
       case TargetPlatform.android:
         return android;
+      case TargetPlatform.iOS:
+        return ios;
       default:
         throw UnsupportedError(
           'DefaultFirebaseOptions belum dikonfigurasi untuk platform ini.',
@@ -33,5 +35,16 @@ class DefaultFirebaseOptions {
     messagingSenderId: '1066034671346',
     projectId: 'veruji-gdgoc-app',
     storageBucket: 'veruji-gdgoc-app.firebasestorage.app',
+  );
+
+  static const FirebaseOptions ios = FirebaseOptions(
+    apiKey: 'AIzaSyAY1yPWM1XZNB7jhFBPFp310_yvhEd19iE',
+    appId: '1:1066034671346:ios:0f0ccf8a440719e66a2a6b',
+    messagingSenderId: '1066034671346',
+    projectId: 'veruji-gdgoc-app',
+    storageBucket: 'veruji-gdgoc-app.firebasestorage.app',
+    iosClientId:
+        '1066034671346-2icqc9dj3lfk9j0ds0kpok7ed1k1sca8.apps.googleusercontent.com',
+    iosBundleId: 'com.langkahkarier.langkahKarier',
   );
 }

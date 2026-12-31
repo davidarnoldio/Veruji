@@ -1,0 +1,14 @@
+build/
+.dart_tool/
+android/
+ios/
+windows/
+macos/
+linux/
+web/
+assets/
+lib/
+test/
+backend/node_modules/
+backend/dist/
+backend/.env

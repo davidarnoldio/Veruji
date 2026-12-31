@@ -1,11 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:langkah_karier/app/state/app_state.dart';
+import 'package:langkah_karier/app/state/proposal_models.dart';
 import 'package:langkah_karier/app/theme/app_colors.dart';
 import 'package:langkah_karier/core/widgets/editorial_stagger.dart';
 import 'package:langkah_karier/features/cv_analysis/presentation/cv_analysis_screen.dart';
 import 'package:langkah_karier/features/learn/presentation/chapter_test_screen.dart';
 import 'package:langkah_karier/features/learn/presentation/material_screen.dart';
+import 'package:langkah_karier/features/level_map/domain/level_node.dart';
 
 /// Pusat Pembelajaran dalam kondisi awal bersih (zero-state bila belum memilih bidang).
 class LearnScreen extends StatelessWidget {
@@ -172,18 +174,21 @@ class LearnScreen extends StatelessWidget {
                 ],
               ),
               const SizedBox(height: 16),
-              for (var i = 0; i < 4; i++) ...[
+              for (var i = 0;
+                  i < levels.length &&
+                      i < (appState.unlockedLevel + 2).clamp(4, 10);
+                  i++) ...[
                 _ChapterTimelineRow(
                   index: i + 1,
                   title: levels[i].title,
-                  statusText: i < completedCount
+                  statusText: levels[i].status == LevelStatus.completed
                       ? 'Bab ${i + 1} · Lulus (${levels[i].bestScore ?? 85})'
-                      : (i == completedCount
+                      : (levels[i].status == LevelStatus.unlocked
                           ? 'Bab ${i + 1} · Siap Dipelajari'
                           : 'Bab ${i + 1} · Terkunci'),
-                  isCompleted: i < completedCount,
-                  isActive: i == completedCount,
-                  isLocked: i > completedCount,
+                  isCompleted: levels[i].status == LevelStatus.completed,
+                  isActive: levels[i].status == LevelStatus.unlocked,
+                  isLocked: levels[i].status == LevelStatus.locked,
                   onReadMaterial: () {
                     Navigator.of(context).push(
                       MaterialPageRoute<void>(
@@ -206,10 +211,339 @@ class LearnScreen extends StatelessWidget {
                   },
                 ),
               ],
+              if (appState.attemptHistory.isNotEmpty) ...[
+                const SizedBox(height: 24),
+                Text(
+                  'Riwayat Pengerjaan & Saran AI',
+                  style: Theme.of(context).textTheme.titleLarge,
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Ketuk salah satu riwayat untuk melihat rincian nilai dan saran perbaikan dari AI.',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                const SizedBox(height: 12),
+                for (final attempt in appState.attemptHistory.take(8)) ...[
+                  _AttemptHistoryCard(
+                    attempt: attempt,
+                    onTap: () => _showAttemptDetailSheet(context, attempt),
+                  ),
+                  const SizedBox(height: 10),
+                ],
+              ],
             ]),
           ),
         );
       },
+    );
+  }
+
+  void _showAttemptDetailSheet(
+    BuildContext context,
+    AssessmentAttemptHistory attempt,
+  ) {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (sheetContext) {
+        return DraggableScrollableSheet(
+          expand: false,
+          initialChildSize: 0.72,
+          maxChildSize: 0.92,
+          minChildSize: 0.45,
+          builder: (_, controller) {
+            return ListView(
+              controller: controller,
+              padding: const EdgeInsets.fromLTRB(20, 16, 20, 28),
+              children: [
+                Center(
+                  child: Container(
+                    width: 40,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: AppColors.border,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        attempt.modeLabel,
+                        style: Theme.of(context).textTheme.headlineSmall,
+                      ),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: attempt.passed
+                            ? AppColors.softGreen
+                            : AppColors.dangerSoft,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        'Skor ${attempt.score}',
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                          color: attempt.passed
+                              ? AppColors.primaryInk
+                              : AppColors.onDangerContainer,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  attempt.passed
+                      ? 'Lulus · ${attempt.items.length} soal dievaluasi'
+                      : 'Belum lulus · Pelajari saran perbaikan AI di bawah',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                const SizedBox(height: 18),
+                if (attempt.items.isEmpty)
+                  const Text(
+                    'Tidak ada rincian soal pada sesi ini.',
+                    style: TextStyle(color: AppColors.textSecondary),
+                  )
+                else
+                  for (var i = 0; i < attempt.items.length; i++) ...[
+                    _AttemptFeedbackTile(
+                      index: i + 1,
+                      item: attempt.items[i],
+                    ),
+                    const SizedBox(height: 10),
+                  ],
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+}
+
+class _AttemptHistoryCard extends StatelessWidget {
+  const _AttemptHistoryCard({
+    required this.attempt,
+    required this.onTap,
+  });
+
+  final AssessmentAttemptHistory attempt;
+  final VoidCallback onTap;
+
+  String _formatDate(DateTime dt) {
+    final local = dt.toLocal();
+    final d = local.day.toString().padLeft(2, '0');
+    final m = local.month.toString().padLeft(2, '0');
+    final hh = local.hour.toString().padLeft(2, '0');
+    final mm = local.minute.toString().padLeft(2, '0');
+    return '$d/$m · $hh:$mm';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final wrongItems = attempt.wrongItems;
+    final firstAdvice = wrongItems.isNotEmpty
+        ? wrongItems.first.aiFeedback
+        : (attempt.items.isNotEmpty ? attempt.items.first.aiFeedback : '');
+
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(14),
+      child: Container(
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: AppColors.surface,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: AppColors.border),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        attempt.modeLabel,
+                        style: Theme.of(context).textTheme.titleSmall,
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '${_formatDate(attempt.completedAt)} · ${attempt.passed ? 'Lulus' : 'Belum lulus'}',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ],
+                  ),
+                ),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: attempt.passed
+                        ? AppColors.softGreen
+                        : AppColors.dangerSoft,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    'Nilai ${attempt.score}',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                      color: attempt.passed
+                          ? AppColors.primaryInk
+                          : AppColors.onDangerContainer,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            if (firstAdvice.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: wrongItems.isNotEmpty
+                      ? AppColors.dangerSoft.withValues(alpha: 0.42)
+                      : AppColors.surfaceSubtle,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text(
+                  wrongItems.isNotEmpty
+                      ? 'Saran AI: $firstAdvice'
+                      : 'Catatan AI: $firstAdvice',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    height: 1.4,
+                    color: AppColors.textPrimary,
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _AttemptFeedbackTile extends StatelessWidget {
+  const _AttemptFeedbackTile({
+    required this.index,
+    required this.item,
+  });
+
+  final int index;
+  final AttemptQuestionFeedback item;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: AppColors.surface,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: item.isCorrect ? AppColors.border : AppColors.dangerSoft,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                item.isCorrect
+                    ? Icons.check_circle_outline_rounded
+                    : Icons.error_outline_rounded,
+                size: 18,
+                color:
+                    item.isCorrect ? AppColors.primaryInk : AppColors.danger,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Soal $index · ${item.topic}',
+                  style: const TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.textPrimary,
+                  ),
+                ),
+              ),
+              Text(
+                item.isCorrect ? 'Benar' : 'Salah',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color:
+                      item.isCorrect ? AppColors.primaryInk : AppColors.danger,
+                ),
+              ),
+            ],
+          ),
+          if (item.prompt.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text(
+              item.prompt,
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: AppColors.textSecondary,
+                  ),
+            ),
+          ],
+          if (item.aiFeedback.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: item.isCorrect
+                    ? AppColors.surfaceSubtle
+                    : AppColors.dangerSoft.withValues(alpha: 0.45),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    item.isCorrect ? 'Catatan AI' : 'Saran Perbaikan AI',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                      color: item.isCorrect
+                          ? AppColors.primaryInk
+                          : AppColors.onDangerContainer,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    item.aiFeedback,
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      height: 1.45,
+                      color: AppColors.textPrimary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
     );
   }
 }

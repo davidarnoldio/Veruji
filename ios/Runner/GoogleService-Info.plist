@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CLIENT_ID</key>
+	<string>1066034671346-2icqc9dj3lfk9j0ds0kpok7ed1k1sca8.apps.googleusercontent.com</string>
+	<key>REVERSED_CLIENT_ID</key>
+	<string>com.googleusercontent.apps.1066034671346-2icqc9dj3lfk9j0ds0kpok7ed1k1sca8</string>
+	<key>ANDROID_CLIENT_ID</key>
+	<string>1066034671346-v8eb0915bhoa64om8n3s6r4gqo7q3ij4.apps.googleusercontent.com</string>
+	<key>API_KEY</key>
+	<string>AIzaSyAY1yPWM1XZNB7jhFBPFp310_yvhEd19iE</string>
+	<key>GCM_SENDER_ID</key>
+	<string>1066034671346</string>
+	<key>PLIST_VERSION</key>
+	<string>1</string>
+	<key>BUNDLE_ID</key>
+	<string>com.langkahkarier.langkahKarier</string>
+	<key>PROJECT_ID</key>
+	<string>veruji-gdgoc-app</string>
+	<key>STORAGE_BUCKET</key>
+	<string>veruji-gdgoc-app.firebasestorage.app</string>
+	<key>IS_ADS_ENABLED</key>
+	<false></false>
+	<key>IS_ANALYTICS_ENABLED</key>
+	<false></false>
+	<key>IS_APPINVITE_ENABLED</key>
+	<true></true>
+	<key>IS_GCM_ENABLED</key>
+	<true></true>
+	<key>IS_SIGNIN_ENABLED</key>
+	<true></true>
+	<key>GOOGLE_APP_ID</key>
+	<string>1:1066034671346:ios:0f0ccf8a440719e66a2a6b</string>
+</dict>
+</plist>

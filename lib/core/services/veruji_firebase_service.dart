@@ -34,6 +34,8 @@ class VerujiFirebaseService {
 
   static const String _googleServerClientId =
       '1066034671346-9813bemaiat713a15a4d87cddb03aqld.apps.googleusercontent.com';
+  static const String _googleIosClientId =
+      '1066034671346-2icqc9dj3lfk9j0ds0kpok7ed1k1sca8.apps.googleusercontent.com';
 
   static String emailRegistryKey(String email) {
     return base64Url.encode(utf8.encode(email.trim().toLowerCase()));
@@ -62,18 +64,24 @@ class VerujiFirebaseService {
           options: DefaultFirebaseOptions.currentPlatform,
         );
       }
+      _initialized = true;
+
       if (kIsWeb) {
-        // Pastikan sesi persisten Web (IndexedDB) termuat sebelum UI pertama tampil
-        // agar pengguna yang sudah login langsung masuk Beranda tanpa login ulang.
-        await FirebaseAuth.instance.setPersistence(Persistence.LOCAL);
+        // Pastikan sesi persisten Web (IndexedDB / localStorage) aktif.
+        // Dibungkus try/catch terpisah agar kegagalan pada browser terbatas tidak
+        // mematikan status `_initialized`.
+        try {
+          await FirebaseAuth.instance.setPersistence(Persistence.LOCAL);
+        } catch (_) {}
       }
+
+      // Tunggu emisi authStateChanges pertama (termasuk pemulihan IndexedDB Web / Keychain iOS).
       try {
         await FirebaseAuth.instance
             .authStateChanges()
             .first
-            .timeout(const Duration(seconds: 2));
+            .timeout(const Duration(seconds: 3));
       } catch (_) {}
-      _initialized = true;
     } catch (_) {
       _initialized = false;
     }
@@ -107,6 +115,7 @@ class VerujiFirebaseService {
 
       if (!_googleSignInInitialized) {
         await GoogleSignIn.instance.initialize(
+          clientId: Platform.isIOS ? _googleIosClientId : null,
           serverClientId: _googleServerClientId,
         );
         _googleSignInInitialized = true;
@@ -354,13 +363,18 @@ class VerujiFirebaseService {
   }) async {
     final auth = _auth;
     if (auth == null) return null;
+    final normalized = email.trim().toLowerCase();
     try {
       final cred = await auth.createUserWithEmailAndPassword(
-        email: email.trim(),
+        email: normalized,
         password: password,
       );
       if (name.trim().isNotEmpty) {
         await cred.user?.updateDisplayName(name.trim());
+      }
+      final uid = cred.user?.uid;
+      if (uid != null) {
+        await registerEmailInRegistry(uid, normalized);
       }
       return null;
     } on FirebaseAuthException catch (e) {
@@ -480,6 +494,50 @@ class VerujiFirebaseService {
     } catch (_) {}
   }
 
+  /// Memuat riwayat pengerjaan tes & saran AI dari `users/{uid}/attempts`.
+  Future<List<Map<String, dynamic>>> fetchAttempts(String uid) async {
+    final db = _db;
+    if (db == null) return const [];
+    try {
+      final query = await db
+          .collection('users')
+          .doc(uid)
+          .collection('attempts')
+          .orderBy('completedAt', descending: true)
+          .limit(30)
+          .get();
+      return query.docs
+          .map((d) => <String, dynamic>{'id': d.id, ...d.data()})
+          .toList(growable: false);
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// Menyimpan satu entri riwayat pengerjaan tes di `users/{uid}/attempts/{attemptId}`.
+  Future<void> saveAttempt(
+    String uid,
+    String attemptId,
+    Map<String, dynamic> data,
+  ) async {
+    final db = _db;
+    if (db == null) return;
+    try {
+      await db
+          .collection('users')
+          .doc(uid)
+          .collection('attempts')
+          .doc(attemptId)
+          .set(
+        {
+          ...data,
+          'updatedAt': FieldValue.serverTimestamp(),
+        },
+        SetOptions(merge: true),
+      );
+    } catch (_) {}
+  }
+
   /// Memuat daftar lamaran dari `users/{uid}/applications`.
   Future<List<Map<String, dynamic>>> fetchApplications(String uid) async {
     final db = _db;
@@ -558,6 +616,14 @@ class VerujiFirebaseService {
             .collection('applications')
             .get();
         for (final doc in apps.docs) {
+          await doc.reference.delete();
+        }
+        final attempts = await db
+            .collection('users')
+            .doc(uid)
+            .collection('attempts')
+            .get();
+        for (final doc in attempts.docs) {
           await doc.reference.delete();
         }
         await db.collection('users').doc(uid).delete();

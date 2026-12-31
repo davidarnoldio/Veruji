@@ -62,6 +62,7 @@ class QuestionAnswerRecord {
     required this.isCorrect,
     required this.isSlow,
     this.timedOut = false,
+    this.aiFeedback,
   });
 
   final AssessmentQuestion question;
@@ -70,6 +71,7 @@ class QuestionAnswerRecord {
   final bool isCorrect;
   final bool isSlow;
   final bool timedOut;
+  final String? aiFeedback;
 }
 
 class AssessmentResult {

@@ -45,6 +45,18 @@ rules_version = '2';
 //   - createdAt: timestamp | ISO-8601 string (optional on legacy, immutable once set)
 //   - updatedAt: timestamp | ISO-8601 string (optional)
 //
+// Subcollection: users/{userId}/attempts
+// Document ID: {attemptId}
+// Fields (strictly only these allowed):
+//   - id: string (required, 1..128 chars, immutable)
+//   - modeLabel: string (required, 1..100 chars)
+//   - level: int (required, 1..10)
+//   - score: int (required, 0..100)
+//   - passed: bool (required)
+//   - completedAt: timestamp | ISO-8601 string (required, immutable)
+//   - items: list (optional, max 10 items) - per-question AI feedback/suggestions
+//   - updatedAt: timestamp | ISO-8601 string (optional)
+//
 // Collection: email_registry
 // Document ID: {emailKey} (base64url-encoded lowercase email, 1..350 chars)
 // Fields (strictly only these allowed):
@@ -315,6 +327,40 @@ service cloud.firestore {
         (!('id' in resource.data) || request.resource.data.id == resource.data.id);
     }
 
+    function isValidAttempt(data) {
+      return hasRequiredFields([
+          'id',
+          'modeLabel',
+          'level',
+          'score',
+          'passed',
+          'completedAt'
+        ]) &&
+        hasOnlyAllowedFields([
+          'id',
+          'modeLabel',
+          'level',
+          'score',
+          'passed',
+          'completedAt',
+          'items',
+          'updatedAt'
+        ]) &&
+        data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
+        data.modeLabel is string && data.modeLabel.size() >= 1 && data.modeLabel.size() <= 100 &&
+        data.level is int && data.level >= 1 && data.level <= 10 &&
+        isScoreInRange(data.score) &&
+        data.passed is bool &&
+        isValidTimestampOrDateString(data.completedAt) &&
+        (!('items' in data) || isValidList(data.items, 10)) &&
+        (!('updatedAt' in data) || isValidTimestampOrDateString(data.updatedAt));
+    }
+
+    function areAttemptImmutableFieldsUnchanged() {
+      return request.resource.data.id == resource.data.id &&
+        request.resource.data.completedAt == resource.data.completedAt;
+    }
+
     function isValidEmailRegistryEntry(data) {
       return hasRequiredFields(['uid', 'exists']) &&
         hasOnlyAllowedFields(['uid', 'exists', 'updatedAt']) &&
@@ -356,6 +402,15 @@ service cloud.firestore {
           isValidApplication(request.resource.data) &&
           areApplicationImmutableFieldsUnchanged();
         allow delete: if isOwner(userId);
+      }
+
+      // User's private quiz/exam attempt history & AI feedback
+      match /attempts/{attemptId} {
+        allow read, delete: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidAttempt(request.resource.data);
+        allow update: if isOwner(userId) &&
+          isValidAttempt(request.resource.data) &&
+          areAttemptImmutableFieldsUnchanged();
       }
     }
 
