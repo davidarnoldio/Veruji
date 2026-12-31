@@ -300,12 +300,13 @@ class AiAssessmentRepository {
     );
   }
 
-  /// Autosave draft jawaban ke backend (revision-safe).
+  /// Autosave draft jawaban ke backend (revision-safe + sinkronisasi currentQuestionIndex).
   Future<bool> saveAnswerDraft({
     required String sessionId,
     required String questionId,
     required String answer,
     required int revision,
+    int? currentQuestionIndex,
   }) async {
     if (!isRemoteConfigured || sessionId.isEmpty) return false;
     try {
@@ -318,10 +319,16 @@ class AiAssessmentRepository {
               'questionId': questionId,
               'answer': answer,
               'revision': revision,
+              if (currentQuestionIndex != null)
+                'currentQuestionIndex': currentQuestionIndex,
             }),
           )
           .timeout(const Duration(seconds: 6));
-      return res.statusCode == 200;
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        return data['saved'] == true;
+      }
+      return false;
     } catch (_) {
       return false;
     }
@@ -455,8 +462,14 @@ class AiAssessmentRepository {
     return null;
   }
 
-  /// Menghasilkan Daily Quest personal via Gemini AI (cached per user + job + UTC date).
-  Future<List<AssessmentQuestion>?> generateDailyQuest({
+  /// Menghasilkan Daily Quest personal via Gemini AI (cached per user + job + UTC date)
+  /// dan mengembalikan assignmentId resmi dari server.
+  Future<
+      ({
+        String assignmentId,
+        String utcDateKey,
+        List<AssessmentQuestion> questions,
+      })?> generateDailyQuest({
     required String userId,
     required String jobApplicationId,
     required CareerTrack track,
@@ -488,6 +501,8 @@ class AiAssessmentRepository {
           .timeout(const Duration(seconds: 20));
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
+        final assignmentId = (data['id'] as String?) ?? '';
+        final utcDateKey = (data['utcDateKey'] as String?) ?? '';
         final raw = (data['questions'] as List<dynamic>? ?? const []);
         final questions = raw.map((e) {
           final m = e as Map<String, dynamic>;
@@ -501,7 +516,13 @@ class AiAssessmentRepository {
             expectedKeywords: const <String>[],
           );
         }).toList(growable: false);
-        if (questions.isNotEmpty) return questions;
+        if (questions.isNotEmpty) {
+          return (
+            assignmentId: assignmentId,
+            utcDateKey: utcDateKey,
+            questions: questions,
+          );
+        }
       }
     } catch (_) {}
     return null;
@@ -1048,182 +1069,12 @@ class AiAssessmentRepository {
           );
         }
       } catch (_) {
-        // Lanjut ke pemindaian isi berkas lokal.
+        // Jangan membuat rekomendasi palsu dari nama file atau raw byte PDF!
       }
     }
 
-    return _analyzeCvLocally(fileName: fileName, bytes: bytes);
-  }
-
-  CareerRecommendation _analyzeCvLocally({
-    required String fileName,
-    required Uint8List bytes,
-  }) {
-    // Ekstrak teks mentah yang terbaca dari berkas PDF/dokumen + nama berkas.
-    final rawText = latin1.decode(bytes, allowInvalid: true);
-    final corpus = '${fileName.toLowerCase()} ${rawText.toLowerCase()}';
-
-    const trackKeywords = <CareerTrack, Map<String, String>>{
-      CareerTrack.frontend: {
-        'react': 'React',
-        'next': 'Next.js',
-        'vue': 'Vue.js',
-        'tailwind': 'Tailwind CSS',
-        'html': 'HTML Semantik',
-        'css': 'CSS Responsif',
-        'javascript': 'JavaScript',
-        'typescript': 'TypeScript',
-        'frontend': 'Frontend Web',
-        'web': 'Pengembangan Web',
-      },
-      CareerTrack.backend: {
-        'node': 'Node.js',
-        'express': 'Express.js',
-        'laravel': 'Laravel',
-        'php': 'PHP',
-        'python': 'Python',
-        'django': 'Django',
-        'golang': 'Go',
-        'java': 'Java / Spring',
-        'sql': 'SQL & Basis Data',
-        'postgres': 'PostgreSQL',
-        'mysql': 'MySQL',
-        'mongodb': 'MongoDB',
-        'docker': 'Docker',
-        'api': 'REST API',
-        'backend': 'Backend Engineering',
-      },
-      CareerTrack.mobile: {
-        'flutter': 'Flutter',
-        'dart': 'Dart',
-        'android': 'Android',
-        'kotlin': 'Kotlin',
-        'swift': 'Swift / iOS',
-        'react native': 'React Native',
-        'firebase': 'Firebase',
-        'mobile': 'Pengembangan Mobile',
-      },
-      CareerTrack.uiux: {
-        'figma': 'Figma',
-        'wireframe': 'Wireframing',
-        'prototype': 'Prototyping',
-        'prototipe': 'Prototyping',
-        'user research': 'User Research',
-        'usability': 'Usability Testing',
-        'design system': 'Design System',
-        'ui/ux': 'UI/UX Design',
-        'uiux': 'UI/UX Design',
-        'desain': 'Desain Antarmuka',
-      },
-    };
-
-    final scores = <CareerTrack, int>{
-      for (final t in CareerTrack.values) t: 0,
-    };
-    final detectedSkills = <String>[];
-
-    trackKeywords.forEach((track, kwMap) {
-      kwMap.forEach((kw, label) {
-        if (corpus.contains(kw)) {
-          scores[track] = (scores[track] ?? 0) + 1;
-          if (!detectedSkills.contains(label)) {
-            detectedSkills.add(label);
-          }
-        }
-      });
-    });
-
-    final ranked = CareerTrack.values.toList()
-      ..sort((a, b) => (scores[b] ?? 0).compareTo(scores[a] ?? 0));
-
-    final primary = ranked[0];
-    final alternative = ranked[1];
-    final primaryHits = scores[primary] ?? 0;
-    final altHits = scores[alternative] ?? 0;
-
-    final primaryMatch = (74 + primaryHits * 4).clamp(76, 95);
-    final altMatch = (64 + altHits * 4).clamp(64, primaryMatch - 6);
-
-    final educationSummary = corpus.contains('informatika') ||
-            corpus.contains('computer science') ||
-            corpus.contains('ilmu komputer')
-        ? 'Terdeteksi latar pendidikan Ilmu Komputer / Teknik Informatika.'
-        : corpus.contains('sistem informasi')
-            ? 'Terdeteksi latar pendidikan Sistem Informasi / Teknologi Informasi.'
-            : 'Pendidikan tercantum pada berkas $fileName dan relevan untuk jalur karier TI.';
-
-    final experienceSummary = corpus.contains('intern') ||
-            corpus.contains('magang')
-        ? 'Terdeteksi pengalaman magang dan proyek aplikasi pada CV.'
-        : corpus.contains('project') || corpus.contains('proyek')
-            ? 'Terdeteksi riwayat pengerjaan proyek digital / portofolio pada CV.'
-            : 'Profil siap diarahkan ke proyek terstruktur dan uji kompetensi level pemula-menengah.';
-
-    final fieldDesc = switch (primary) {
-      CareerTrack.frontend =>
-        'CV Anda paling kuat mengarah ke bidang Pengembangan Frontend — terlihat dari pola keterampilan antarmuka web, tata letak responsif, dan interaksi pengguna. Jalur alternatif yang dekat adalah ${alternative.fullName}.',
-      CareerTrack.backend =>
-        'CV Anda paling kuat mengarah ke bidang Pengembangan Backend — ditandai oleh orientasi pada logika server, perancangan API, serta pengelolaan basis data. Jalur alternatif yang selaras adalah ${alternative.fullName}.',
-      CareerTrack.mobile =>
-        'CV Anda paling kuat mengarah ke bidang Pengembangan Mobile — menonjol pada pembangunan aplikasi Android/iOS, navigasi layar, dan integrasi layanan perangkat. Jalur alternatif yang selaras adalah ${alternative.fullName}.',
-      CareerTrack.uiux =>
-        'CV Anda paling kuat mengarah ke bidang Desain UI/UX — berfokus pada pengalaman pengguna, arsitektur informasi, wireframe, dan prototipe antarmuka. Jalur alternatif yang selaras adalah ${alternative.fullName}.',
-    };
-
-    final strengths = switch (primary) {
-      CareerTrack.frontend => const [
-          'Fondasi pembangunan antarmuka web dan komponen responsif sudah terlihat.',
-          'Mudah dikembangkan menuju standar aksesibilitas dan performa produksi.',
-        ],
-      CareerTrack.backend => const [
-          'Pemahaman alur data, API, dan logika layanan server menjadi nilai jual utama.',
-          'Kuat untuk peran Junior Backend Engineer yang membutuhkan ketelitian struktur data.',
-        ],
-      CareerTrack.mobile => const [
-          'Memiliki arah jelas pada pengembangan aplikasi lintas perangkat (Android/iOS).',
-          'Siap ditingkatkan pada manajemen state, performa render, dan integrasi API.',
-        ],
-      CareerTrack.uiux => const [
-          'Peka terhadap keterbacaan visual, alur interaksi, dan kebutuhan pengguna.',
-          'Potensial membangun studi kasus portofolio yang terukur untuk rekruter.',
-        ],
-    };
-
-    final improvements = switch (primary) {
-      CareerTrack.frontend => const [
-          'Perkuat pengujian komponen, manajemen state kompleks, dan optimasi performa web.',
-          'Tambahkan metrik dampak terukur pada setiap proyek di portofolio CV.',
-        ],
-      CareerTrack.backend => const [
-          'Perdalam keamanan autentikasi, optimasi kueri basis data, dan penanganan error API.',
-          'Sertakan arsitektur sistem serta dokumentasi endpoint pada portofolio proyek.',
-        ],
-      CareerTrack.mobile => const [
-          'Perkuat arsitektur fitur terpisah, penyimpanan lokal/cloud, dan pengujian widget.',
-          'Tunjukkan hasil build aplikasi nyata beserta tantangan teknis yang diselesaikan.',
-        ],
-      CareerTrack.uiux => const [
-          'Lengkapi studi kasus dengan temuan riset pengguna, iterasi wireframe, dan uji kegunaan.',
-          'Perkuat pemahaman handoff desain ke developer agar implementasi lebih presisi.',
-        ],
-    };
-
-    return CareerRecommendation(
-      sourceLabel: 'Analisis CV · $fileName',
-      primaryTrack: primary,
-      alternativeTrack: alternative,
-      primaryMatchPercent: primaryMatch,
-      alternativeMatchPercent: altMatch,
-      educationSummary: educationSummary,
-      experienceSummary: experienceSummary,
-      detectedFieldSummary: fieldDesc,
-      summary:
-          'Pemindaian berkas $fileName selesai. ${primary.fullName} menjadi rekomendasi utama ($primaryMatch%) diikuti ${alternative.fullName} ($altMatch%).',
-      detectedSkills: detectedSkills.isEmpty
-          ? [primary.fullName, 'Pemecahan Masalah', 'Kolaborasi Tim']
-          : detectedSkills.take(8).toList(growable: false),
-      strengths: strengths,
-      improvementAreas: improvements,
+    throw Exception(
+      'Layanan analisis CV AI sedang tidak tersedia. Silakan coba lagi, atau gunakan Tes Minat & Bakat / pilih bidang secara manual.',
     );
   }
 

@@ -1160,19 +1160,32 @@ app.get('/api/assessment/session/:sessionId', async (req, res) => {
   });
 });
 
-// Autosave draft jawaban berbasis revision (atomik via Firestore transaction).
+// Autosave draft jawaban berbasis revision (atomik via Firestore transaction + conflict detection).
 app.post('/api/assessment/session/draft', async (req, res) => {
-  const { sessionId, questionId, answer = '', revision = 1 } = req.body ?? {};
-  const outcome = await durableStore.saveDraft(String(sessionId), {
-    questionId: String(questionId),
-    answer: String(answer),
-    revision: Number(revision) || 1,
-    updatedAtMs: Date.now(),
-  });
+  const {
+    sessionId,
+    questionId,
+    answer = '',
+    revision = 1,
+    currentQuestionIndex,
+  } = req.body ?? {};
+  const outcome = await durableStore.saveDraft(
+    String(sessionId),
+    {
+      questionId: String(questionId),
+      answer: String(answer),
+      revision: Number(revision) || 1,
+      updatedAtMs: Date.now(),
+    },
+    typeof currentQuestionIndex === 'number' ? currentQuestionIndex : undefined,
+  );
   if (!outcome.saved) {
-    res.status(outcome.reason === 'group_locked' ? 409 : 404).json({
+    const status = outcome.conflict || outcome.reason === 'group_locked' ? 409 : 404;
+    res.status(status).json({
       saved: false,
       savedPermanently: false,
+      conflict: Boolean(outcome.conflict),
+      reason: outcome.reason ?? 'session_not_found',
       error: outcome.reason ?? 'Sesi tidak ditemukan.',
     });
     return;
@@ -1180,6 +1193,7 @@ app.post('/api/assessment/session/draft', async (req, res) => {
   res.json({
     saved: true,
     savedPermanently: outcome.persisted,
+    reason: outcome.reason ?? 'saved',
     serverNowMs: Date.now(),
   });
 });
@@ -1275,16 +1289,31 @@ app.post('/api/assessment/grade', async (req, res) => {
       return;
     }
 
-    // Idempotensi: pengiriman ulang tidak menggandakan atau mengubah hasil resmi.
-    if (session.gradedResult) {
-      res.json(session.gradedResult);
+    // Atomic claim: mencegah 2 request grading paralel memanggil Gemini ganda atau menggandakan hasil.
+    const claim = await durableStore.claimGrading(session.sessionId);
+    if (claim.outcome === 'already_graded' && claim.session?.gradedResult) {
+      res.json(claim.session.gradedResult);
       return;
     }
+    if (claim.outcome === 'already_processing') {
+      res.status(202).json({
+        processing: true,
+        message: 'Penilaian sedang diproses. Mohon tunggu beberapa detik.',
+      });
+      return;
+    }
+    if (claim.session) {
+      session = claim.session;
+    }
 
-    // Simpan jawaban terbaru ke sesi terlebih dahulu agar aman meski AI gagal!
+    // Simpan jawaban terbaru ke sesi HANYA untuk kelompok yang belum dikunci (tidak menimpa kelompok terkunci).
     const nowMs = Date.now();
     for (const item of answers) {
       if (item?.questionId) {
+        const q = session.questions.find((x) => x.id === String(item.questionId));
+        if (q && session.groups[q.difficulty]?.locked && session.drafts[q.id]) {
+          continue;
+        }
         session.drafts[String(item.questionId)] = {
           questionId: String(item.questionId),
           answer: String(item.answer ?? ''),
@@ -1293,15 +1322,14 @@ app.post('/api/assessment/grade', async (req, res) => {
         };
       }
     }
-    session.status = 'SUBMITTED';
-    await durableStore.saveSession(session);
+    const saveSubmit = await durableStore.saveSession(session);
 
     if (!apiKey) {
       session.status = 'PENDING_GRADING';
-      await durableStore.saveSession(session);
+      const pendingSave = await durableStore.saveSession(session);
       res.status(503).json({
         pendingGrading: true,
-        savedPermanently: true,
+        savedPermanently: pendingSave.persisted || saveSubmit.persisted,
         error: 'GEMINI_API_KEY belum dikonfigurasi di server.',
       });
       return;
@@ -1429,10 +1457,10 @@ app.post('/api/assessment/grade', async (req, res) => {
 
     if (evalMap.size !== session.questions.length) {
       session.status = 'PENDING_GRADING';
-      await durableStore.saveSession(session);
+      const pendingSave = await durableStore.saveSession(session);
       res.status(503).json({
         pendingGrading: true,
-        savedPermanently: true,
+        savedPermanently: pendingSave.persisted,
         error:
           'Hasil evaluasi AI belum lengkap. Jawaban Anda tersimpan dan dapat dinilai ulang.',
       });

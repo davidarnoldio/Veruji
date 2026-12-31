@@ -80,6 +80,9 @@ class AppState extends ChangeNotifier {
   InterviewEvaluation? _latestInterview;
   final Map<String, InterviewEvaluation> _interviewsByAppId =
       <String, InterviewEvaluation>{};
+  final Map<String, String> _activeCompetencySessions = <String, String>{};
+  final Map<String, List<String>> _dailyQuestWeakTopicsByAppId =
+      <String, List<String>>{};
 
   final Map<CareerTrack, TrackProgress> _trackProgressMap =
       <CareerTrack, TrackProgress>{};
@@ -125,6 +128,40 @@ class AppState extends ChangeNotifier {
       return _latestInterview;
     }
     return null;
+  }
+
+  String? activeSessionIdForJob(String? jobApplicationId) {
+    final key = (jobApplicationId == null || jobApplicationId.trim().isEmpty)
+        ? 'default'
+        : jobApplicationId;
+    return _activeCompetencySessions[key];
+  }
+
+  void setActiveCompetencySession(String? jobApplicationId, String? sessionId) {
+    final key = (jobApplicationId == null || jobApplicationId.trim().isEmpty)
+        ? 'default'
+        : jobApplicationId;
+    if (sessionId == null || sessionId.trim().isEmpty) {
+      _activeCompetencySessions.remove(key);
+    } else {
+      _activeCompetencySessions[key] = sessionId;
+    }
+    notifyListeners();
+  }
+
+  List<String> dailyQuestWeakTopicsFor(String? jobApplicationId) {
+    if (jobApplicationId == null || jobApplicationId.trim().isEmpty) {
+      return const <String>[];
+    }
+    return List<String>.unmodifiable(
+      _dailyQuestWeakTopicsByAppId[jobApplicationId] ?? const <String>[],
+    );
+  }
+
+  void saveDailyQuestWeakTopics(String? jobApplicationId, List<String> topics) {
+    if (jobApplicationId == null || jobApplicationId.trim().isEmpty) return;
+    _dailyQuestWeakTopicsByAppId[jobApplicationId] = topics.toSet().toList();
+    notifyListeners();
   }
 
   List<JobApplication> get applications =>
@@ -1253,16 +1290,43 @@ class AppState extends ChangeNotifier {
       requirementsSnapshot: result.requirementsSnapshot,
       configVersion: '2026-12-31.v2',
     );
-    _attemptHistory.insert(0, entry);
+    final existingPendingIdx = (result.sessionId != null &&
+            result.sessionId!.isNotEmpty)
+        ? _attemptHistory.indexWhere(
+            (a) => a.sessionId == result.sessionId && a.pendingGrading,
+          )
+        : -1;
+    if (existingPendingIdx != -1) {
+      final updatedAttempt = _attemptHistory[existingPendingIdx].copyWith(
+        score: entry.score,
+        actualScore: entry.actualScore,
+        baseScore: entry.baseScore,
+        eligibleBonus: entry.eligibleBonus,
+        appliedBonus: entry.appliedBonus,
+        passed: entry.passed,
+        disqualified: entry.disqualified,
+        pendingGrading: false,
+        items: entry.items,
+      );
+      _attemptHistory[existingPendingIdx] = updatedAttempt;
+      final uid = _firebase.currentUid;
+      if (uid != null) {
+        unawaited(
+          _firebase.saveAttempt(uid, updatedAttempt.id, updatedAttempt.toJson()),
+        );
+      }
+    } else {
+      _attemptHistory.insert(0, entry);
+      if (_attemptHistory.length > 30) {
+        _attemptHistory.removeRange(30, _attemptHistory.length);
+      }
+      final uid = _firebase.currentUid;
+      if (uid != null) {
+        unawaited(_firebase.saveAttempt(uid, attemptId, entry.toJson()));
+      }
+    }
     aiRepository.seedSeenPrompts(items.map((i) => i.prompt));
-    if (_attemptHistory.length > 30) {
-      _attemptHistory.removeRange(30, _attemptHistory.length);
-    }
-
-    final uid = _firebase.currentUid;
-    if (uid != null) {
-      unawaited(_firebase.saveAttempt(uid, attemptId, entry.toJson()));
-    }
+    setActiveCompetencySession(result.jobApplicationId, null);
 
     notifyListeners();
     _syncToFirestore();

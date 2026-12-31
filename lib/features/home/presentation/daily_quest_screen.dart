@@ -30,6 +30,7 @@ class _DailyQuestScreenState extends State<DailyQuestScreen> {
   Duration _elapsed = Duration.zero;
   Timer? _timer;
   DateTime? _serverUtcNow;
+  String? _assignmentId;
   bool _isLoading = true;
   String? _lockedReason;
 
@@ -66,13 +67,13 @@ class _DailyQuestScreenState extends State<DailyQuestScreen> {
       return;
     }
 
-    final weakTopics = widget.appState.attemptHistory
+    final competencyWeak = widget.appState.attemptHistory
         .where((a) => a.jobApplicationId == app.id)
-        .expand((a) => a.wrongItems.map((w) => w.topic))
-        .toSet()
-        .toList();
+        .expand((a) => a.wrongItems.map((w) => w.topic));
+    final priorDailyWeak = widget.appState.dailyQuestWeakTopicsFor(app.id);
+    final weakTopics = {...competencyWeak, ...priorDailyWeak}.toList();
 
-    final aiQuestions = await widget.appState.aiRepository.generateDailyQuest(
+    final generated = await widget.appState.aiRepository.generateDailyQuest(
       userId: widget.appState.userEmail.isNotEmpty
           ? widget.appState.userEmail
           : 'user',
@@ -87,7 +88,7 @@ class _DailyQuestScreenState extends State<DailyQuestScreen> {
     );
 
     if (!mounted) return;
-    if (aiQuestions == null || aiQuestions.isEmpty) {
+    if (generated == null || generated.questions.isEmpty) {
       setState(() {
         _isLoading = false;
         _lockedReason =
@@ -98,7 +99,8 @@ class _DailyQuestScreenState extends State<DailyQuestScreen> {
 
     setState(() {
       _serverUtcNow = serverUtc;
-      _questions = aiQuestions;
+      _assignmentId = generated.assignmentId;
+      _questions = generated.questions;
       _controllers = List.generate(
         _questions.length,
         (_) => TextEditingController(),
@@ -134,13 +136,7 @@ class _DailyQuestScreenState extends State<DailyQuestScreen> {
       };
     }).toList();
 
-    final originUtcKey = _serverUtcNow?.toIso8601String().substring(0, 10) ?? '';
-    final userId = widget.appState.userEmail.isNotEmpty
-        ? widget.appState.userEmail
-        : 'user';
-    final assignmentId =
-        '${userId}_${widget.applicationId ?? "default"}_$originUtcKey';
-
+    final assignmentId = _assignmentId ?? '';
     final evalData = await widget.appState.aiRepository.evaluateDailyQuest(
       assignmentId: assignmentId,
       answers: answersPayload,
@@ -148,6 +144,15 @@ class _DailyQuestScreenState extends State<DailyQuestScreen> {
     );
 
     if (!mounted) return;
+    if (evalData != null && evalData['weakTopics'] is List) {
+      final newWeak = (evalData['weakTopics'] as List)
+          .map((e) => e.toString())
+          .where((e) => e.trim().isNotEmpty)
+          .toList();
+      if (newWeak.isNotEmpty) {
+        widget.appState.saveDailyQuestWeakTopics(widget.applicationId, newWeak);
+      }
+    }
     // Pertahankan hubungan hasil dengan tanggal UTC asal assignment (mis. mulai 23:55, selesai 00:05).
     final assignmentUtc =
         _serverUtcNow ?? await widget.appState.syncServerUtcTime();

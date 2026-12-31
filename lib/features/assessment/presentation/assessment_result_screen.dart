@@ -3,6 +3,7 @@ import 'package:langkah_karier/app/state/app_state.dart';
 import 'package:langkah_karier/app/theme/app_colors.dart';
 import 'package:langkah_karier/app/theme/app_typography.dart';
 import 'package:langkah_karier/core/utils/duration_formatter.dart';
+import 'package:langkah_karier/features/assessment/data/ai_assessment_repository.dart';
 import 'package:langkah_karier/features/assessment/domain/competency_scoring.dart';
 import 'package:langkah_karier/features/assessment/domain/question.dart';
 import 'package:langkah_karier/features/assessment/presentation/competency_prep_screen.dart';
@@ -174,6 +175,52 @@ class AssessmentResultScreen extends StatelessWidget {
                         );
                       },
                       child: const Text('Lanjut Tes Wawancara'),
+                    ),
+                  )
+                else if (result.pendingGrading && result.sessionId != null)
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton(
+                      onPressed: () async {
+                        final retried =
+                            await appState.aiRepository.gradeSession(
+                          session: GeneratedAssessmentSession(
+                            sessionId: result.sessionId,
+                            questions: result.records
+                                .map((r) => r.question)
+                                .toList(growable: false),
+                            isFromAiBackend: true,
+                          ),
+                          records: result.records,
+                          level: result.level,
+                          isFinalCompetencyExam: result.isFinalCompetencyExam,
+                          jobApplicationId: result.jobApplicationId,
+                          companyName: result.companyName,
+                          position: result.position,
+                          requirementsSnapshot: result.requirementsSnapshot,
+                        );
+                        if (!context.mounted) return;
+                        if (retried.pendingGrading) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text(
+                                'Layanan penilaian AI masih belum tersedia. Jawaban Anda tetap aman — coba lagi sebentar lagi.',
+                              ),
+                            ),
+                          );
+                          return;
+                        }
+                        appState.recordAssessmentResult(retried);
+                        Navigator.of(context).pushReplacement(
+                          MaterialPageRoute<void>(
+                            builder: (_) => AssessmentResultScreen(
+                              appState: appState,
+                              result: retried,
+                            ),
+                          ),
+                        );
+                      },
+                      child: const Text('Coba Penilaian Kembali'),
                     ),
                   )
                 else if (result.isFinalCompetencyExam && !result.pendingGrading)

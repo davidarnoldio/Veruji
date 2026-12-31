@@ -316,3 +316,68 @@ test('E2E Skenario 1, 2, 4: Server-authoritative group-start (idempotent), concu
   assert.equal(breakdown.formattedFinalScore, '91.88');
   assert.equal(breakdown.passed, true);
 });
+
+test('Autosave revision conflict & idempotent retry + atomic grading claim', async () => {
+  const store = new VerujiDurableStore({ forceMemoryOnly: true });
+  const now = Date.now();
+  await store.saveSession({
+    sessionId: 'sess_conflict',
+    userId: 'u1',
+    track: 'frontend',
+    level: 6,
+    mode: 'competency',
+    configVersion: COMPETENCY_CONFIG.version,
+    questions: makeValid8Questions(),
+    status: 'IN_PROGRESS',
+    createdAtMs: now,
+    expiresAtMs: now + 3600_000,
+    currentQuestionIndex: 0,
+    currentGroup: 'easy',
+    groups: {
+      easy: { locked: false },
+      medium: { locked: false },
+      hard: { locked: false },
+    },
+    drafts: {},
+    warningCount: 0,
+    incidents: [],
+  });
+
+  // Save rev 2
+  const first = await store.saveDraft(
+    'sess_conflict',
+    { questionId: 'sess_q1', answer: 'Jawaban A', revision: 2, updatedAtMs: now },
+    1,
+  );
+  assert.equal(first.saved, true);
+
+  // Idempotent retry: same rev 2, same text -> saved: true, reason: idempotent_retry
+  const idem = await store.saveDraft('sess_conflict', {
+    questionId: 'sess_q1',
+    answer: 'Jawaban A',
+    revision: 2,
+    updatedAtMs: now + 10,
+  });
+  assert.equal(idem.saved, true);
+  assert.equal(idem.reason, 'idempotent_retry');
+
+  // Revision conflict: same rev 2, DIFFERENT text -> conflict: true, does NOT overwrite!
+  const conflict = await store.saveDraft('sess_conflict', {
+    questionId: 'sess_q1',
+    answer: 'Jawaban B Berbeda',
+    revision: 2,
+    updatedAtMs: now + 20,
+  });
+  assert.equal(conflict.saved, false);
+  assert.equal(conflict.conflict, true);
+  assert.equal(conflict.reason, 'revision_conflict');
+  const loaded = await store.getSession('sess_conflict');
+  assert.equal(loaded?.drafts['sess_q1']?.answer, 'Jawaban A');
+  assert.equal(loaded?.currentQuestionIndex, 1);
+
+  // Atomic grading claim: 1st claim succeeds, 2nd concurrent claim sees already_processing!
+  const c1 = await store.claimGrading('sess_conflict', now);
+  const c2 = await store.claimGrading('sess_conflict', now + 500);
+  assert.equal(c1.outcome, 'claimed');
+  assert.equal(c2.outcome, 'already_processing');
+});

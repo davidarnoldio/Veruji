@@ -119,6 +119,94 @@ class _AssessmentScreenState extends State<AssessmentScreen>
             : null);
     _requirementsSnapshot = targetJob;
 
+    // SESSION RECOVERY: Jika ada sesi Tes Kompeten aktif yang belum selesai,
+    // pulihkan dari backend melalui recoverSession() tanpa membuat 8 soal baru!
+    if (widget.isFinalCompetencyExam) {
+      final existingId =
+          widget.appState.activeSessionIdForJob(widget.jobApplicationId);
+      if (existingId != null && existingId.isNotEmpty) {
+        final recovered =
+            await widget.appState.aiRepository.recoverSession(existingId);
+        if (recovered != null && mounted) {
+          final status = (recovered['status'] as String?) ?? '';
+          final rawQs = (recovered['questions'] as List<dynamic>? ?? const []);
+          if ((status == 'READY' || status == 'IN_PROGRESS') &&
+              rawQs.length == CompetencyExamConfig.questionCount) {
+            final recoveredQuestions = rawQs.map((item) {
+              final map = item as Map<String, dynamic>;
+              final diffRaw = (map['difficulty'] as String?) ?? 'medium';
+              final diff = QuestionDifficulty.values
+                      .where((d) => d.name == diffRaw)
+                      .firstOrNull ??
+                  QuestionDifficulty.medium;
+              return AssessmentQuestion(
+                id: (map['id'] as String?) ?? 'rec_q',
+                topic: (map['topic'] as String?) ?? 'Umum',
+                type: (map['type'] as String?) == 'syntaxCompletion'
+                    ? QuestionType.syntaxCompletion
+                    : QuestionType.essay,
+                difficulty: diff,
+                prompt: (map['prompt'] as String?) ?? '',
+                hint: (map['hint'] as String?) ?? '',
+                expectedKeywords: const <String>[],
+                codeBefore: map['codeBefore'] as String?,
+                codeAfter: map['codeAfter'] as String?,
+              );
+            }).toList(growable: false);
+
+            final draftsMap =
+                (recovered['drafts'] as Map<String, dynamic>?) ?? const {};
+            int maxRev = 0;
+            for (var i = 0; i < recoveredQuestions.length; i++) {
+              final d = draftsMap[recoveredQuestions[i].id];
+              if (d is Map<String, dynamic>) {
+                _draftAnswers[i] = (d['answer'] as String?) ?? '';
+                final rev = (d['revision'] as num?)?.toInt() ?? 0;
+                if (rev > maxRev) maxRev = rev;
+              }
+            }
+            _draftRevision = maxRev;
+            _violationCount =
+                (recovered['warningCount'] as num?)?.toInt() ?? 0;
+            final recIdx =
+                ((recovered['currentQuestionIndex'] as num?)?.toInt() ?? 0)
+                    .clamp(0, recoveredQuestions.length - 1);
+
+            await showDialog<void>(
+              context: context,
+              barrierDismissible: false,
+              builder: (dCtx) => AlertDialog(
+                title: const Text('Tes Kompeten belum selesai'),
+                content: const Text(
+                  'Jawaban terakhir kamu sudah tersimpan. Lanjutkan pengerjaan sesuai sisa waktu yang tersedia.',
+                ),
+                actions: [
+                  FilledButton(
+                    onPressed: () => Navigator.of(dCtx).pop(),
+                    child: const Text('Lanjutkan Tes'),
+                  ),
+                ],
+              ),
+            );
+            if (!mounted) return;
+            setState(() {
+              _session = GeneratedAssessmentSession(
+                sessionId: existingId,
+                questions: recoveredQuestions,
+                isFromAiBackend: true,
+              );
+              _currentIndex = recIdx;
+              _answerController.text = _draftAnswers[recIdx] ?? '';
+              _isLoadingQuestions = false;
+              _loadErrorMessage = null;
+            });
+            _startQuestionTimer();
+            return;
+          }
+        }
+      }
+    }
+
     final track = widget.appState.selectedTrack ?? CareerTrack.frontend;
     final materialContext = widget.isFinalCompetencyExam
         ? null
@@ -150,6 +238,13 @@ class _AssessmentScreenState extends State<AssessmentScreen>
             'Soal ujian belum berhasil disiapkan secara lengkap. Silakan coba kembali.';
       });
       return;
+    }
+
+    if (widget.isFinalCompetencyExam && session.sessionId != null) {
+      widget.appState.setActiveCompetencySession(
+        widget.jobApplicationId,
+        session.sessionId,
+      );
     }
 
     setState(() {
@@ -198,6 +293,7 @@ class _AssessmentScreenState extends State<AssessmentScreen>
       questionId: snapshot.questionId,
       answer: snapshot.answer,
       revision: snapshot.revision,
+      currentQuestionIndex: _currentIndex,
     );
     if (!mounted) return;
     if (_pendingDraftSnapshot?.revision == snapshot.revision) {
@@ -432,19 +528,32 @@ class _AssessmentScreenState extends State<AssessmentScreen>
         .toList();
 
     int? serverOfficialElapsedMs;
-    if (session.sessionId != null && session.sessionId!.isNotEmpty) {
+    if (session.isFromAiBackend &&
+        session.sessionId != null &&
+        session.sessionId!.isNotEmpty) {
       serverOfficialElapsedMs = await widget.appState.aiRepository
           .submitCompetencyGroup(
         sessionId: session.sessionId!,
         difficulty: groupDiff,
         answers: groupAnswersPayload,
       );
+      // STRICT CONFIRMATION: jika server gagal mengonfirmasi pengumpulan kelompok,
+      // JANGAN otomatis membuka kelompok berikutnya dengan durasi lokal!
+      if (serverOfficialElapsedMs == null && !timedOut) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'Koneksi terganggu. Pengumpulan kelompok belum terkonfirmasi server — jawaban tetap aman, silakan ketuk kirim lagi.',
+              ),
+            ),
+          );
+        }
+        return;
+      }
     }
 
-    final actualElapsedMs = serverOfficialElapsedMs ??
-        (timedOut
-            ? maxGroupMs
-            : _groupMonotonicWatch.elapsedMilliseconds.clamp(0, maxGroupMs));
+    final actualElapsedMs = serverOfficialElapsedMs ?? maxGroupMs;
     _groupElapsedMs[groupDiff] = actualElapsedMs;
 
     for (final i in indices) {

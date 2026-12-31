@@ -12,6 +12,7 @@ export type SessionLifecycleStatus =
   | 'READY'
   | 'IN_PROGRESS'
   | 'SUBMITTED'
+  | 'GRADING'
   | 'PENDING_GRADING'
   | 'GRADED'
   | 'DISQUALIFIED'
@@ -54,6 +55,7 @@ export interface PersistedAssessmentSession {
   startedAtMs?: number;
   expiresAtMs: number;
   finalizedAtMs?: number;
+  gradingClaimedAtMs?: number;
   currentQuestionIndex: number;
   currentGroup: Difficulty;
   groups: Record<Difficulty, GroupTimingState>;
@@ -265,7 +267,8 @@ export class VerujiDurableStore {
     this.memSessions.set(clean.sessionId, clean);
     const db = await this.getDb();
     if (!db) {
-      return { persisted: !this.isProductionEnvironment };
+      // Jujur: memory storage BUKAN persistent storage permanen!
+      return { persisted: false };
     }
     await db
       .collection('assessmentSessions')
@@ -289,14 +292,17 @@ export class VerujiDurableStore {
   }
 
   /**
-   * Penyimpanan draft jawaban secara atomik (Firestore Transaction + targeted field update)
-   * sehingga autosave soal #1 dan soal #2 bersamaan tidak saling menimpa,
-   * revisi lama ditolak, dan kelompok yang sudah terkunci tidak dapat diubah.
+   * Penyimpanan draft jawaban secara atomik (Firestore Transaction + targeted field update):
+   * - Revision lebih kecil -> abaikan (stale_revision_ignored)
+   * - Revision sama & isi sama -> idempotent_retry (sukses)
+   * - Revision sama & isi berbeda -> revision_conflict (tolak, jangan timpa diam-diam!)
+   * - Kelompok terkunci -> tolak (group_locked)
    */
   async saveDraft(
     sessionId: string,
     draft: AnswerDraftRecord,
-  ): Promise<{ saved: boolean; persisted: boolean; reason?: string }> {
+    currentQuestionIndex?: number,
+  ): Promise<{ saved: boolean; persisted: boolean; conflict?: boolean; reason?: string }> {
     const cleanDraft = stripUndefinedForFirestore(draft);
     const db = await this.getDb();
     if (db) {
@@ -311,17 +317,30 @@ export class VerujiDurableStore {
           return { saved: false, reason: 'group_locked' };
         }
         const existing = session.drafts?.[cleanDraft.questionId];
-        if (existing && existing.revision > cleanDraft.revision) {
-          return { saved: true, reason: 'stale_revision_ignored' };
+        if (existing) {
+          if (cleanDraft.revision < existing.revision) {
+            return { saved: true, reason: 'stale_revision_ignored' };
+          }
+          if (cleanDraft.revision === existing.revision) {
+            if (existing.answer === cleanDraft.answer) {
+              return { saved: true, reason: 'idempotent_retry' };
+            }
+            return { saved: false, conflict: true, reason: 'revision_conflict' };
+          }
         }
-        tx.update(ref, {
+        const updates: Record<string, unknown> = {
           [`drafts.${cleanDraft.questionId}`]: cleanDraft,
-        });
+        };
+        if (typeof currentQuestionIndex === 'number' && currentQuestionIndex >= 0) {
+          updates.currentQuestionIndex = currentQuestionIndex;
+        }
+        tx.update(ref, updates);
         return { saved: true };
       });
       return {
         saved: outcome.saved,
         persisted: outcome.saved,
+        conflict: outcome.conflict,
         reason: outcome.reason,
       };
     }
@@ -334,11 +353,78 @@ export class VerujiDurableStore {
       return { saved: false, persisted: false, reason: 'group_locked' };
     }
     const existing = session.drafts[cleanDraft.questionId];
-    if (existing && existing.revision > cleanDraft.revision) {
-      return { saved: true, persisted: !this.isProductionEnvironment, reason: 'stale_revision_ignored' };
+    if (existing) {
+      if (cleanDraft.revision < existing.revision) {
+        return { saved: true, persisted: false, reason: 'stale_revision_ignored' };
+      }
+      if (cleanDraft.revision === existing.revision) {
+        if (existing.answer === cleanDraft.answer) {
+          return { saved: true, persisted: false, reason: 'idempotent_retry' };
+        }
+        return { saved: false, persisted: false, conflict: true, reason: 'revision_conflict' };
+      }
     }
     session.drafts[cleanDraft.questionId] = cleanDraft;
-    return { saved: true, persisted: !this.isProductionEnvironment };
+    if (typeof currentQuestionIndex === 'number' && currentQuestionIndex >= 0) {
+      session.currentQuestionIndex = currentQuestionIndex;
+    }
+    return { saved: true, persisted: false };
+  }
+
+  /**
+   * Atomic claim untuk pekerjaan grading agar 2 request paralel tidak memanggil Gemini ganda.
+   * Mengembalikan status claim: 'claimed' | 'already_graded' | 'already_processing' | 'not_found'.
+   */
+  async claimGrading(
+    sessionId: string,
+    nowMs: number = Date.now(),
+    leaseMs: number = 90_000,
+  ): Promise<{
+    outcome: 'claimed' | 'already_graded' | 'already_processing' | 'not_found';
+    session?: PersistedAssessmentSession;
+  }> {
+    const db = await this.getDb();
+    if (db) {
+      const ref = db.collection('assessmentSessions').doc(sessionId);
+      return db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists) return { outcome: 'not_found' as const };
+        const session = snap.data() as PersistedAssessmentSession;
+        if (session.gradedResult || session.status === 'GRADED' || session.status === 'DISQUALIFIED') {
+          return { outcome: 'already_graded' as const, session };
+        }
+        if (
+          session.status === 'GRADING' &&
+          session.gradingClaimedAtMs &&
+          nowMs - session.gradingClaimedAtMs < leaseMs
+        ) {
+          return { outcome: 'already_processing' as const, session };
+        }
+        tx.update(ref, {
+          status: 'GRADING',
+          gradingClaimedAtMs: nowMs,
+        });
+        session.status = 'GRADING';
+        session.gradingClaimedAtMs = nowMs;
+        return { outcome: 'claimed' as const, session };
+      });
+    }
+
+    const session = this.memSessions.get(sessionId);
+    if (!session) return { outcome: 'not_found' };
+    if (session.gradedResult || session.status === 'GRADED' || session.status === 'DISQUALIFIED') {
+      return { outcome: 'already_graded', session };
+    }
+    if (
+      session.status === 'GRADING' &&
+      session.gradingClaimedAtMs &&
+      nowMs - session.gradingClaimedAtMs < leaseMs
+    ) {
+      return { outcome: 'already_processing', session };
+    }
+    session.status = 'GRADING';
+    session.gradingClaimedAtMs = nowMs;
+    return { outcome: 'claimed', session };
   }
 
   /**
