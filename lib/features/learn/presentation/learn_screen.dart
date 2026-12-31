@@ -5,6 +5,7 @@ import 'package:langkah_karier/app/state/proposal_models.dart';
 import 'package:langkah_karier/app/theme/app_colors.dart';
 import 'package:langkah_karier/core/widgets/editorial_stagger.dart';
 import 'package:langkah_karier/features/cv_analysis/presentation/cv_analysis_screen.dart';
+import 'package:langkah_karier/features/cv_analysis/presentation/track_confirmation_screen.dart';
 import 'package:langkah_karier/features/learn/presentation/chapter_test_screen.dart';
 import 'package:langkah_karier/features/learn/presentation/material_screen.dart';
 import 'package:langkah_karier/features/level_map/domain/level_node.dart';
@@ -189,8 +190,19 @@ class LearnScreen extends StatelessWidget {
                   isCompleted: levels[i].status == LevelStatus.completed,
                   isActive: levels[i].status == LevelStatus.unlocked,
                   isLocked: levels[i].status == LevelStatus.locked,
-                  onReadMaterial: () {
-                    appState.lockTrackForAssessment();
+                  onReadMaterial: () async {
+                    if (!appState.isTrackLocked) {
+                      final confirmed = await Navigator.of(context).push<bool>(
+                        MaterialPageRoute<bool>(
+                          builder: (_) => TrackConfirmationScreen(
+                            trackName: track.fullName,
+                          ),
+                        ),
+                      );
+                      if (confirmed != true || !context.mounted) return;
+                      appState.lockTrackForAssessment();
+                    }
+                    if (!context.mounted) return;
                     Navigator.of(context).push(
                       MaterialPageRoute<void>(
                         builder: (_) => MaterialScreen(
@@ -200,8 +212,19 @@ class LearnScreen extends StatelessWidget {
                       ),
                     );
                   },
-                  onStartTest: () {
-                    appState.lockTrackForAssessment();
+                  onStartTest: () async {
+                    if (!appState.isTrackLocked) {
+                      final confirmed = await Navigator.of(context).push<bool>(
+                        MaterialPageRoute<bool>(
+                          builder: (_) => TrackConfirmationScreen(
+                            trackName: track.fullName,
+                          ),
+                        ),
+                      );
+                      if (confirmed != true || !context.mounted) return;
+                      appState.lockTrackForAssessment();
+                    }
+                    if (!context.mounted) return;
                     Navigator.of(context).push(
                       MaterialPageRoute<void>(
                         builder: (_) => ChapterTestScreen(

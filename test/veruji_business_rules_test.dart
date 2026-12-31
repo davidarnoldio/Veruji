@@ -480,6 +480,151 @@ void main() {
       );
       expect(state.isInterviewUnlockedForApplication('app_a'), isTrue);
       expect(state.isInterviewUnlockedForApplication('app_b'), isFalse);
+      // Tanpa jobApplicationId eksplisit -> WAJIB ditolak (tidak boleh fallback ke sembarang lowongan!)
+      expect(state.isInterviewUnlockedForApplication(null), isFalse);
+      expect(state.isInterviewUnlockedForApplication(''), isFalse);
+    });
+  });
+
+  group('5. Audit Regression: 720 Scoring Combinations, Serialization, & UTC Leap Year', () {
+    test('Exhaustive 720-combination scoring regression matches exact milli-point formula', () {
+      var combinations = 0;
+      for (var easy = 0; easy <= 2; easy++) {
+        for (var med = 0; med <= 4; med++) {
+          for (var hard = 0; hard <= 2; hard++) {
+            for (final easyBonus in [true, false]) {
+              for (final medBonus in [true, false]) {
+                for (final hardBonus in [true, false]) {
+                  for (final dq in [false, true]) {
+                    combinations += 1;
+                    final res = CompetencyScoreCalculator.calculate(
+                      easyCorrectCount: easy,
+                      easyElapsedMs: easyBonus ? 509999 : 510000,
+                      mediumCorrectCount: med,
+                      mediumElapsedMs: medBonus ? 1529999 : 1530000,
+                      hardCorrectCount: hard,
+                      hardElapsedMs: hardBonus ? 2549999 : 2550000,
+                      disqualified: dq,
+                    );
+
+                    if (dq) {
+                      expect(res.finalScoreMilli, 0);
+                      expect(res.appliedBonusMilli, 0);
+                      expect(res.passed, isFalse);
+                      continue;
+                    }
+
+                    final expBase = easy * 5000 + med * 7500 + hard * 30000;
+                    final expElig = (easyBonus ? easy * 250 : 0) +
+                        (medBonus ? med * 375 : 0) +
+                        (hardBonus ? hard * 1500 : 0);
+                    final expApplied = expBase >= 100000
+                        ? 0
+                        : (expElig < (100000 - expBase)
+                            ? expElig
+                            : (100000 - expBase));
+                    final expFinal =
+                        (expBase + expApplied) > 100000 ? 100000 : (expBase + expApplied);
+
+                    expect(res.totalBaseScoreMilli, expBase);
+                    expect(res.totalEligibleBonusMilli, expElig);
+                    expect(res.appliedBonusMilli, expApplied);
+                    expect(res.finalScoreMilli, expFinal);
+                    expect(res.passed, expFinal >= 90000);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      expect(combinations, 720);
+    });
+
+    test('AssessmentAttemptHistory toJson/fromJson preserves actualScore 91.875 & all audit fields + legacy compatibility', () {
+      final original = AssessmentAttemptHistory(
+        id: 'att_100',
+        sessionId: 'sess_xyz',
+        modeLabel: 'Tes Kompeten (PT Contoh)',
+        level: 6,
+        score: 92,
+        actualScore: 91.875,
+        baseScore: 87.5,
+        eligibleBonus: 4.375,
+        appliedBonus: 4.375,
+        passed: true,
+        disqualified: false,
+        pendingGrading: false,
+        completedAt: DateTime.utc(2027, 1, 2, 10, 30),
+        trackId: 'backend',
+        jobApplicationId: 'app_1',
+        companyName: 'PT Contoh',
+        position: 'Backend Engineer',
+        requirementsSnapshot: 'Node.js, PostgreSQL',
+        configVersion: '2026-12-31.v2',
+        items: const <AttemptQuestionFeedback>[],
+      );
+
+      final restored = AssessmentAttemptHistory.fromJson(original.toJson());
+      expect(restored.sessionId, 'sess_xyz');
+      expect(restored.actualScore, 91.875);
+      expect(restored.baseScore, 87.5);
+      expect(restored.eligibleBonus, 4.375);
+      expect(restored.appliedBonus, 4.375);
+      expect(restored.trackId, 'backend');
+      expect(restored.jobApplicationId, 'app_1');
+      expect(restored.companyName, 'PT Contoh');
+      expect(restored.position, 'Backend Engineer');
+      expect(restored.requirementsSnapshot, 'Node.js, PostgreSQL');
+      expect(restored.pendingGrading, isFalse);
+      expect(restored.configVersion, '2026-12-31.v2');
+
+      // Backward compatibility: dokumen lama tanpa field baru tetap dapat dimuat
+      final legacy = AssessmentAttemptHistory.fromJson({
+        'id': 'att_legacy',
+        'modeLabel': 'Tes Level 1',
+        'level': 1,
+        'score': 88,
+        'passed': true,
+        'completedAt': '2026-12-20T08:00:00.000Z',
+        'items': const [],
+      });
+      expect(legacy.id, 'att_legacy');
+      expect(legacy.score, 88);
+      expect(legacy.jobApplicationId, isNull);
+    });
+
+    test('UTC Leap Year (2028-02-28 -> 2028-02-29 -> 2028-03-01) transitions accurately', () {
+      final completedFeb28 = DateTime.utc(2028, 2, 28, 23, 55);
+      final firstAvail =
+          UtcDailyQuestEngine.computeFirstAvailableAtUtc(completedFeb28);
+      expect(firstAvail, DateTime.utc(2028, 2, 29, 0, 0, 0));
+
+      final onLeapDay = UtcDailyQuestEngine.evaluate(
+        competencyPassed: true,
+        interviewCompleted: true,
+        competencyCompletedAtUtc: completedFeb28,
+        interviewCompletedAtUtc: completedFeb28,
+        persistedFirstAvailableAtUtc: firstAvail,
+        completedUtcDateKeys: const <String>[],
+        serverNowUtc: DateTime.utc(2028, 2, 29, 0, 0, 0),
+      );
+      expect(onLeapDay.isUnlocked, isTrue);
+      expect(onLeapDay.todayUtcKey, '2028-02-29');
+
+      final onMarch1 = UtcDailyQuestEngine.evaluate(
+        competencyPassed: true,
+        interviewCompleted: true,
+        competencyCompletedAtUtc: completedFeb28,
+        interviewCompletedAtUtc: completedFeb28,
+        persistedFirstAvailableAtUtc: firstAvail,
+        completedUtcDateKeys: const <String>['2028-02-29'],
+        serverNowUtc: DateTime.utc(2028, 3, 1, 0, 0, 0),
+      );
+      expect(onMarch1.isUnlocked, isTrue);
+      expect(onMarch1.isCompletedToday, isFalse);
+      expect(onMarch1.missedUtcDays, 0);
+      expect(onMarch1.todayUtcKey, '2028-03-01');
     });
   });
 }

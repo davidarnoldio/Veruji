@@ -49,11 +49,42 @@ class _TrackConfirmationScreenState extends State<TrackConfirmationScreen> {
               SizedBox(
                 width: double.infinity,
                 child: FilledButton(
-                  onPressed: () {
+                  onPressed: () async {
                     if (!isSecondStep) {
                       setState(() => _step = 2);
                       return;
                     }
+                    await showDialog<void>(
+                      context: context,
+                      barrierDismissible: false,
+                      builder: (dialogContext) {
+                        return AlertDialog(
+                          title: const Row(
+                            children: [
+                              Icon(
+                                Icons.verified_rounded,
+                                color: AppColors.primaryInk,
+                                size: 22,
+                              ),
+                              SizedBox(width: 8),
+                              Expanded(child: Text('Bidang Berhasil Dikunci')),
+                            ],
+                          ),
+                          content: Text(
+                            'Kamu telah memilih dan mengunci bidang ${widget.trackName}.\n\n'
+                            'Seluruh 10 bab di Pusat Pembelajaran kini aktif untuk bidang ini. Pergantian bidang baru dapat dilakukan kembali setelah seluruh 10 bab selesai (100%).',
+                          ),
+                          actions: [
+                            FilledButton(
+                              onPressed: () =>
+                                  Navigator.of(dialogContext).pop(),
+                              child: const Text('Mengerti & Lanjutkan'),
+                            ),
+                          ],
+                        );
+                      },
+                    );
+                    if (!context.mounted) return;
                     Navigator.of(context).pop(true);
                   },
                   child: Text(

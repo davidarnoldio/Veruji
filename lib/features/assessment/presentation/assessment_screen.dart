@@ -69,7 +69,10 @@ class _AssessmentScreenState extends State<AssessmentScreen>
   DateTime? _groupEndsAt;
   Timer? _questionTimer;
   String? _validationError;
+  String? _loadErrorMessage;
   String? _requirementsSnapshot;
+  int _draftRevision = 0;
+  Timer? _autosaveDebounce;
   double? _initialScreenWidth;
   double? _initialScreenHeight;
 
@@ -129,19 +132,53 @@ class _AssessmentScreenState extends State<AssessmentScreen>
       retrainTopics: widget.appState.retrainTopics,
       targetJobRequirements: targetJob,
       moduleMaterialContext: materialContext,
+      jobApplicationId: widget.jobApplicationId,
+      userId: widget.appState.userEmail,
     );
 
     if (!mounted) return;
+    if (!session.hasValidQuestions) {
+      setState(() {
+        _session = session;
+        _isLoadingQuestions = false;
+        _loadErrorMessage = session.errorMessage ??
+            'Soal ujian belum berhasil disiapkan secara lengkap. Silakan coba kembali.';
+      });
+      return;
+    }
+
     setState(() {
       _session = session;
       _isLoadingQuestions = false;
+      _loadErrorMessage = null;
     });
     _startQuestionTimer();
+  }
+
+  void _scheduleAutosaveDraft() {
+    final sessionId = _session?.sessionId;
+    final questions = _session?.questions;
+    if (sessionId == null || questions == null || _currentIndex >= questions.length) {
+      return;
+    }
+    _autosaveDebounce?.cancel();
+    _autosaveDebounce = Timer(const Duration(milliseconds: 900), () {
+      _draftRevision += 1;
+      unawaited(
+        widget.appState.aiRepository.saveAnswerDraft(
+          sessionId: sessionId,
+          questionId: questions[_currentIndex].id,
+          answer: _answerController.text,
+          revision: _draftRevision,
+        ),
+      );
+    });
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _autosaveDebounce?.cancel();
     _questionTimer?.cancel();
     _audioMonitor?.dispose();
     _proctoringController.dispose();
@@ -621,6 +658,60 @@ class _AssessmentScreenState extends State<AssessmentScreen>
 
   @override
   Widget build(BuildContext context) {
+    if (_loadErrorMessage != null) {
+      return Scaffold(
+        backgroundColor: AppColors.background,
+        appBar: AppBar(
+          title: Text(
+            widget.isFinalCompetencyExam
+                ? 'Tes Kompeten'
+                : 'Bab ${widget.levelNode.level}',
+          ),
+        ),
+        body: SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Soal Ujian Belum Siap',
+                  style: Theme.of(context).textTheme.headlineMedium,
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  _loadErrorMessage!,
+                  style: Theme.of(context).textTheme.bodyMedium,
+                ),
+                const SizedBox(height: 20),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton(
+                    onPressed: () {
+                      setState(() {
+                        _isLoadingQuestions = true;
+                        _loadErrorMessage = null;
+                      });
+                      _loadQuestions();
+                    },
+                    child: const Text('Coba Lagi'),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    child: const Text('Kembali'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
     if (_isLoadingQuestions || _session == null) {
       return Scaffold(
         backgroundColor: AppColors.background,
@@ -865,6 +956,7 @@ class _AssessmentScreenState extends State<AssessmentScreen>
                       else
                         TextField(
                           controller: _answerController,
+                          onChanged: (_) => _scheduleAutosaveDraft(),
                           minLines: 5,
                           maxLines: 9,
                           decoration: const InputDecoration(

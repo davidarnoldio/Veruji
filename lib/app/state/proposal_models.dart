@@ -376,11 +376,19 @@ class AssessmentAttemptHistory {
     required this.passed,
     required this.completedAt,
     required this.items,
+    this.sessionId,
     this.trackId,
     this.jobApplicationId,
+    this.companyName,
+    this.position,
     this.actualScore,
+    this.baseScore,
+    this.eligibleBonus,
+    this.appliedBonus,
+    this.disqualified = false,
     this.requirementsSnapshot,
     this.pendingGrading = false,
+    this.configVersion,
   });
 
   final String id;
@@ -390,14 +398,57 @@ class AssessmentAttemptHistory {
   final bool passed;
   final DateTime completedAt;
   final List<AttemptQuestionFeedback> items;
+  final String? sessionId;
   final String? trackId;
   final String? jobApplicationId;
+  final String? companyName;
+  final String? position;
   final double? actualScore;
+  final double? baseScore;
+  final double? eligibleBonus;
+  final double? appliedBonus;
+  final bool disqualified;
   final String? requirementsSnapshot;
   final bool pendingGrading;
+  final String? configVersion;
 
   List<AttemptQuestionFeedback> get wrongItems =>
       items.where((e) => !e.isCorrect).toList(growable: false);
+
+  AssessmentAttemptHistory copyWith({
+    int? score,
+    double? actualScore,
+    double? baseScore,
+    double? eligibleBonus,
+    double? appliedBonus,
+    bool? passed,
+    bool? disqualified,
+    bool? pendingGrading,
+    List<AttemptQuestionFeedback>? items,
+  }) {
+    return AssessmentAttemptHistory(
+      id: id,
+      modeLabel: modeLabel,
+      level: level,
+      score: score ?? this.score,
+      passed: passed ?? this.passed,
+      completedAt: completedAt,
+      items: items ?? this.items,
+      sessionId: sessionId,
+      trackId: trackId,
+      jobApplicationId: jobApplicationId,
+      companyName: companyName,
+      position: position,
+      actualScore: actualScore ?? this.actualScore,
+      baseScore: baseScore ?? this.baseScore,
+      eligibleBonus: eligibleBonus ?? this.eligibleBonus,
+      appliedBonus: appliedBonus ?? this.appliedBonus,
+      disqualified: disqualified ?? this.disqualified,
+      requirementsSnapshot: requirementsSnapshot,
+      pendingGrading: pendingGrading ?? this.pendingGrading,
+      configVersion: configVersion,
+    );
+  }
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -407,6 +458,20 @@ class AssessmentAttemptHistory {
         'passed': passed,
         'completedAt': completedAt.toIso8601String(),
         'items': items.take(10).map((e) => e.toJson()).toList(),
+        if (sessionId != null) 'sessionId': sessionId,
+        if (trackId != null) 'trackId': trackId,
+        if (jobApplicationId != null) 'jobApplicationId': jobApplicationId,
+        if (companyName != null) 'companyName': companyName,
+        if (position != null) 'position': position,
+        if (actualScore != null) 'actualScore': actualScore,
+        if (baseScore != null) 'baseScore': baseScore,
+        if (eligibleBonus != null) 'eligibleBonus': eligibleBonus,
+        if (appliedBonus != null) 'appliedBonus': appliedBonus,
+        'disqualified': disqualified,
+        if (requirementsSnapshot != null)
+          'requirementsSnapshot': requirementsSnapshot,
+        'pendingGrading': pendingGrading,
+        if (configVersion != null) 'configVersion': configVersion,
       };
 
   factory AssessmentAttemptHistory.fromJson(Map<String, dynamic> json) {
@@ -428,11 +493,19 @@ class AssessmentAttemptHistory {
       passed: json['passed'] == true,
       completedAt: parsedDate,
       items: items,
+      sessionId: json['sessionId'] as String?,
       trackId: json['trackId'] as String?,
       jobApplicationId: json['jobApplicationId'] as String?,
+      companyName: json['companyName'] as String?,
+      position: json['position'] as String?,
       actualScore: (json['actualScore'] as num?)?.toDouble(),
+      baseScore: (json['baseScore'] as num?)?.toDouble(),
+      eligibleBonus: (json['eligibleBonus'] as num?)?.toDouble(),
+      appliedBonus: (json['appliedBonus'] as num?)?.toDouble(),
+      disqualified: json['disqualified'] == true,
       requirementsSnapshot: json['requirementsSnapshot'] as String?,
       pendingGrading: json['pendingGrading'] == true,
+      configVersion: json['configVersion'] as String?,
     );
   }
 }

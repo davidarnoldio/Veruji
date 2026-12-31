@@ -67,7 +67,26 @@ rules_version = '2';
 //   - passed: bool (required)
 //   - completedAt: timestamp | ISO-8601 string (required, immutable)
 //   - items: list (optional, max 10 items) - per-question AI feedback/suggestions
+//   - sessionId: string | null (optional, 0..128 chars)
+//   - trackId: string | null (optional, 'frontend' | 'backend' | 'mobile' | 'uiux')
+//   - jobApplicationId: string | null (optional, 0..128 chars)
+//   - companyName: string | null (optional, 0..150 chars)
+//   - position: string | null (optional, 0..150 chars)
+//   - requirementsSnapshot: string | null (optional, 0..2500 chars)
+//   - actualScore: number | null (optional, 0..100)
+//   - baseScore: number | null (optional, 0..100)
+//   - eligibleBonus: number | null (optional, 0..10)
+//   - appliedBonus: number | null (optional, 0..10)
+//   - disqualified: bool (optional)
+//   - pendingGrading: bool (optional)
+//   - configVersion: string | null (optional, 0..64 chars)
 //   - updatedAt: timestamp | ISO-8601 string (optional)
+//
+// Server-only collections (blocked from all direct client reads/writes via default deny-all):
+//   - assessmentSessions
+//   - dailyQuestAssignments
+//   - reviewH1Cache
+//   - questionReports
 //
 // Collection: email_registry
 // Document ID: {emailKey} (base64url-encoded lowercase email, 1..350 chars)
@@ -382,6 +401,19 @@ service cloud.firestore {
           'passed',
           'completedAt',
           'items',
+          'sessionId',
+          'trackId',
+          'jobApplicationId',
+          'companyName',
+          'position',
+          'requirementsSnapshot',
+          'actualScore',
+          'baseScore',
+          'eligibleBonus',
+          'appliedBonus',
+          'disqualified',
+          'pendingGrading',
+          'configVersion',
           'updatedAt'
         ]) &&
         data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
@@ -391,6 +423,29 @@ service cloud.firestore {
         data.passed is bool &&
         isValidTimestampOrDateString(data.completedAt) &&
         (!('items' in data) || isValidList(data.items, 10)) &&
+        (!('sessionId' in data) || data.sessionId == null ||
+          (data.sessionId is string && data.sessionId.size() <= 128)) &&
+        (!('trackId' in data) || data.trackId == null || isValidTrack(data.trackId)) &&
+        (!('jobApplicationId' in data) || data.jobApplicationId == null ||
+          (data.jobApplicationId is string && data.jobApplicationId.size() <= 128)) &&
+        (!('companyName' in data) || data.companyName == null ||
+          (data.companyName is string && data.companyName.size() <= 150)) &&
+        (!('position' in data) || data.position == null ||
+          (data.position is string && data.position.size() <= 150)) &&
+        (!('requirementsSnapshot' in data) || data.requirementsSnapshot == null ||
+          (data.requirementsSnapshot is string && data.requirementsSnapshot.size() <= 2500)) &&
+        (!('actualScore' in data) || data.actualScore == null ||
+          (data.actualScore is number && data.actualScore >= 0 && data.actualScore <= 100)) &&
+        (!('baseScore' in data) || data.baseScore == null ||
+          (data.baseScore is number && data.baseScore >= 0 && data.baseScore <= 100)) &&
+        (!('eligibleBonus' in data) || data.eligibleBonus == null ||
+          (data.eligibleBonus is number && data.eligibleBonus >= 0 && data.eligibleBonus <= 10)) &&
+        (!('appliedBonus' in data) || data.appliedBonus == null ||
+          (data.appliedBonus is number && data.appliedBonus >= 0 && data.appliedBonus <= 10)) &&
+        (!('disqualified' in data) || data.disqualified is bool) &&
+        (!('pendingGrading' in data) || data.pendingGrading is bool) &&
+        (!('configVersion' in data) || data.configVersion == null ||
+          (data.configVersion is string && data.configVersion.size() <= 64)) &&
         (!('updatedAt' in data) || isValidTimestampOrDateString(data.updatedAt));
     }
 
@@ -477,7 +532,8 @@ service cloud.firestore {
       allow delete: if isOwner(userId);
     }
 
-    // Default deny-all rule for all other paths
+    // Default deny-all rule for all other paths (including server-only collections:
+    // assessmentSessions, dailyQuestAssignments, reviewH1Cache, questionReports)
     match /{document=**} {
       allow read, write: if false;
     }

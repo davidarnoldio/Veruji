@@ -1,12 +1,16 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:langkah_karier/app/state/app_state.dart';
 import 'package:langkah_karier/app/state/proposal_models.dart';
 import 'package:langkah_karier/app/theme/app_colors.dart';
+import 'package:langkah_karier/features/assessment/data/ai_assessment_repository.dart';
 import 'package:langkah_karier/features/interview/presentation/interview_screen.dart';
 
-/// Layar penuh Ulasan H-1 — opsional menjelang wawancara perusahaan.
-/// Melewati Ulasan H-1 tidak mengurangi nilai ataupun progres.
-class ReviewH1Screen extends StatelessWidget {
+/// Layar penuh Review H-1 — personal khusus untuk satu lowongan perusahaan.
+/// Tidak pernah mencampurkan kesalahan dari perusahaan atau bidang lain.
+/// Bersifat opsional dan boleh dilewati tanpa pengurangan nilai/progres.
+class ReviewH1Screen extends StatefulWidget {
   const ReviewH1Screen({
     super.key,
     required this.appState,
@@ -17,13 +21,66 @@ class ReviewH1Screen extends StatelessWidget {
   final JobApplication? application;
 
   @override
-  Widget build(BuildContext context) {
-    final targetApp = application ?? appState.nextInterviewApplication;
-    final topics = appState.retrainTopics;
-    final wrongItems = appState.attemptHistory
+  State<ReviewH1Screen> createState() => _ReviewH1ScreenState();
+}
+
+class _ReviewH1ScreenState extends State<ReviewH1Screen> {
+  PersonalizedReviewH1Data? _aiReview;
+  bool _loadingAi = false;
+
+  JobApplication? get _targetApp =>
+      widget.application ?? widget.appState.nextInterviewApplication;
+
+  List<AttemptQuestionFeedback> get _scopedWrongItems {
+    final app = _targetApp;
+    if (app == null) return const <AttemptQuestionFeedback>[];
+    // STRICT ISOLATION: hanya ambil kesalahan milik lowongan ini!
+    return widget.appState.attemptHistory
+        .where((a) => a.jobApplicationId == app.id)
         .expand((a) => a.wrongItems)
-        .take(5)
+        .take(6)
         .toList(growable: false);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_loadPersonalizedReview());
+  }
+
+  Future<void> _loadPersonalizedReview() async {
+    final app = _targetApp;
+    if (app == null) return;
+    setState(() => _loadingAi = true);
+    final wrong = _scopedWrongItems;
+    final interviewTranscript =
+        widget.appState.latestInterview?.jobApplicationId == app.id
+            ? widget.appState.latestInterview?.transcript
+            : null;
+    final data = await widget.appState.aiRepository.generateReviewH1(
+      userId: widget.appState.userEmail.isNotEmpty
+          ? widget.appState.userEmail
+          : 'user',
+      jobApplicationId: app.id,
+      companyName: app.companyName,
+      position: app.position,
+      targetJobRequirements: app.requirementsSummary,
+      wrongItems: wrong.map((w) => w.toJson()).toList(),
+      interviewTranscript: interviewTranscript,
+    );
+    if (!mounted) return;
+    setState(() {
+      _aiReview = data;
+      _loadingAi = false;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final targetApp = _targetApp;
+    final wrongItems = _scopedWrongItems;
+    final canOpenInterview = targetApp != null &&
+        widget.appState.isInterviewUnlockedForApplication(targetApp.id);
 
     return Scaffold(
       backgroundColor: AppColors.background,
@@ -48,7 +105,7 @@ class ReviewH1Screen extends StatelessWidget {
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      'Persiapan opsional H-1 sebelum wawancara perusahaan. Melewati sesi ini tidak mengurangi nilai atau progres.',
+                      'Persiapan opsional H-1 khusus lowongan ini. Melewati sesi ini tidak mengurangi nilai atau progres.',
                       style: Theme.of(context).textTheme.bodySmall,
                     ),
                   ],
@@ -66,18 +123,40 @@ class ReviewH1Screen extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    'Ringkasan Materi & Kesalahan Sebelumnya',
+                    'Ringkasan Materi & Perbaikan Jawaban',
                     style: Theme.of(context).textTheme.titleMedium,
                   ),
                   const SizedBox(height: 6),
-                  Text(
-                    topics.isEmpty
-                        ? 'Belum ada catatan topik yang salah atau lambat. Kamu tetap bisa mengulas ulang jawaban sebelumnya.'
-                        : 'Topik prioritas untuk diperkuat dengan gaya bahasamu sendiri: ${topics.join(', ')}.',
-                    style: Theme.of(context).textTheme.bodySmall,
-                  ),
-                  if (wrongItems.isNotEmpty) ...[
-                    const Divider(height: 20),
+                  if (_loadingAi)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 12),
+                      child: LinearProgressIndicator(),
+                    )
+                  else if (_aiReview != null && _aiReview!.items.isNotEmpty) ...[
+                    for (final item in _aiReview!.items) ...[
+                      Text(
+                        item['topic'] ?? 'Kompetensi Inti',
+                        style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                              color: AppColors.primaryInk,
+                              fontWeight: FontWeight.w700,
+                            ),
+                      ),
+                      const SizedBox(height: 2),
+                      if ((item['mistakeSummary'] ?? '').isNotEmpty)
+                        Text(
+                          'Evaluasi: ${item['mistakeSummary']}',
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                      if ((item['improvedAnswer'] ?? '').isNotEmpty)
+                        Text(
+                          'Contoh perbaikan: ${item['improvedAnswer']}',
+                          style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                                color: AppColors.textPrimary,
+                              ),
+                        ),
+                      const SizedBox(height: 10),
+                    ],
+                  ] else if (wrongItems.isNotEmpty) ...[
                     for (final item in wrongItems) ...[
                       Text(
                         item.topic,
@@ -100,37 +179,45 @@ class ReviewH1Screen extends StatelessWidget {
                       ),
                       const SizedBox(height: 10),
                     ],
-                  ],
+                  ] else
+                    Text(
+                      targetApp == null
+                          ? 'Belum ada lowongan aktif dengan jadwal wawancara.'
+                          : 'Belum ada kesalahan tercatat pada lowongan ${targetApp.companyName}. Fokuskan persiapan pada syarat utama: ${targetApp.requirementsSummary}',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
                 ],
               ),
             ),
             const SizedBox(height: 18),
-            SizedBox(
-              width: double.infinity,
-              child: FilledButton(
-                onPressed: () {
-                  Navigator.of(context).pushReplacement(
-                    MaterialPageRoute<void>(
-                      builder: (_) => Scaffold(
-                        appBar: AppBar(title: const Text('Wawancara Verbal')),
-                        body: InterviewScreen(
-                          appState: appState,
-                          jobApplicationId: targetApp?.id,
+            if (canOpenInterview) ...[
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton(
+                  onPressed: () {
+                    Navigator.of(context).pushReplacement(
+                      MaterialPageRoute<void>(
+                        builder: (_) => Scaffold(
+                          appBar: AppBar(title: const Text('Wawancara Verbal')),
+                          body: InterviewScreen(
+                            appState: widget.appState,
+                            jobApplicationId: targetApp.id,
+                          ),
                         ),
                       ),
-                    ),
-                  );
-                },
-                child: const Text('Latihan Wawancara'),
+                    );
+                  },
+                  child: const Text('Latihan Wawancara'),
+                ),
               ),
-            ),
-            const SizedBox(height: 12),
+              const SizedBox(height: 12),
+            ],
             SizedBox(
               width: double.infinity,
               child: OutlinedButton(
                 onPressed: () {
                   if (targetApp != null) {
-                    appState.skipH1Review(targetApp.id);
+                    widget.appState.skipH1Review(targetApp.id);
                   }
                   Navigator.of(context).pop();
                 },

@@ -177,22 +177,54 @@ class AppState extends ChangeNotifier {
     return null;
   }
 
-  /// Tes Wawancara hanya terbuka untuk lowongan yang sudah lulus Tes Kompeten (nilai >= 90).
+  /// Daftar lowongan milik pengguna yang memenuhi syarat Tes Wawancara resmi
+  /// (Tes Kompeten lulus dengan nilai aktual >= 90).
+  List<JobApplication> get interviewEligibleApplications => _applications
+      .where(
+        (app) =>
+            app.competencyPassed &&
+            (app.latestCompetencyScore == null ||
+                app.latestCompetencyScore! >=
+                    CompetencyExamConfig.passingScore),
+      )
+      .toList(growable: false);
+
+  /// Daftar lowongan yang memenuhi syarat Daily Quest UTC hari ini.
+  List<JobApplication> dailyQuestEligibleApplications({
+    DateTime? serverNowUtc,
+  }) =>
+      _applications
+          .where(
+            (app) => dailyQuestAvailabilityFor(
+              applicationId: app.id,
+              serverNowUtc: serverNowUtc,
+            ).isUnlocked,
+          )
+          .toList(growable: false);
+
+  /// Tes Wawancara resmi WAJIB menggunakan [applicationId] yang eksplisit & valid
+  /// milik pengguna dan lulus Tes Kompeten (nilai aktual >= 90).
+  /// Tidak boleh menggunakan fallback kelulusan sembarang lowongan.
   bool isInterviewUnlockedForApplication(String? applicationId) {
-    if (applicationId != null && applicationId.isNotEmpty) {
-      final app = applicationById(applicationId);
-      return app?.competencyPassed == true;
+    if (applicationId == null || applicationId.trim().isEmpty) return false;
+    final app = applicationById(applicationId);
+    if (app == null || !app.competencyPassed) return false;
+    if (app.latestCompetencyScore != null &&
+        app.latestCompetencyScore! < CompetencyExamConfig.passingScore) {
+      return false;
     }
-    return _applications.any((app) => app.competencyPassed);
+    return true;
   }
 
-  /// Evaluasi ketersediaan Daily Quest berdasarkan UTC server untuk lowongan terkait.
+  /// Evaluasi ketersediaan Daily Quest berdasarkan UTC server untuk lowongan tertentu.
+  /// Wajib merujuk pada [applicationId] yang eksplisit (tidak otomatis mengambil lowongan lain).
   DailyQuestAvailability dailyQuestAvailabilityFor({
     String? applicationId,
     DateTime? serverNowUtc,
   }) {
-    final app = applicationById(applicationId) ??
-        (_applications.isNotEmpty ? _applications.first : null);
+    final app = (applicationId != null && applicationId.trim().isNotEmpty)
+        ? applicationById(applicationId)
+        : null;
     final nowUtc = (serverNowUtc ?? effectiveServerUtcNow).toUtc();
 
     if (app == null) {
@@ -1053,17 +1085,18 @@ class AppState extends ChangeNotifier {
     AssessmentResult result, {
     String? modeLabel,
   }) {
-    // Jika penilaian AI gagal (Pending Grading), simpan riwayat secara aman
-    // TANPA mengubah skor terbaik atau membuka fitur berikutnya.
+    // Jika penilaian AI gagal (Pending Grading), simpan riwayat secara PERMANEN
+    // ke Firestore (jika login) & memori TANPA mengubah skor terbaik atau membuka fitur berikutnya.
     if (result.pendingGrading) {
       final attemptId = 'att_${DateTime.now().millisecondsSinceEpoch}';
       final entry = AssessmentAttemptHistory(
         id: attemptId,
+        sessionId: result.sessionId,
         modeLabel: modeLabel ?? 'Tes Kompeten (Menunggu Penilaian)',
         level: result.level.clamp(1, 10),
         score: 0,
         passed: false,
-        completedAt: DateTime.now(),
+        completedAt: DateTime.now().toUtc(),
         items: result.records
             .map(
               (r) => AttemptQuestionFeedback(
@@ -1078,10 +1111,17 @@ class AppState extends ChangeNotifier {
             .toList(growable: false),
         trackId: _selectedTrack?.name,
         jobApplicationId: result.jobApplicationId,
+        companyName: result.companyName,
+        position: result.position,
         requirementsSnapshot: result.requirementsSnapshot,
         pendingGrading: true,
+        configVersion: '2026-12-31.v2',
       );
       _attemptHistory.insert(0, entry);
+      final uid = _firebase.currentUid;
+      if (uid != null) {
+        unawaited(_firebase.saveAttempt(uid, attemptId, entry.toJson()));
+      }
       notifyListeners();
       return;
     }
@@ -1174,6 +1214,7 @@ class AppState extends ChangeNotifier {
 
     final entry = AssessmentAttemptHistory(
       id: attemptId,
+      sessionId: result.sessionId,
       modeLabel: modeLabel ??
           (result.isFinalCompetencyExam
               ? 'Tes Kompeten (${result.companyName ?? "Lowongan"})'
@@ -1181,12 +1222,19 @@ class AppState extends ChangeNotifier {
       level: result.level.clamp(1, 10),
       score: result.effectiveScore.round().clamp(0, 100),
       passed: result.passed && !result.terminatedByViolation,
-      completedAt: DateTime.now(),
+      completedAt: (result.completedAtUtc ?? DateTime.now().toUtc()),
       items: items,
       trackId: _selectedTrack?.name,
       jobApplicationId: result.jobApplicationId,
+      companyName: result.companyName,
+      position: result.position,
       actualScore: result.effectiveScore,
+      baseScore: result.scoreBreakdown?.totalBaseScore,
+      eligibleBonus: result.scoreBreakdown?.totalEligibleBonus,
+      appliedBonus: result.scoreBreakdown?.appliedBonus,
+      disqualified: result.terminatedByViolation,
       requirementsSnapshot: result.requirementsSnapshot,
+      configVersion: '2026-12-31.v2',
     );
     _attemptHistory.insert(0, entry);
     aiRepository.seedSeenPrompts(items.map((i) => i.prompt));

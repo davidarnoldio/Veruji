@@ -30,11 +30,27 @@ class GeneratedAssessmentSession {
     required this.questions,
     required this.isFromAiBackend,
     this.sessionId,
+    this.errorMessage,
+    this.serverStartedAtUtc,
   });
 
   final List<AssessmentQuestion> questions;
   final bool isFromAiBackend;
   final String? sessionId;
+  final String? errorMessage;
+  final DateTime? serverStartedAtUtc;
+
+  bool get hasValidQuestions => questions.isNotEmpty && errorMessage == null;
+}
+
+class PersonalizedReviewH1Data {
+  const PersonalizedReviewH1Data({
+    required this.items,
+    required this.finalTips,
+  });
+
+  final List<Map<String, String>> items;
+  final List<String> finalTips;
 }
 
 /// Repository asesmen adaptif yang menghubungi backend Veruji (Gemini API di server).
@@ -167,7 +183,13 @@ class AiAssessmentRepository {
     required List<String> retrainTopics,
     String? targetJobRequirements,
     String? moduleMaterialContext,
+    String? jobApplicationId,
+    String? userId,
   }) async {
+    final normalizedMode = mode.trim().toLowerCase();
+    final isOfficialCompetency =
+        normalizedMode == 'competency' || normalizedMode == 'tes_kompeten_akhir';
+
     if (isRemoteConfigured) {
       try {
         final uri = Uri.parse('$_baseUrl/api/assessment/generate');
@@ -178,20 +200,26 @@ class AiAssessmentRepository {
               body: jsonEncode({
                 'track': track.name,
                 'level': level,
-                'mode': mode,
+                'mode': isOfficialCompetency ? 'competency' : mode,
                 'adaptiveDifficulty': adaptiveDifficulty.name,
                 'retrainTopics': retrainTopics,
                 'seenQuestionPrompts': _seenPrompts.take(50).toList(),
                 'randomSeed': Random().nextInt(1 << 30),
                 'targetJobRequirements': targetJobRequirements ?? '',
                 'moduleMaterialContext': moduleMaterialContext ?? '',
+                if (jobApplicationId != null)
+                  'jobApplicationId': jobApplicationId,
+                if (userId != null) 'userId': userId,
               }),
             )
-            .timeout(const Duration(seconds: 15));
+            .timeout(const Duration(seconds: 25));
 
         if (response.statusCode == 200) {
           final data = jsonDecode(response.body) as Map<String, dynamic>;
           final sessionId = data['sessionId'] as String?;
+          final serverStartedAt = data['serverStartedAtUtc'] is String
+              ? DateTime.tryParse(data['serverStartedAtUtc'] as String)?.toUtc()
+              : null;
           final rawList = (data['questions'] as List<dynamic>? ?? const []);
           final questions = rawList.map((item) {
             final map = item as Map<String, dynamic>;
@@ -210,35 +238,270 @@ class AiAssessmentRepository {
             );
           }).toList(growable: false);
 
+          if (isOfficialCompetency) {
+            if (CompetencyExamConfig.isValidDistribution(questions) &&
+                sessionId != null &&
+                sessionId.isNotEmpty) {
+              _rememberPrompts(questions);
+              return GeneratedAssessmentSession(
+                sessionId: sessionId,
+                questions: questions,
+                isFromAiBackend: true,
+                serverStartedAtUtc: serverStartedAt,
+              );
+            }
+            return const GeneratedAssessmentSession(
+              questions: <AssessmentQuestion>[],
+              isFromAiBackend: false,
+              errorMessage:
+                  'Soal ujian belum berhasil disiapkan secara lengkap. Silakan coba kembali.',
+            );
+          }
+
           if (questions.isNotEmpty) {
             _rememberPrompts(questions);
             return GeneratedAssessmentSession(
               sessionId: sessionId,
               questions: questions,
               isFromAiBackend: true,
+              serverStartedAtUtc: serverStartedAt,
             );
           }
         }
       } catch (_) {
-        // Fallback otomatis ke soal lokal jika backend belum aktif.
+        // Ditangani di bawah sesuai mode.
       }
     }
 
-    final fallback = mode == 'tes_kompeten_akhir'
-        ? QuestionMockData.finalCompetencyQuestionsFor(
-            track: track,
-            jobRequirements: targetJobRequirements ?? '',
-          )
-        : QuestionMockData.questionsFor(
-            track: track,
-            level: level,
-            adaptiveDifficulty: adaptiveDifficulty,
-          );
+    // ATURAN KETAT: Tes Kompeten resmi TIDAK BOLEH jatuh ke soal mock/Tes Belajar!
+    if (isOfficialCompetency) {
+      return const GeneratedAssessmentSession(
+        questions: <AssessmentQuestion>[],
+        isFromAiBackend: false,
+        errorMessage:
+            'Soal ujian belum berhasil disiapkan secara lengkap. Silakan coba kembali.',
+      );
+    }
+
+    final fallback = QuestionMockData.questionsFor(
+      track: track,
+      level: level,
+      adaptiveDifficulty: adaptiveDifficulty,
+    );
     _rememberPrompts(fallback);
     return GeneratedAssessmentSession(
       questions: fallback,
       isFromAiBackend: false,
     );
+  }
+
+  /// Autosave draft jawaban ke backend (revision-safe).
+  Future<bool> saveAnswerDraft({
+    required String sessionId,
+    required String questionId,
+    required String answer,
+    required int revision,
+  }) async {
+    if (!isRemoteConfigured || sessionId.isEmpty) return false;
+    try {
+      final res = await _client
+          .post(
+            Uri.parse('$_baseUrl/api/assessment/session/draft'),
+            headers: const {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'sessionId': sessionId,
+              'questionId': questionId,
+              'answer': answer,
+              'revision': revision,
+            }),
+          )
+          .timeout(const Duration(seconds: 6));
+      return res.statusCode == 200;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Memulai kelompok kesulitan resmi di server (mengembalikan deadline server).
+  Future<({DateTime? deadline, DateTime? serverNow})> startCompetencyGroup({
+    required String sessionId,
+    required QuestionDifficulty difficulty,
+  }) async {
+    if (!isRemoteConfigured || sessionId.isEmpty) {
+      return (deadline: null, serverNow: null);
+    }
+    try {
+      final res = await _client
+          .post(
+            Uri.parse('$_baseUrl/api/assessment/session/group-start'),
+            headers: const {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'sessionId': sessionId,
+              'difficulty': difficulty.name,
+            }),
+          )
+          .timeout(const Duration(seconds: 8));
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        final deadlineMs = (data['deadlineAtMs'] as num?)?.toInt();
+        final serverNowMs = (data['serverNowMs'] as num?)?.toInt();
+        return (
+          deadline: deadlineMs != null
+              ? DateTime.fromMillisecondsSinceEpoch(deadlineMs, isUtc: true)
+              : null,
+          serverNow: serverNowMs != null
+              ? DateTime.fromMillisecondsSinceEpoch(serverNowMs, isUtc: true)
+              : null,
+        );
+      }
+    } catch (_) {}
+    return (deadline: null, serverNow: null);
+  }
+
+  /// Mengumpulkan kelompok kesulitan secara atomik di server (server menghitung durasi resmi).
+  Future<int?> submitCompetencyGroup({
+    required String sessionId,
+    required QuestionDifficulty difficulty,
+    required List<Map<String, dynamic>> answers,
+  }) async {
+    if (!isRemoteConfigured || sessionId.isEmpty) return null;
+    try {
+      final res = await _client
+          .post(
+            Uri.parse('$_baseUrl/api/assessment/session/group-submit'),
+            headers: const {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'sessionId': sessionId,
+              'difficulty': difficulty.name,
+              'answers': answers,
+            }),
+          )
+          .timeout(const Duration(seconds: 10));
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        return (data['officialElapsedMs'] as num?)?.toInt();
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// Mencatat insiden proctoring terdeduplikasi ke sesi server.
+  Future<void> recordProctoringIncident({
+    required String sessionId,
+    required String incidentId,
+    required String reason,
+    required int durationMs,
+  }) async {
+    if (!isRemoteConfigured || sessionId.isEmpty) return;
+    try {
+      await _client
+          .post(
+            Uri.parse('$_baseUrl/api/assessment/session/incident'),
+            headers: const {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'sessionId': sessionId,
+              'incidentId': incidentId,
+              'reason': reason,
+              'durationMs': durationMs,
+            }),
+          )
+          .timeout(const Duration(seconds: 6));
+    } catch (_) {}
+  }
+
+  /// Menghasilkan Daily Quest personal via Gemini AI (cached per user + job + UTC date).
+  Future<List<AssessmentQuestion>?> generateDailyQuest({
+    required String userId,
+    required String jobApplicationId,
+    required CareerTrack track,
+    required String companyName,
+    required String position,
+    required String targetJobRequirements,
+    required List<String> weakTopics,
+    required int missedUtcDays,
+    required int questionCount,
+  }) async {
+    if (!isRemoteConfigured) return null;
+    try {
+      final res = await _client
+          .post(
+            Uri.parse('$_baseUrl/api/daily-quest/generate'),
+            headers: const {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'userId': userId,
+              'jobApplicationId': jobApplicationId,
+              'track': track.name,
+              'companyName': companyName,
+              'position': position,
+              'targetJobRequirements': targetJobRequirements,
+              'weakTopics': weakTopics,
+              'missedUtcDays': missedUtcDays,
+              'questionCount': questionCount,
+            }),
+          )
+          .timeout(const Duration(seconds: 20));
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        final raw = (data['questions'] as List<dynamic>? ?? const []);
+        final questions = raw.map((e) {
+          final m = e as Map<String, dynamic>;
+          return AssessmentQuestion(
+            id: (m['id'] as String?) ?? 'dq_q',
+            topic: (m['topic'] as String?) ?? 'Penguatan Kompetensi',
+            type: QuestionType.essay,
+            difficulty: _parseDifficulty(m['difficulty'] as String?),
+            prompt: (m['prompt'] as String?) ?? '',
+            hint: (m['hint'] as String?) ?? '',
+            expectedKeywords: const <String>[],
+          );
+        }).toList(growable: false);
+        if (questions.isNotEmpty) return questions;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// Menghasilkan materi Review H-1 personal KHUSUS untuk satu lowongan.
+  Future<PersonalizedReviewH1Data?> generateReviewH1({
+    required String userId,
+    required String jobApplicationId,
+    required String companyName,
+    required String position,
+    required String targetJobRequirements,
+    required List<Map<String, dynamic>> wrongItems,
+    String? interviewTranscript,
+  }) async {
+    if (!isRemoteConfigured) return null;
+    try {
+      final res = await _client
+          .post(
+            Uri.parse('$_baseUrl/api/review-h1/generate'),
+            headers: const {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'userId': userId,
+              'jobApplicationId': jobApplicationId,
+              'companyName': companyName,
+              'position': position,
+              'targetJobRequirements': targetJobRequirements,
+              'wrongItems': wrongItems,
+              'interviewTranscript': interviewTranscript ?? '',
+            }),
+          )
+          .timeout(const Duration(seconds: 20));
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        final rawItems = (data['items'] as List<dynamic>? ?? const []);
+        final items = rawItems
+            .whereType<Map<String, dynamic>>()
+            .map((m) => m.map((k, v) => MapEntry(k, v?.toString() ?? '')))
+            .toList(growable: false);
+        final tips = (data['finalTips'] as List<dynamic>? ?? const [])
+            .map((e) => e.toString())
+            .toList(growable: false);
+        return PersonalizedReviewH1Data(items: items, finalTips: tips);
+      }
+    } catch (_) {}
+    return null;
   }
 
   Future<AssessmentResult> gradeSession({
@@ -400,6 +663,7 @@ class AiAssessmentRepository {
           }
 
           return AssessmentResult(
+            sessionId: session.sessionId,
             level: level,
             score: score,
             actualScore: breakdown?.actualFinalScore ?? actualScore,
@@ -427,6 +691,7 @@ class AiAssessmentRepository {
     // Simpan jawaban secara aman dan tandai Pending Grading agar bisa retry.
     if (isFinalCompetencyExam) {
       return AssessmentResult(
+        sessionId: session.sessionId,
         level: level,
         score: 0,
         actualScore: 0.0,

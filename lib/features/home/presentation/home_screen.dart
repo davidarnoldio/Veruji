@@ -3,7 +3,6 @@ import 'package:langkah_karier/app/state/app_state.dart';
 import 'package:langkah_karier/app/state/proposal_models.dart';
 import 'package:langkah_karier/app/theme/app_colors.dart';
 import 'package:langkah_karier/app/theme/app_typography.dart';
-import 'package:langkah_karier/core/utils/duration_formatter.dart';
 import 'package:langkah_karier/core/widgets/editorial_stagger.dart';
 import 'package:langkah_karier/core/widgets/veruji_logo_mark.dart';
 import 'package:langkah_karier/core/widgets/veruji_stitch_widgets.dart';
@@ -167,74 +166,100 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
                       const SizedBox(height: 28),
 
-                      // 3. Next Relevant Activity: Daily Quest (Asymmetric Left Accent)
-                      Container(
-                        padding: const EdgeInsets.only(left: 16),
-                        decoration: const BoxDecoration(
-                          border: Border(
-                            left: BorderSide(
-                              color: AppColors.primary,
-                              width: 2.5,
-                            ),
-                          ),
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              children: [
-                                Text(
-                                  'Aktivitas Berikutnya',
-                                  style: Theme.of(context)
-                                      .textTheme
-                                      .labelMedium
-                                      ?.copyWith(
-                                        color: AppColors.primaryInk,
-                                        fontWeight: FontWeight.w500,
-                                      ),
+                      // 3. Next Relevant Activity: Daily Quest (menggunakan UtcDailyQuestEngine per lowongan)
+                      Builder(
+                        builder: (context) {
+                          final dqEligibleApps =
+                              widget.appState.dailyQuestEligibleApplications();
+                          final activeDqApp = dqEligibleApps.length == 1
+                              ? dqEligibleApps.first
+                              : null;
+                          final activeDqStatus = activeDqApp != null
+                              ? widget.appState.dailyQuestAvailabilityFor(
+                                  applicationId: activeDqApp.id,
+                                )
+                              : null;
+                          final hasAnyDqUnlocked = dqEligibleApps.isNotEmpty;
+                          final isAllDoneToday = hasAnyDqUnlocked &&
+                              dqEligibleApps.every(
+                                (app) => widget.appState
+                                    .dailyQuestAvailabilityFor(
+                                      applicationId: app.id,
+                                    )
+                                    .isCompletedToday,
+                              );
+
+                          return Container(
+                            padding: const EdgeInsets.only(left: 16),
+                            decoration: const BoxDecoration(
+                              border: Border(
+                                left: BorderSide(
+                                  color: AppColors.primary,
+                                  width: 2.5,
                                 ),
-                                const Spacer(),
+                              ),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Text(
+                                      'Aktivitas Berikutnya',
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .labelMedium
+                                          ?.copyWith(
+                                            color: AppColors.primaryInk,
+                                            fontWeight: FontWeight.w500,
+                                          ),
+                                    ),
+                                    const Spacer(),
+                                    Text(
+                                      !hasAnyDqUnlocked
+                                          ? 'Terkunci'
+                                          : (isAllDoneToday
+                                              ? 'Selesai hari ini'
+                                              : '${activeDqStatus?.recommendedQuestionCount ?? 4} soal siap'),
+                                      style:
+                                          Theme.of(context).textTheme.labelSmall,
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 6),
                                 Text(
-                                  '${widget.appState.dailyQuestCompleted ? 1 : 0} dari 4 selesai',
-                                  style: Theme.of(context).textTheme.labelSmall,
+                                  'Daily Quest Hari Ini',
+                                  style: Theme.of(context).textTheme.titleLarge,
+                                ),
+                                const SizedBox(height: 4),
+                                Text(
+                                  !hasAnyDqUnlocked
+                                      ? 'Selesaikan Tes Kompeten (nilai >= 90) dan Wawancara terlebih dahulu. Daily Quest terbuka saat pergantian hari pukul 00.00 UTC (07.00 WIB).'
+                                      : (isAllDoneToday
+                                          ? 'Daily Quest hari ini selesai. Reset berikutnya pukul 00.00 UTC (07.00 WIB).'
+                                          : 'Latihan personal tanpa batas waktu · Reset setiap 00.00 UTC'),
+                                  style: Theme.of(context).textTheme.bodySmall,
+                                ),
+                                const SizedBox(height: 12),
+                                OutlinedButton(
+                                  onPressed: (!hasAnyDqUnlocked || isAllDoneToday)
+                                      ? null
+                                      : () => _openDailyQuestFromHome(
+                                            context,
+                                            dqEligibleApps,
+                                          ),
+                                  child: Text(
+                                    !hasAnyDqUnlocked
+                                        ? 'Daily Quest Terkunci'
+                                        : (isAllDoneToday
+                                            ? 'Daily Quest Selesai'
+                                            : 'Kerjakan Daily Quest'),
+                                  ),
                                 ),
                               ],
                             ),
-                            const SizedBox(height: 6),
-                            Text(
-                              'Daily Quest Hari Ini',
-                              style: Theme.of(context).textTheme.titleLarge,
-                            ),
-                            const SizedBox(height: 4),
-                            Text(
-                              widget.appState.dailyQuestCompleted &&
-                                      widget.appState.lastDailyQuestDuration !=
-                                          null
-                                  ? 'Selesai · Waktu tercatat ${formatStopwatch(widget.appState.lastDailyQuestDuration!)}'
-                                  : 'Latihan santai tanpa hitung mundur · Waktu pengerjaan dicatat',
-                              style: Theme.of(context).textTheme.bodySmall,
-                            ),
-                            const SizedBox(height: 12),
-                            OutlinedButton(
-                              onPressed: widget.appState.dailyQuestCompleted
-                                  ? null
-                                  : () {
-                                      Navigator.of(context).push(
-                                        MaterialPageRoute<void>(
-                                          builder: (_) => DailyQuestScreen(
-                                            appState: widget.appState,
-                                          ),
-                                        ),
-                                      );
-                                    },
-                              child: Text(
-                                widget.appState.dailyQuestCompleted
-                                    ? 'Daily Quest Selesai'
-                                    : 'Kerjakan Daily Quest',
-                              ),
-                            ),
-                          ],
-                        ),
+                          );
+                        },
                       ),
                       const SizedBox(height: 32),
 
@@ -285,23 +310,15 @@ class _HomeScreenState extends State<HomeScreen> {
                             const Divider(),
                             _LedgerRow(
                               eyebrow: 'Wawancara Verbal AI',
-                              title: 'Latihan Wawancara Berkamera',
-                              subtitle:
-                                  'Evaluasi isi jawaban, kelancaran, & kontak mata',
-                              onTap: () {
-                                Navigator.of(context).push(
-                                  MaterialPageRoute<void>(
-                                    builder: (_) => Scaffold(
-                                      appBar: AppBar(
-                                        title: const Text('Wawancara Verbal'),
-                                      ),
-                                      body: InterviewScreen(
-                                        appState: widget.appState,
-                                      ),
-                                    ),
-                                  ),
-                                );
-                              },
+                              title: widget.appState.interviewEligibleApplications
+                                      .isNotEmpty
+                                  ? 'Latihan Wawancara Berkamera'
+                                  : 'Wawancara Terkunci',
+                              subtitle: widget.appState
+                                      .interviewEligibleApplications.isNotEmpty
+                                  ? 'Evaluasi isi jawaban, kelancaran, & kontak mata'
+                                  : 'Selesaikan Tes Kompeten (nilai minimal 90) untuk membuka wawancara',
+                              onTap: () => _openInterviewFromHome(context),
                             ),
                           ],
                         ),
@@ -314,6 +331,111 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         );
       },
+    );
+  }
+
+  Future<void> _openInterviewFromHome(BuildContext context) async {
+    final eligible = widget.appState.interviewEligibleApplications;
+    if (eligible.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Selesaikan Tes Kompeten dengan nilai minimal 90 untuk membuka wawancara pada lowongan ini.',
+          ),
+        ),
+      );
+      return;
+    }
+
+    JobApplication? selected;
+    if (eligible.length == 1) {
+      selected = eligible.first;
+    } else {
+      selected = await showModalBottomSheet<JobApplication>(
+        context: context,
+        builder: (sheetCtx) => SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 20, 20, 24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Pilih Lowongan untuk Wawancara',
+                  style: Theme.of(context).textTheme.titleLarge,
+                ),
+                const SizedBox(height: 10),
+                for (final app in eligible)
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(app.position),
+                    subtitle: Text(app.companyName),
+                    onTap: () => Navigator.of(sheetCtx).pop(app),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    if (selected == null || !context.mounted) return;
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => Scaffold(
+          appBar: AppBar(title: const Text('Wawancara Verbal')),
+          body: InterviewScreen(
+            appState: widget.appState,
+            jobApplicationId: selected!.id,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openDailyQuestFromHome(
+    BuildContext context,
+    List<JobApplication> eligibleApps,
+  ) async {
+    JobApplication? selected;
+    if (eligibleApps.length == 1) {
+      selected = eligibleApps.first;
+    } else if (eligibleApps.length > 1) {
+      selected = await showModalBottomSheet<JobApplication>(
+        context: context,
+        builder: (sheetCtx) => SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 20, 20, 24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Pilih Lowongan untuk Daily Quest',
+                  style: Theme.of(context).textTheme.titleLarge,
+                ),
+                const SizedBox(height: 10),
+                for (final app in eligibleApps)
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(app.position),
+                    subtitle: Text(app.companyName),
+                    onTap: () => Navigator.of(sheetCtx).pop(app),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+    if (selected == null || !context.mounted) return;
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => DailyQuestScreen(
+          appState: widget.appState,
+          applicationId: selected!.id,
+        ),
+      ),
     );
   }
 

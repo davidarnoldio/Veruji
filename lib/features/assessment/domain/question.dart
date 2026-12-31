@@ -84,6 +84,7 @@ class AssessmentResult {
     required this.terminatedByViolation,
     required this.records,
     required this.nextRecommendedDifficulty,
+    this.sessionId,
     this.isFinalCompetencyExam = false,
     this.hardGroupPassed,
     this.actualScore,
@@ -102,6 +103,9 @@ class AssessmentResult {
   final bool passed;
   final bool terminatedByViolation;
   final List<QuestionAnswerRecord> records;
+
+  /// ID sesi resmi di backend untuk pemulihan & retry Pending Grading.
+  final String? sessionId;
 
   /// Tingkat kesulitan adaptif untuk level berikutnya berdasarkan jawaban & waktu.
   final QuestionDifficulty nextRecommendedDifficulty;

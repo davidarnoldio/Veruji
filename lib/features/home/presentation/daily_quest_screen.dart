@@ -5,9 +5,7 @@ import 'package:langkah_karier/app/state/app_state.dart';
 import 'package:langkah_karier/app/theme/app_colors.dart';
 import 'package:langkah_karier/app/theme/app_typography.dart';
 import 'package:langkah_karier/core/utils/duration_formatter.dart';
-import 'package:langkah_karier/features/assessment/data/question_mock_data.dart';
 import 'package:langkah_karier/features/assessment/domain/question.dart';
-import 'package:langkah_karier/features/level_map/domain/level_node.dart';
 
 /// Layar penuh Daily Quest (`daily_quest.png`) & Perkembangan (`perkembangan_daily_quest.png`).
 /// Tanpa batas waktu (timer), tetapi waktu pengerjaan tetap dicatat.
@@ -26,51 +24,92 @@ class DailyQuestScreen extends StatefulWidget {
 }
 
 class _DailyQuestScreenState extends State<DailyQuestScreen> {
-  late final List<AssessmentQuestion> _questions;
-  late final List<TextEditingController> _controllers;
+  List<AssessmentQuestion> _questions = const <AssessmentQuestion>[];
+  List<TextEditingController> _controllers = const <TextEditingController>[];
   int _currentIndex = 0;
   Duration _elapsed = Duration.zero;
   Timer? _timer;
   DateTime? _serverUtcNow;
+  bool _isLoading = true;
+  String? _lockedReason;
 
   @override
   void initState() {
     super.initState();
+    unawaited(_initDailyQuest());
+  }
+
+  Future<void> _initDailyQuest() async {
+    final serverUtc = await widget.appState.syncServerUtcTime();
+    if (!mounted) return;
+
+    final app = widget.appState.applicationById(widget.applicationId);
     final availability = widget.appState.dailyQuestAvailabilityFor(
-      applicationId: widget.applicationId,
+      applicationId: app?.id,
+      serverNowUtc: serverUtc,
     );
-    final baseQuestions = QuestionMockData.questionsFor(
-      track: widget.appState.selectedTrack ?? CareerTrack.frontend,
-      level: 4,
-      adaptiveDifficulty: QuestionDifficulty.easy,
+
+    if (app == null || !availability.isUnlocked) {
+      setState(() {
+        _isLoading = false;
+        _lockedReason = availability.reason;
+      });
+      return;
+    }
+
+    if (availability.isCompletedToday) {
+      setState(() {
+        _isLoading = false;
+        _lockedReason =
+            'Daily Quest untuk lowongan ${app.companyName} hari ini (${availability.todayUtcKey} UTC) sudah selesai.';
+      });
+      return;
+    }
+
+    final weakTopics = widget.appState.attemptHistory
+        .where((a) => a.jobApplicationId == app.id)
+        .expand((a) => a.wrongItems.map((w) => w.topic))
+        .toSet()
+        .toList();
+
+    final aiQuestions = await widget.appState.aiRepository.generateDailyQuest(
+      userId: widget.appState.userEmail.isNotEmpty
+          ? widget.appState.userEmail
+          : 'user',
+      jobApplicationId: app.id,
+      track: app.track,
+      companyName: app.companyName,
+      position: app.position,
+      targetJobRequirements: app.requirementsSummary,
+      weakTopics: weakTopics,
+      missedUtcDays: availability.missedUtcDays,
+      questionCount: availability.recommendedQuestionCount,
     );
-    final extraCount =
-        (availability.recommendedQuestionCount - baseQuestions.length)
-            .clamp(0, 4);
-    final extraQuestions = extraCount > 0
-        ? QuestionMockData.questionsFor(
-            track: widget.appState.selectedTrack ?? CareerTrack.frontend,
-            level: 5,
-            adaptiveDifficulty: QuestionDifficulty.medium,
-          ).take(extraCount).toList()
-        : const <AssessmentQuestion>[];
-    _questions = [...baseQuestions, ...extraQuestions];
-    _controllers = List.generate(
-      _questions.length,
-      (_) => TextEditingController(),
-    );
-    unawaited(_syncUtc());
+
+    if (!mounted) return;
+    if (aiQuestions == null || aiQuestions.isEmpty) {
+      setState(() {
+        _isLoading = false;
+        _lockedReason =
+            'Soal Daily Quest personal sedang belum dapat dimuat dari layanan AI. Silakan coba lagi beberapa saat.';
+      });
+      return;
+    }
+
+    setState(() {
+      _serverUtcNow = serverUtc;
+      _questions = aiQuestions;
+      _controllers = List.generate(
+        _questions.length,
+        (_) => TextEditingController(),
+      );
+      _isLoading = false;
+    });
+
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
       setState(() => _elapsed += const Duration(seconds: 1));
     });
-  }
-
-  Future<void> _syncUtc() async {
-    final utc = await widget.appState.syncServerUtcTime();
-    if (mounted) {
-      setState(() => _serverUtcNow = utc);
-    }
   }
 
   @override
@@ -82,14 +121,16 @@ class _DailyQuestScreenState extends State<DailyQuestScreen> {
     super.dispose();
   }
 
-  void _finishQuest() {
+  Future<void> _finishQuest() async {
     _timer?.cancel();
     final answeredCount =
         _controllers.where((c) => c.text.trim().isNotEmpty).length;
+    final completionUtc = await widget.appState.syncServerUtcTime();
+    if (!mounted) return;
     widget.appState.completeDailyQuest(
       _elapsed,
       applicationId: widget.applicationId,
-      serverNowUtc: _serverUtcNow ?? widget.appState.effectiveServerUtcNow,
+      serverNowUtc: _serverUtcNow ?? completionUtc,
     );
 
     Navigator.of(context).pushReplacement(
@@ -105,6 +146,49 @@ class _DailyQuestScreenState extends State<DailyQuestScreen> {
 
   @override
   Widget build(BuildContext context) {
+    if (_isLoading) {
+      return Scaffold(
+        backgroundColor: AppColors.background,
+        appBar: AppBar(centerTitle: true, title: const Text('Daily Quest')),
+        body: const Center(child: CircularProgressIndicator()),
+      );
+    }
+
+    if (_lockedReason != null || _questions.isEmpty) {
+      return Scaffold(
+        backgroundColor: AppColors.background,
+        appBar: AppBar(centerTitle: true, title: const Text('Daily Quest')),
+        body: SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Daily Quest Belum Tersedia',
+                  style: Theme.of(context).textTheme.headlineMedium,
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  _lockedReason ??
+                      'Selesaikan Tes Kompeten dan Wawancara terlebih dahulu.',
+                  style: Theme.of(context).textTheme.bodyMedium,
+                ),
+                const SizedBox(height: 20),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    child: const Text('Kembali'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
     final question = _questions[_currentIndex];
     final answered = _controllers[_currentIndex].text.trim().isNotEmpty;
 

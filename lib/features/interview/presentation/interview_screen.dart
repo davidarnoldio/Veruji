@@ -106,16 +106,24 @@ class _InterviewScreenState extends State<InterviewScreen> {
     return parts.join(' ').trim();
   }
 
+  bool _isEligible = false;
+
   @override
   void initState() {
     super.initState();
-    _prepareRandomizedQuestions();
+    _isEligible = widget.appState.isInterviewUnlockedForApplication(
+      widget.jobApplicationId,
+    );
     _proctoringController = CbtFaceProctoringController(
       enableViolationTrigger: true,
       registeredProfile: widget.appState.registeredFaceProfile,
       onViolationTriggered: _handleGazeOrIdentityViolation,
       onCameraObstructedTriggered: _handleCameraObstructed,
     );
+    if (!_isEligible) {
+      return;
+    }
+    _prepareOrderedCategoryQuestions();
     _proctoringController.addListener(_onCameraTelemetry);
     _proctoringController.initialize();
     if (!kIsWeb) {
@@ -125,31 +133,46 @@ class _InterviewScreenState extends State<InterviewScreen> {
     }
   }
 
-  void _prepareRandomizedQuestions() {
+  /// Menjamin urutan 5 kategori wawancara sesuai spesifikasi:
+  /// Q1 Self Introduction (2m), Q2 Behavioral (3m), Q3 Technical (5m),
+  /// Q4 Problem Solving dari kelemahan Tes Kompeten (5m), Q5 Adaptive Follow-up (5m).
+  void _prepareOrderedCategoryQuestions() {
     final track = widget.appState.selectedTrack ?? CareerTrack.frontend;
     final targetApp =
-        widget.appState.applicationById(widget.jobApplicationId) ??
-            (widget.appState.applications.isNotEmpty
-                ? widget.appState.applications.first
-                : null);
-    _questions = widget.appState.aiRepository
-        .generateRandomizedInterviewQuestions(
-      track: track,
-      targetJobRequirements: targetApp?.requirementsSummary,
-      targetCompany: targetApp?.companyName,
-      targetPosition: targetApp?.position,
-      count: _totalQuestions,
-    );
-    if (_questions.isNotEmpty) {
-      final roleLabel = targetApp?.position.isNotEmpty == true
-          ? targetApp!.position
-          : track.fullName;
-      final companyLabel = targetApp?.companyName.isNotEmpty == true
-          ? ' di ${targetApp!.companyName}'
-          : '';
-      _questions[0] =
-          'Perkenalkan diri Anda, latar belakang, pengalaman relevan, dan motivasi Anda melamar posisi $roleLabel$companyLabel.';
-    }
+        widget.appState.applicationById(widget.jobApplicationId);
+    final roleLabel = targetApp?.position.isNotEmpty == true
+        ? targetApp!.position
+        : track.fullName;
+    final companyLabel = targetApp?.companyName.isNotEmpty == true
+        ? ' di ${targetApp!.companyName}'
+        : '';
+    final reqSummary = targetApp?.requirementsSummary.trim() ?? '';
+    final weakTopics = widget.appState.attemptHistory
+        .where((a) => a.jobApplicationId == widget.jobApplicationId)
+        .expand((a) => a.wrongItems.map((w) => w.topic))
+        .toSet()
+        .toList();
+
+    final q1SelfIntro =
+        'Perkenalkan diri Anda, latar belakang, pengalaman relevan, dan motivasi Anda melamar posisi $roleLabel$companyLabel.';
+    final q2Behavioral =
+        'Ceritakan pengalaman nyata saat Anda menghadapi konflik atau tenggat ketat dalam tim. Bagaimana Anda mengambil keputusan dan menjaga tanggung jawab hingga tuntas?';
+    final q3Technical = reqSummary.isNotEmpty
+        ? 'Untuk posisi $roleLabel$companyLabel dengan persyaratan "$reqSummary", jelaskan arsitektur atau implementasi teknis yang paling Anda kuasai beserta trade-off-nya.'
+        : 'Jelaskan konsep teknis paling penting pada bidang ${track.fullName} yang Anda terapkan dalam proyek nyata beserta alasan pemilihannya.';
+    final q4ProblemSolving = weakTopics.isNotEmpty
+        ? 'Berdasarkan hasil Tes Kompeten sebelumnya pada topik ${weakTopics.take(2).join(" & ")}, uraikan langkah sistematis Anda menyelesaikan studi kasus produksi nyata yang melibatkan topik tersebut.'
+        : 'Bayangkan fitur utama untuk posisi $roleLabel$companyLabel mengalami penurunan performa drastis di produksi. Bagaimana langkah analisis dan penyelesaian masalah Anda dari awal hingga tuntas?';
+    const q5FollowUpPlaceholder =
+        'Pertanyaan lanjutan adaptif akan disusun otomatis berdasarkan jawaban Anda pada sesi sebelumnya.';
+
+    _questions = <String>[
+      q1SelfIntro,
+      q2Behavioral,
+      q3Technical,
+      q4ProblemSolving,
+      q5FollowUpPlaceholder,
+    ];
     _currentIndex = 0;
     _completedAnswers.clear();
     _answerElapsed = Duration.zero;
@@ -619,6 +642,36 @@ class _InterviewScreenState extends State<InterviewScreen> {
     return ListenableBuilder(
       listenable: Listenable.merge([widget.appState, _proctoringController]),
       builder: (context, _) {
+        if (!_isEligible) {
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Tes Wawancara Terkunci',
+                    style: Theme.of(context).textTheme.headlineMedium,
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    'Selesaikan Tes Kompeten dengan nilai minimal 90 untuk membuka wawancara pada lowongan ini.',
+                    style: Theme.of(context).textTheme.bodyMedium,
+                  ),
+                  const SizedBox(height: 20),
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton(
+                      onPressed: () => Navigator.of(context).maybePop(),
+                      child: const Text('Kembali'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        }
+
         final track = widget.appState.selectedTrack;
         if (track == null) {
           return SafeArea(
@@ -632,7 +685,7 @@ class _InterviewScreenState extends State<InterviewScreen> {
           );
         }
 
-        if (_questions.isEmpty) _prepareRandomizedQuestions();
+        if (_questions.isEmpty) _prepareOrderedCategoryQuestions();
         final currentQuestion = _questions[_currentIndex];
         final latest = widget.appState.latestInterview;
         final telemetry = _proctoringController.telemetry;
@@ -953,7 +1006,7 @@ class _InterviewScreenState extends State<InterviewScreen> {
                     ),
                     TextButton(
                       onPressed: () {
-                        setState(_prepareRandomizedQuestions);
+                        setState(_prepareOrderedCategoryQuestions);
                       },
                       child: const Text('Acak Sesi Baru'),
                     ),
