@@ -1,3 +1,5 @@
+import 'package:langkah_karier/features/assessment/domain/competency_scoring.dart';
+
 enum QuestionType {
   essay(label: 'Esai'),
   syntaxCompletion(label: 'Lengkapi sintaks');
@@ -82,6 +84,17 @@ class AssessmentResult {
     required this.terminatedByViolation,
     required this.records,
     required this.nextRecommendedDifficulty,
+    this.isFinalCompetencyExam = false,
+    this.hardGroupPassed,
+    this.actualScore,
+    this.scoreBreakdown,
+    this.pendingGrading = false,
+    this.pendingMessage,
+    this.jobApplicationId,
+    this.companyName,
+    this.position,
+    this.requirementsSnapshot,
+    this.completedAtUtc,
   });
 
   final int level;
@@ -92,6 +105,38 @@ class AssessmentResult {
 
   /// Tingkat kesulitan adaptif untuk level berikutnya berdasarkan jawaban & waktu.
   final QuestionDifficulty nextRecommendedDifficulty;
+
+  /// True jika ini adalah Tes Kompeten (8 soal · 90 menit, 2-4-2).
+  final bool isFinalCompetencyExam;
+
+  /// Legacy compatibility flag (kelompok soal Sulit).
+  final bool? hardGroupPassed;
+
+  /// Nilai aktual presisi desimal (mis. 91.875) sebelum pembulatan tampilan.
+  final double? actualScore;
+
+  /// Rincian nilai dasar + bonus kecepatan per kelompok (khusus Tes Kompeten).
+  final CompetencyScoreBreakdown? scoreBreakdown;
+
+  /// True bila AI grading gagal sehingga jawaban disimpan aman untuk dinilai ulang.
+  final bool pendingGrading;
+
+  /// Pesan status bila [pendingGrading] aktif.
+  final String? pendingMessage;
+
+  /// ID lowongan terkait untuk mengisolasi progres Tes Kompeten per perusahaan.
+  final String? jobApplicationId;
+  final String? companyName;
+  final String? position;
+  final String? requirementsSnapshot;
+  final DateTime? completedAtUtc;
+
+  double get effectiveScore =>
+      scoreBreakdown?.actualFinalScore ?? actualScore ?? score.toDouble();
+
+  String get formattedScore => isFinalCompetencyExam
+      ? effectiveScore.toStringAsFixed(2)
+      : '$score';
 
   /// Topik yang salah atau lambat akan dilatih lagi dengan soal baru.
   List<String> get retrainTopics {

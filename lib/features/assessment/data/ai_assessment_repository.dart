@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:langkah_karier/app/state/proposal_models.dart';
 import 'package:langkah_karier/features/assessment/data/question_mock_data.dart';
+import 'package:langkah_karier/features/assessment/domain/competency_scoring.dart';
 import 'package:langkah_karier/features/assessment/domain/question.dart';
 import 'package:langkah_karier/features/level_map/domain/level_node.dart';
 
@@ -79,6 +80,85 @@ class AiAssessmentRepository {
 
   bool get isRemoteConfigured => _baseUrl.isNotEmpty;
 
+  /// Mengambil timestamp UTC resmi dari backend (acuan Daily Quest UTC).
+  Future<DateTime?> fetchServerUtcTime() async {
+    if (!isRemoteConfigured) return null;
+    try {
+      final response = await _client
+          .get(Uri.parse('$_baseUrl/api/time/utc'))
+          .timeout(const Duration(seconds: 6));
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body) as Map<String, dynamic>;
+        final iso = data['utcIso'] as String?;
+        if (iso != null) {
+          return DateTime.tryParse(iso)?.toUtc();
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// Menganalisis kriteria lowongan pekerjaan manual via Gemini AI backend.
+  Future<JobRequirementAnalysis?> analyzeJobRequirements({
+    required String companyName,
+    required String position,
+    required CareerTrack track,
+    required String requirementsText,
+  }) async {
+    if (!isRemoteConfigured || requirementsText.trim().isEmpty) return null;
+    try {
+      final response = await _client
+          .post(
+            Uri.parse('$_baseUrl/api/jobs/analyze'),
+            headers: const {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'companyName': companyName,
+              'position': position,
+              'track': track.name,
+              'requirementsText': requirementsText,
+            }),
+          )
+          .timeout(const Duration(seconds: 20));
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body) as Map<String, dynamic>;
+        return JobRequirementAnalysis.fromJson(data);
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// Membuat Pertanyaan 5 (Adaptive Follow-Up) secara dinamis dari jawaban 1-4.
+  Future<String?> generateAdaptiveFollowUpQuestion({
+    required CareerTrack track,
+    required List<Map<String, dynamic>> previousAnswers,
+    String? companyName,
+    String? position,
+    String? targetJobRequirements,
+  }) async {
+    if (!isRemoteConfigured || previousAnswers.isEmpty) return null;
+    try {
+      final response = await _client
+          .post(
+            Uri.parse('$_baseUrl/api/interview/followup'),
+            headers: const {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'track': track.fullName,
+              'companyName': companyName ?? '',
+              'position': position ?? '',
+              'targetJobRequirements': targetJobRequirements ?? '',
+              'previousAnswers': previousAnswers,
+            }),
+          )
+          .timeout(const Duration(seconds: 15));
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body) as Map<String, dynamic>;
+        final q = (data['question'] as String?)?.trim();
+        if (q != null && q.isNotEmpty) return q;
+      }
+    } catch (_) {}
+    return null;
+  }
+
   Future<GeneratedAssessmentSession> generateSession({
     required CareerTrack track,
     required int level,
@@ -144,13 +224,16 @@ class AiAssessmentRepository {
       }
     }
 
-    final fallback = List<AssessmentQuestion>.from(
-      QuestionMockData.questionsFor(
-        track: track,
-        level: level,
-        adaptiveDifficulty: adaptiveDifficulty,
-      ),
-    )..shuffle(Random());
+    final fallback = mode == 'tes_kompeten_akhir'
+        ? QuestionMockData.finalCompetencyQuestionsFor(
+            track: track,
+            jobRequirements: targetJobRequirements ?? '',
+          )
+        : QuestionMockData.questionsFor(
+            track: track,
+            level: level,
+            adaptiveDifficulty: adaptiveDifficulty,
+          );
     _rememberPrompts(fallback);
     return GeneratedAssessmentSession(
       questions: fallback,
@@ -162,7 +245,46 @@ class AiAssessmentRepository {
     required GeneratedAssessmentSession session,
     required List<QuestionAnswerRecord> records,
     required int level,
+    bool isFinalCompetencyExam = false,
+    Map<QuestionDifficulty, int>? groupElapsedMs,
+    bool disqualified = false,
+    String? jobApplicationId,
+    String? companyName,
+    String? position,
+    String? requirementsSnapshot,
   }) async {
+    final easyMs = groupElapsedMs?[QuestionDifficulty.easy] ?? 0;
+    final mediumMs = groupElapsedMs?[QuestionDifficulty.medium] ?? 0;
+    final hardMs = groupElapsedMs?[QuestionDifficulty.hard] ?? 0;
+
+    if (disqualified && isFinalCompetencyExam) {
+      final breakdown = CompetencyScoreCalculator.calculate(
+        easyCorrectCount: 0,
+        easyElapsedMs: easyMs,
+        mediumCorrectCount: 0,
+        mediumElapsedMs: mediumMs,
+        hardCorrectCount: 0,
+        hardElapsedMs: hardMs,
+        disqualified: true,
+      );
+      return AssessmentResult(
+        level: level,
+        score: 0,
+        actualScore: 0.0,
+        passed: false,
+        terminatedByViolation: true,
+        records: records,
+        nextRecommendedDifficulty: QuestionDifficulty.medium,
+        isFinalCompetencyExam: true,
+        scoreBreakdown: breakdown,
+        jobApplicationId: jobApplicationId,
+        companyName: companyName,
+        position: position,
+        requirementsSnapshot: requirementsSnapshot,
+        completedAtUtc: DateTime.now().toUtc(),
+      );
+    }
+
     if (session.isFromAiBackend &&
         session.sessionId != null &&
         isRemoteConfigured) {
@@ -174,6 +296,12 @@ class AiAssessmentRepository {
               headers: const {'Content-Type': 'application/json'},
               body: jsonEncode({
                 'sessionId': session.sessionId,
+                'disqualified': disqualified,
+                'groupElapsedMs': {
+                  'easy': easyMs,
+                  'medium': mediumMs,
+                  'hard': hardMs,
+                },
                 'answers': records
                     .map(
                       (r) => {
@@ -186,12 +314,19 @@ class AiAssessmentRepository {
                     .toList(),
               }),
             )
-            .timeout(const Duration(seconds: 20));
+            .timeout(const Duration(seconds: 25));
 
         if (response.statusCode == 200) {
           final data = jsonDecode(response.body) as Map<String, dynamic>;
-          final score = (data['score'] as num?)?.round() ?? 0;
-          final passed = data['passed'] as bool? ?? (score >= LevelNode.passingScore);
+          final actualScore =
+              (data['actualScore'] as num?)?.toDouble() ??
+                  (data['score'] as num?)?.toDouble() ??
+                  0.0;
+          final score = actualScore.round();
+          final passed = data['passed'] as bool? ??
+              (isFinalCompetencyExam
+                  ? actualScore >= CompetencyExamConfig.passingScore
+                  : score >= LevelNode.passingScore);
           final nextDiff = _parseDifficulty(
             data['nextRecommendedDifficulty'] as String?,
           );
@@ -223,20 +358,95 @@ class AiAssessmentRepository {
             );
           }).toList(growable: false);
 
+          final serverFinalExam =
+              data['isFinalCompetencyExam'] as bool? ?? isFinalCompetencyExam;
+          final serverHardPassed = data['hardGroupPassed'] as bool?;
+          final completedAtUtc = data['completedAtUtc'] is String
+              ? DateTime.tryParse(data['completedAtUtc'] as String)?.toUtc()
+              : DateTime.now().toUtc();
+
+          CompetencyScoreBreakdown? breakdown;
+          if (serverFinalExam) {
+            final easyCorrect = updatedRecords
+                .where(
+                  (r) =>
+                      r.question.difficulty == QuestionDifficulty.easy &&
+                      r.isCorrect,
+                )
+                .length;
+            final medCorrect = updatedRecords
+                .where(
+                  (r) =>
+                      r.question.difficulty == QuestionDifficulty.medium &&
+                      r.isCorrect,
+                )
+                .length;
+            final hardCorrect = updatedRecords
+                .where(
+                  (r) =>
+                      r.question.difficulty == QuestionDifficulty.hard &&
+                      r.isCorrect,
+                )
+                .length;
+            breakdown = CompetencyScoreCalculator.calculate(
+              easyCorrectCount: easyCorrect,
+              easyElapsedMs: easyMs,
+              mediumCorrectCount: medCorrect,
+              mediumElapsedMs: mediumMs,
+              hardCorrectCount: hardCorrect,
+              hardElapsedMs: hardMs,
+              disqualified: disqualified,
+            );
+          }
+
           return AssessmentResult(
             level: level,
             score: score,
-            passed: passed,
-            terminatedByViolation: false,
+            actualScore: breakdown?.actualFinalScore ?? actualScore,
+            passed: breakdown?.passed ?? passed,
+            terminatedByViolation: disqualified,
             records: updatedRecords,
             nextRecommendedDifficulty: nextDiff,
+            isFinalCompetencyExam: serverFinalExam,
+            hardGroupPassed: serverHardPassed,
+            scoreBreakdown: breakdown,
+            jobApplicationId: jobApplicationId,
+            companyName: companyName,
+            position: position,
+            requirementsSnapshot: requirementsSnapshot,
+            completedAtUtc: completedAtUtc,
           );
         }
       } catch (_) {
-        // Lanjut ke penilaian lokal bila server tidak terjangkau.
+        // Ditangani aman di bawah.
       }
     }
 
+    // ATURAN PENANGANAN KEGAGALAN AI:
+    // Untuk Tes Kompeten resmi, JANGAN pernah menghasilkan nilai buatan!
+    // Simpan jawaban secara aman dan tandai Pending Grading agar bisa retry.
+    if (isFinalCompetencyExam) {
+      return AssessmentResult(
+        level: level,
+        score: 0,
+        actualScore: 0.0,
+        passed: false,
+        terminatedByViolation: false,
+        records: records,
+        nextRecommendedDifficulty: QuestionDifficulty.medium,
+        isFinalCompetencyExam: true,
+        pendingGrading: true,
+        pendingMessage:
+            'Jawaban kamu sudah tersimpan. Proses penilaian akan dilanjutkan setelah layanan tersedia kembali.',
+        jobApplicationId: jobApplicationId,
+        companyName: companyName,
+        position: position,
+        requirementsSnapshot: requirementsSnapshot,
+        completedAtUtc: DateTime.now().toUtc(),
+      );
+    }
+
+    // Mode latihan lokal Tes Belajar (saat offline).
     final correctCount = records.where((r) => r.isCorrect).length;
     final score =
         records.isEmpty ? 0 : ((correctCount / records.length) * 100).round();
@@ -249,10 +459,12 @@ class AiAssessmentRepository {
     return AssessmentResult(
       level: level,
       score: score,
+      actualScore: score.toDouble(),
       passed: score >= LevelNode.passingScore,
       terminatedByViolation: false,
       records: records,
       nextRecommendedDifficulty: nextDifficulty,
+      isFinalCompetencyExam: false,
     );
   }
 
@@ -260,7 +472,9 @@ class AiAssessmentRepository {
     required CareerTrack track,
     required String question,
     required String transcript,
-    int cameraFocusPercent = 90,
+    int? cameraFocusPercent,
+    int totalDurationSeconds = 0,
+    String? jobApplicationId,
   }) async {
     if (isRemoteConfigured) {
       try {
@@ -274,40 +488,66 @@ class AiAssessmentRepository {
                 'question': question,
                 'transcript': transcript,
                 'cameraFocusPercent': cameraFocusPercent,
+                'totalDurationSeconds': totalDurationSeconds,
               }),
             )
-            .timeout(const Duration(seconds: 15));
+            .timeout(const Duration(seconds: 20));
 
         if (response.statusCode == 200) {
           final data = jsonDecode(response.body) as Map<String, dynamic>;
+          final hasCamera =
+              data['cameraFocusMeasured'] as bool? ??
+                  (cameraFocusPercent != null);
           return InterviewEvaluation(
             question: question,
             transcript: transcript,
-            contentScore: (data['contentScore'] as num?)?.round() ?? 80,
-            fluencyScore: (data['fluencyScore'] as num?)?.round() ?? 80,
-            confidenceScore: (data['confidenceScore'] as num?)?.round() ?? 80,
-            cameraFocusScore:
-                (data['cameraFocusScore'] as num?)?.round() ?? cameraFocusPercent,
+            contentScore: (data['contentScore'] as num?)?.round() ?? 0,
+            fluencyScore: (data['fluencyScore'] as num?)?.round() ?? 0,
+            confidenceScore: (data['confidenceScore'] as num?)?.round() ?? 0,
+            cameraFocusScore: hasCamera
+                ? ((data['cameraFocusScore'] as num?)?.round() ??
+                    cameraFocusPercent ??
+                    0)
+                : 0,
             feedback: data['feedback'] as String? ??
                 'Jawaban sudah dievaluasi oleh AI Veruji.',
+            strengths: (data['strengths'] as List?)
+                    ?.map((e) => e.toString())
+                    .toList() ??
+                const <String>[],
+            weaknesses: (data['weaknesses'] as List?)
+                    ?.map((e) => e.toString())
+                    .toList() ??
+                const <String>[],
+            betterAnswerExample: data['betterAnswerExample'] as String?,
+            practiceRecommendation: data['practiceRecommendation'] as String?,
+            cameraFocusMeasured: hasCamera,
+            isMeasurementIncomplete: false,
+            jobApplicationId: jobApplicationId,
+            completedAtUtc: data['completedAtUtc'] is String
+                ? DateTime.tryParse(data['completedAtUtc'] as String)?.toUtc()
+                : DateTime.now().toUtc(),
           );
         }
       } catch (_) {
-        // Fallback lokal bila backend tidak aktif.
+        // Ditangani jujur di bawah tanpa nilai palsu.
       }
     }
 
-    final wordCount = transcript.split(RegExp(r'\s+')).length;
+    // JANGAN menghasilkan nilai buatan/hardcoded (mis. confidence 84) saat layanan AI gagal.
     return InterviewEvaluation(
       question: question,
       transcript: transcript,
-      contentScore: (wordCount >= 20 ? 89 : 76).clamp(60, 95),
-      fluencyScore: (wordCount >= 16 ? 86 : 78).clamp(60, 95),
-      confidenceScore: 84,
-      cameraFocusScore: cameraFocusPercent,
-      feedback: wordCount >= 20
-          ? 'Jawaban terstruktur dengan baik dan langsung menjawab inti pertanyaan. Pertahankan kontak mata ke kamera.'
-          : 'Jawaban cukup singkat. Tambahkan contoh konkret agar penilaian isi jawaban lebih kuat.',
+      contentScore: 0,
+      fluencyScore: 0,
+      confidenceScore: 0,
+      cameraFocusScore: cameraFocusPercent ?? 0,
+      cameraFocusMeasured: cameraFocusPercent != null,
+      isMeasurementIncomplete: true,
+      jobApplicationId: jobApplicationId,
+      completedAtUtc: DateTime.now().toUtc(),
+      feedback:
+          'Transkrip jawaban kamu sudah tersimpan, namun layanan evaluasi AI sedang tidak tersedia. Indikator skor belum tersedia hingga penilaian ulang dilakukan.',
     );
   }
 

@@ -22,6 +22,7 @@ rules_version = '2';
 //   - uploadedCvName: string | null (0..255 chars)
 //   - adaptiveDifficulty: string ('easy' | 'medium' | 'hard')
 //   - bestScores: map (max 20 entries, level -> score)
+//   - trackProgress: map (optional, max 10 entries, per-track independent progress)
 //   - retrainTopics: list (max 100 items)
 //   - reportedQuestionIds: list (max 500 items)
 //   - appealedLevels: list (max 50 items)
@@ -42,6 +43,17 @@ rules_version = '2';
 //   - requirementsSummary: string (required, 0..2000 chars)
 //   - appliedAtLabel: string (optional, 0..100 chars)
 //   - isFromAiRecommendation: bool (optional)
+//   - interviewDate: timestamp | ISO-8601 string | null (optional)
+//   - jobAnalysis: map | null (optional, max 15 keys)
+//   - competencyPassed: bool (optional)
+//   - latestCompetencyScore: number | null (optional, 0..100)
+//   - competencyCompletedAtUtc: timestamp | ISO-8601 string | null (optional)
+//   - interviewCompleted: bool (optional)
+//   - interviewCompletedAtUtc: timestamp | ISO-8601 string | null (optional)
+//   - firstDailyQuestAvailableAtUtc: timestamp | ISO-8601 string | null (optional)
+//   - dailyQuestCompletedDatesUtc: list (optional, max 400 items)
+//   - lastDailyQuestDurationSec: int | null (optional, 0..86400)
+//   - skippedH1Review: bool (optional)
 //   - createdAt: timestamp | ISO-8601 string (optional on legacy, immutable once set)
 //   - updatedAt: timestamp | ISO-8601 string (optional)
 //
@@ -253,6 +265,7 @@ service cloud.firestore {
           'uploadedCvName',
           'adaptiveDifficulty',
           'bestScores',
+          'trackProgress',
           'retrainTopics',
           'reportedQuestionIds',
           'appealedLevels',
@@ -277,6 +290,7 @@ service cloud.firestore {
           (data.uploadedCvName is string && data.uploadedCvName.size() <= 255)) &&
         (!('adaptiveDifficulty' in data) || isValidDifficulty(data.adaptiveDifficulty)) &&
         (!('bestScores' in data) || (data.bestScores is map && data.bestScores.size() <= 20)) &&
+        (!('trackProgress' in data) || (data.trackProgress is map && data.trackProgress.size() <= 10)) &&
         (!('retrainTopics' in data) || isValidList(data.retrainTopics, 100)) &&
         (!('reportedQuestionIds' in data) || isValidList(data.reportedQuestionIds, 500)) &&
         (!('appealedLevels' in data) || isValidList(data.appealedLevels, 50)) &&
@@ -307,6 +321,17 @@ service cloud.firestore {
           'requirementsSummary',
           'appliedAtLabel',
           'isFromAiRecommendation',
+          'interviewDate',
+          'jobAnalysis',
+          'competencyPassed',
+          'latestCompetencyScore',
+          'competencyCompletedAtUtc',
+          'interviewCompleted',
+          'interviewCompletedAtUtc',
+          'firstDailyQuestAvailableAtUtc',
+          'dailyQuestCompletedDatesUtc',
+          'lastDailyQuestDurationSec',
+          'skippedH1Review',
           'createdAt',
           'updatedAt'
         ]) &&
@@ -318,6 +343,19 @@ service cloud.firestore {
         data.requirementsSummary is string && data.requirementsSummary.size() <= 2000 &&
         (!('appliedAtLabel' in data) || (data.appliedAtLabel is string && data.appliedAtLabel.size() <= 100)) &&
         (!('isFromAiRecommendation' in data) || data.isFromAiRecommendation is bool) &&
+        (!('interviewDate' in data) || data.interviewDate == null || isValidTimestampOrDateString(data.interviewDate)) &&
+        (!('jobAnalysis' in data) || data.jobAnalysis == null || (data.jobAnalysis is map && data.jobAnalysis.size() <= 15)) &&
+        (!('competencyPassed' in data) || data.competencyPassed is bool) &&
+        (!('latestCompetencyScore' in data) || data.latestCompetencyScore == null ||
+          (data.latestCompetencyScore is number && data.latestCompetencyScore >= 0 && data.latestCompetencyScore <= 100)) &&
+        (!('competencyCompletedAtUtc' in data) || data.competencyCompletedAtUtc == null || isValidTimestampOrDateString(data.competencyCompletedAtUtc)) &&
+        (!('interviewCompleted' in data) || data.interviewCompleted is bool) &&
+        (!('interviewCompletedAtUtc' in data) || data.interviewCompletedAtUtc == null || isValidTimestampOrDateString(data.interviewCompletedAtUtc)) &&
+        (!('firstDailyQuestAvailableAtUtc' in data) || data.firstDailyQuestAvailableAtUtc == null || isValidTimestampOrDateString(data.firstDailyQuestAvailableAtUtc)) &&
+        (!('dailyQuestCompletedDatesUtc' in data) || isValidList(data.dailyQuestCompletedDatesUtc, 400)) &&
+        (!('lastDailyQuestDurationSec' in data) || data.lastDailyQuestDurationSec == null ||
+          (data.lastDailyQuestDurationSec is int && data.lastDailyQuestDurationSec >= 0 && data.lastDailyQuestDurationSec <= 86400)) &&
+        (!('skippedH1Review' in data) || data.skippedH1Review is bool) &&
         (!('createdAt' in data) || isValidTimestampOrDateString(data.createdAt)) &&
         (!('updatedAt' in data) || isValidTimestampOrDateString(data.updatedAt));
     }

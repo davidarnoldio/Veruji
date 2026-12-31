@@ -1,55 +1,253 @@
 import 'package:langkah_karier/features/assessment/domain/question.dart';
+import 'package:langkah_karier/features/learn/data/module_material_data.dart';
+import 'package:langkah_karier/features/level_map/data/level_mock_data.dart';
 import 'package:langkah_karier/features/level_map/domain/level_node.dart';
 
-/// Bank soal contoh (hanya esai dan lengkapi sintaks, tanpa pilihan ganda).
-/// Level 1 selalu memuat 3 soal (Mudah, Sedang, Sulit) untuk membaca kemampuan awal.
-/// Level berikutnya menyesuaikan tingkat kesulitan adaptif dari jawaban & waktu.
+/// Bank soal per level (hanya esai dan lengkapi sintaks, tanpa pilihan ganda).
+/// Setiap level (1..10) memiliki soal unik khusus sesuai materi & topik levelnya,
+/// sehingga soal Level 1 TIDAK PERNAH muncul kembali di Level 2, 3, dst.
 abstract final class QuestionMockData {
   static List<AssessmentQuestion> questionsFor({
     required CareerTrack track,
     required int level,
     required QuestionDifficulty adaptiveDifficulty,
   }) {
-    final targetCount = level <= 3 ? 3 : (level <= 9 ? 4 : 5);
-    final pool = switch (track) {
-      CareerTrack.frontend => _frontendPool,
-      CareerTrack.backend => _backendPool,
-      CareerTrack.mobile => _mobilePool,
-      CareerTrack.uiux => _uiuxPool,
-    };
+    final safeLevel = level.clamp(1, 10);
+    final targetCount = safeLevel <= 3 ? 3 : (safeLevel <= 9 ? 4 : 5);
 
-    final startIndex = ((level - 1) * 2) % pool.length;
-    return List<AssessmentQuestion>.generate(targetCount, (index) {
-      final source = pool[(startIndex + index) % pool.length];
-      final QuestionDifficulty difficulty;
-      if (level == 1) {
-        // Standarisasi PDF: Level 1 berisi 3 soal (mudah, sedang, sulit).
-        difficulty = switch (index) {
+    // Level 1 gunakan bank soal fondasi khusus Level 1 agar presisi;
+    // Level 2..10 disusun 100% spesifik dari materi modul & konsep unik tiap levelnya
+    // sehingga tidak ada soal yang berulang lintas level!
+    if (safeLevel == 1) {
+      final pool = switch (track) {
+        CareerTrack.frontend => _frontendPool,
+        CareerTrack.backend => _backendPool,
+        CareerTrack.mobile => _mobilePool,
+        CareerTrack.uiux => _uiuxPool,
+      };
+      return List<AssessmentQuestion>.generate(targetCount, (index) {
+        final source = pool[index % pool.length];
+        final difficulty = switch (index) {
           0 => QuestionDifficulty.easy,
           1 => QuestionDifficulty.medium,
           _ => QuestionDifficulty.hard,
         };
+        return AssessmentQuestion(
+          id: '${track.name}_lv1_q${index + 1}',
+          topic: source.topic,
+          type: source.type,
+          difficulty: difficulty,
+          prompt: source.prompt,
+          hint: source.hint,
+          expectedKeywords: source.expectedKeywords,
+          codeBefore: source.codeBefore,
+          codeAfter: source.codeAfter,
+          expectedSnippet: source.expectedSnippet,
+        );
+      });
+    }
+
+    final blueprints = LevelMockData.blueprintsFor(track);
+    final bp = blueprints[(safeLevel - 1).clamp(0, blueprints.length - 1)];
+    final material = ModuleMaterialData.materialFor(
+      track: track,
+      level: safeLevel,
+      fallbackTitle: bp.title,
+      fallbackSummary: bp.topicSummary,
+    );
+
+    final sections = material.sections;
+    final checklist = material.readinessChecklist;
+    final generated = <AssessmentQuestion>[];
+
+    for (var i = 0; i < targetCount; i++) {
+      final diff = _adaptiveDifficultyForIndex(
+        adaptiveDifficulty: adaptiveDifficulty,
+        index: i,
+        total: targetCount,
+      );
+      final sec = sections.isNotEmpty ? sections[i % sections.length] : null;
+
+      if (i == 0 && sec != null) {
+        generated.add(
+          AssessmentQuestion(
+            id: '${track.name}_lv${safeLevel}_q${i + 1}',
+            topic: 'Bab $safeLevel · ${sec.heading}',
+            type: QuestionType.essay,
+            difficulty: diff,
+            prompt:
+                'Pada Level $safeLevel (${bp.title}), jelaskan prinsip utama dari "${sec.heading}" dan mengapa hal ini penting pada proyek ${track.fullName}.',
+            hint: checklist.isNotEmpty
+                ? checklist.first
+                : 'Jelaskan konsep inti ${bp.title} beserta penerapannya.',
+            expectedKeywords:
+                _keywordsFrom('${bp.title} ${sec.heading} ${sec.explanation}'),
+          ),
+        );
+      } else if (i == 1 && sec != null) {
+        final mistake = sec.commonMistake ?? 'implementasi yang tidak terstruktur';
+        generated.add(
+          AssessmentQuestion(
+            id: '${track.name}_lv${safeLevel}_q${i + 1}',
+            topic: 'Bab $safeLevel · ${sec.heading}',
+            type: QuestionType.essay,
+            difficulty: diff,
+            prompt:
+                'Dalam materi Level $safeLevel mengenai "${sec.heading}", kesalahan umum apa yang sering terjadi (mis. terkait "$mistake") dan bagaimana cara mencegahnya?',
+            hint: 'Jelaskan risiko kesalahan tersebut dan solusi teknis yang tepat.',
+            expectedKeywords: _keywordsFrom('${sec.heading} $mistake'),
+          ),
+        );
+      } else if (i == 2) {
+        final takeaway = checklist.length > 1
+            ? checklist[1]
+            : (checklist.isNotEmpty ? checklist.first : bp.topicSummary);
+        generated.add(
+          AssessmentQuestion(
+            id: '${track.name}_lv${safeLevel}_q${i + 1}',
+            topic: 'Bab $safeLevel · Studi Kasus ${bp.title}',
+            type: QuestionType.essay,
+            difficulty: diff,
+            prompt:
+                'Studi kasus Level $safeLevel (${bp.title}): kamu diminta meninjau implementasi ${bp.topicSummary} yang bermasalah di produksi. Langkah teknis apa yang kamu lakukan untuk memperbaikinya?',
+            hint: 'Kaitkan dengan poin penting: $takeaway',
+            expectedKeywords:
+                _keywordsFrom('${bp.title} ${bp.topicSummary} $takeaway'),
+          ),
+        );
       } else {
-        difficulty = _adaptiveDifficultyForIndex(
-          adaptiveDifficulty: adaptiveDifficulty,
-          index: index,
-          total: targetCount,
+        final extraSec = sections.isNotEmpty
+            ? sections[(i + 1) % sections.length]
+            : null;
+        final focus = extraSec?.heading ?? bp.topicSummary;
+        generated.add(
+          AssessmentQuestion(
+            id: '${track.name}_lv${safeLevel}_q${i + 1}',
+            topic: 'Bab $safeLevel · Optimasi $focus',
+            type: QuestionType.essay,
+            difficulty: diff,
+            prompt:
+                'Bagaimana cara mengukur dan memastikan kualitas implementasi "$focus" pada tahap Level $safeLevel (${bp.title}) agar siap diuji di lingkungan tim?',
+            hint:
+                'Sebutkan indikator keberhasilan, pengujian, atau validasi yang relevan untuk $focus.',
+            expectedKeywords:
+                _keywordsFrom('$focus ${bp.title} pengujian validasi'),
+          ),
         );
       }
+    }
 
-      return AssessmentQuestion(
-        id: '${track.name}_lv${level}_q${index + 1}',
-        topic: source.topic,
-        type: source.type,
-        difficulty: difficulty,
-        prompt: source.prompt,
-        hint: source.hint,
-        expectedKeywords: source.expectedKeywords,
-        codeBefore: source.codeBefore,
-        codeAfter: source.codeAfter,
-        expectedSnippet: source.expectedSnippet,
-      );
-    });
+    return generated;
+  }
+
+  /// 8 soal Tes Kompeten Akhir (2 Mudah 10 mnt, 4 Sedang 30 mnt, 2 Sulit 50 mnt = 90 mnt)
+  /// disusun dari kriteria lowongan kerja yang diinputkan user.
+  static List<AssessmentQuestion> finalCompetencyQuestionsFor({
+    required CareerTrack track,
+    required String jobRequirements,
+  }) {
+    final req = jobRequirements.trim().isEmpty
+        ? 'pengembangan aplikasi ${track.fullName} siap produksi, performa, dan pengujian'
+        : jobRequirements.trim();
+    final kw = _keywordsFrom('$req ${track.fullName}');
+
+    return [
+      // Kelompok Mudah (2 soal · 10 menit)
+      AssessmentQuestion(
+        id: '${track.name}_final_e1',
+        topic: 'Kriteria Lowongan · Fondasi',
+        type: QuestionType.essay,
+        difficulty: QuestionDifficulty.easy,
+        prompt:
+            'Berdasarkan syarat lowongan "$req", jelaskan komponen dasar utama yang wajib dikuasai seorang ${track.fullName} pada hari pertama kerja.',
+        hint: 'Sebutkan konsep fundamental dan alat kerja yang langsung berkaitan dengan syarat lowongan.',
+        expectedKeywords: kw,
+      ),
+      AssessmentQuestion(
+        id: '${track.name}_final_e2',
+        topic: 'Kriteria Lowongan · Praktik Dasar',
+        type: QuestionType.essay,
+        difficulty: QuestionDifficulty.easy,
+        prompt:
+            'Bagaimana kamu memverifikasi bahwa implementasi dasar sesuai kriteria "$req" berjalan bersih tanpa error sebelum diserahkan ke tim?',
+        hint: 'Jelaskan langkah validasi dasar, linting, atau pengujian manual/otomatis.',
+        expectedKeywords: kw,
+      ),
+      // Kelompok Sedang (4 soal · 30 menit)
+      AssessmentQuestion(
+        id: '${track.name}_final_m1',
+        topic: 'Kriteria Lowongan · Implementasi Fitur',
+        type: QuestionType.essay,
+        difficulty: QuestionDifficulty.medium,
+        prompt:
+            'Rancang alur implementasi fitur inti yang memenuhi kebutuhan "$req" secara modular dan mudah dirawat oleh tim.',
+        hint: 'Uraikan pemisahan tanggung jawab, struktur data, dan alur kerja komponen.',
+        expectedKeywords: kw,
+      ),
+      AssessmentQuestion(
+        id: '${track.name}_final_m2',
+        topic: 'Kriteria Lowongan · Penanganan Error & Edge Case',
+        type: QuestionType.essay,
+        difficulty: QuestionDifficulty.medium,
+        prompt:
+            'Sebutkan minimal 3 skenario gagal (edge case) yang paling mungkin terjadi saat menerapkan "$req" dan bagaimana strategi penanganannya.',
+        hint: 'Fokus pada jaringan lambat, input tidak valid, atau kondisi data kosong.',
+        expectedKeywords: kw,
+      ),
+      AssessmentQuestion(
+        id: '${track.name}_final_m3',
+        topic: 'Kriteria Lowongan · Integrasi & Kolaborasi',
+        type: QuestionType.essay,
+        difficulty: QuestionDifficulty.medium,
+        prompt:
+            'Bagaimana kamu menyelaraskan kontrak data dan kolaborasi antara frontend, backend, dan QA saat mengerjakan kebutuhan "$req"?',
+        hint: 'Jelaskan dokumentasi kontrak, code review, dan pengujian integrasi.',
+        expectedKeywords: kw,
+      ),
+      AssessmentQuestion(
+        id: '${track.name}_final_m4',
+        topic: 'Kriteria Lowongan · Pengujian & Kualitas',
+        type: QuestionType.essay,
+        difficulty: QuestionDifficulty.medium,
+        prompt:
+            'Strategi pengujian (unit/widget/integrasi) apa yang paling tepat untuk memastikan syarat "$req" tidak mengalami regresi saat rilis baru?',
+        hint: 'Jelaskan bagian paling kritis yang wajib diuji otomatis.',
+        expectedKeywords: kw,
+      ),
+      // Kelompok Sulit — Penentu Utama Kompeten (2 soal · 50 menit)
+      AssessmentQuestion(
+        id: '${track.name}_final_h1',
+        topic: 'Penentu Kompeten · Arsitektur & Skala Produksi',
+        type: QuestionType.essay,
+        difficulty: QuestionDifficulty.hard,
+        prompt:
+            'Studi Kasus Produksi (Penentu Kompeten): Sistem yang menerapkan "$req" tiba-tiba mengalami lonjakan trafik 10x lipat, bottleneck performa, dan kegagalan sebagian request. Susun diagnosis akar masalah serta rencana perbaikan arsitektur end-to-end.',
+        hint: 'Bahas profiling bottleneck, caching/batching, isolasi kegagalan, dan metrik pemantauan.',
+        expectedKeywords: kw,
+      ),
+      AssessmentQuestion(
+        id: '${track.name}_final_h2',
+        topic: 'Penentu Kompeten · Keamanan & Trade-off Teknis',
+        type: QuestionType.essay,
+        difficulty: QuestionDifficulty.hard,
+        prompt:
+            'Studi Kasus Keamanan & Trade-off (Penentu Kompeten): Dalam memenuhi kriteria "$req" dengan tenggat ketat, risiko keamanan atau utang teknis apa yang paling berbahaya, bagaimana mitigasinya tanpa mengorbankan reliabilitas produksi?',
+        hint: 'Jelaskan validasi sisi server, proteksi data sensitif, dan keputusan trade-off yang terukur.',
+        expectedKeywords: kw,
+      ),
+    ];
+  }
+
+  static List<String> _keywordsFrom(String raw) {
+    final words = raw
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9\s]'), ' ')
+        .split(RegExp(r'\s+'))
+        .where((w) => w.length >= 4)
+        .toSet()
+        .take(6)
+        .toList();
+    return words.isEmpty ? const ['implementasi', 'konsep', 'solusi'] : words;
   }
 
   static QuestionDifficulty _adaptiveDifficultyForIndex({

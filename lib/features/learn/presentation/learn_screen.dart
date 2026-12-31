@@ -190,6 +190,7 @@ class LearnScreen extends StatelessWidget {
                   isActive: levels[i].status == LevelStatus.unlocked,
                   isLocked: levels[i].status == LevelStatus.locked,
                   onReadMaterial: () {
+                    appState.lockTrackForAssessment();
                     Navigator.of(context).push(
                       MaterialPageRoute<void>(
                         builder: (_) => MaterialScreen(
@@ -200,6 +201,7 @@ class LearnScreen extends StatelessWidget {
                     );
                   },
                   onStartTest: () {
+                    appState.lockTrackForAssessment();
                     Navigator.of(context).push(
                       MaterialPageRoute<void>(
                         builder: (_) => ChapterTestScreen(

@@ -7,6 +7,7 @@ import 'package:langkah_karier/app/theme/app_typography.dart';
 import 'package:langkah_karier/core/utils/duration_formatter.dart';
 import 'package:langkah_karier/core/widgets/veruji_skeletons.dart';
 import 'package:langkah_karier/features/assessment/data/ai_assessment_repository.dart';
+import 'package:langkah_karier/features/assessment/domain/competency_scoring.dart';
 import 'package:langkah_karier/features/assessment/domain/question.dart';
 import 'package:langkah_karier/features/assessment/presentation/assessment_result_screen.dart';
 import 'package:langkah_karier/features/assessment/presentation/widgets/code_completion_field.dart';
@@ -25,10 +26,20 @@ class AssessmentScreen extends StatefulWidget {
     super.key,
     required this.appState,
     required this.levelNode,
+    this.isFinalCompetencyExam = false,
+    this.customJobRequirements,
+    this.jobApplicationId,
+    this.companyName,
+    this.position,
   });
 
   final AppState appState;
   final LevelNode levelNode;
+  final bool isFinalCompetencyExam;
+  final String? customJobRequirements;
+  final String? jobApplicationId;
+  final String? companyName;
+  final String? position;
 
   @override
   State<AssessmentScreen> createState() => _AssessmentScreenState();
@@ -44,7 +55,7 @@ class _AssessmentScreenState extends State<AssessmentScreen>
 
   late final TextEditingController _answerController;
   late final CbtFaceProctoringController _proctoringController;
-  late final CbtAudioProctoringMonitor _audioMonitor;
+  CbtAudioProctoringMonitor? _audioMonitor;
 
   int _currentIndex = 0;
   int _violationCount = 0;
@@ -53,12 +64,19 @@ class _AssessmentScreenState extends State<AssessmentScreen>
   bool _isFinished = false;
   Duration _remainingTime = Duration.zero;
   Duration _elapsedTime = Duration.zero;
+  QuestionDifficulty? _activeGroupDifficulty;
+  DateTime? _groupStartedAt;
+  DateTime? _groupEndsAt;
   Timer? _questionTimer;
   String? _validationError;
+  String? _requirementsSnapshot;
   double? _initialScreenWidth;
   double? _initialScreenHeight;
 
   final List<QuestionAnswerRecord> _records = <QuestionAnswerRecord>[];
+  final Map<int, String> _draftAnswers = <int, String>{};
+  final Map<QuestionDifficulty, int> _groupElapsedMs =
+      <QuestionDifficulty, int>{};
 
   @override
   void initState() {
@@ -71,33 +89,42 @@ class _AssessmentScreenState extends State<AssessmentScreen>
       onViolationTriggered: (reason) => _handleViolation(reason: reason),
       onCameraObstructedTriggered: _handleCameraObstructed,
     )..initialize();
-    _audioMonitor = CbtAudioProctoringMonitor(
-      onSuspiciousAudio: (reason) {
-        if (!_isFinished && !_isDialogOpen && !_isLoadingQuestions) {
-          _handleViolation(reason: reason);
-        }
-      },
-    )..start();
+    // Sesuai spesifikasi: jangan jalankan deteksi suara mencurigakan pada Tes Kompeten tertulis.
+    if (!widget.isFinalCompetencyExam) {
+      _audioMonitor = CbtAudioProctoringMonitor(
+        onSuspiciousAudio: (reason) {
+          if (!_isFinished && !_isDialogOpen && !_isLoadingQuestions) {
+            _handleViolation(reason: reason);
+          }
+        },
+      )..start();
+    }
     _loadQuestions();
   }
 
   Future<void> _loadQuestions() async {
-    final targetJob = widget.appState.applications.isNotEmpty
-        ? widget.appState.applications.first.requirementsSummary
-        : null;
+    final targetJob = (widget.customJobRequirements != null &&
+            widget.customJobRequirements!.trim().isNotEmpty)
+        ? widget.customJobRequirements!.trim()
+        : (widget.appState.applications.isNotEmpty
+            ? widget.appState.applications.first.requirementsSummary
+            : null);
+    _requirementsSnapshot = targetJob;
 
     final track = widget.appState.selectedTrack ?? CareerTrack.frontend;
-    final materialContext = ModuleMaterialData.materialFor(
-      track: track,
-      level: widget.levelNode.level,
-      fallbackTitle: widget.levelNode.title,
-      fallbackSummary: widget.levelNode.topicSummary,
-    ).toAiContext();
+    final materialContext = widget.isFinalCompetencyExam
+        ? null
+        : ModuleMaterialData.materialFor(
+            track: track,
+            level: widget.levelNode.level,
+            fallbackTitle: widget.levelNode.title,
+            fallbackSummary: widget.levelNode.topicSummary,
+          ).toAiContext();
 
     final session = await widget.appState.aiRepository.generateSession(
       track: track,
       level: widget.levelNode.level,
-      mode: 'tes_kompeten',
+      mode: widget.isFinalCompetencyExam ? 'competency' : 'tes_belajar',
       adaptiveDifficulty: widget.appState.adaptiveDifficulty,
       retrainTopics: widget.appState.retrainTopics,
       targetJobRequirements: targetJob,
@@ -116,7 +143,7 @@ class _AssessmentScreenState extends State<AssessmentScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _questionTimer?.cancel();
-    _audioMonitor.dispose();
+    _audioMonitor?.dispose();
     _proctoringController.dispose();
     _answerController.dispose();
     super.dispose();
@@ -154,14 +181,74 @@ class _AssessmentScreenState extends State<AssessmentScreen>
     }
   }
 
+  Duration _groupDurationFor(QuestionDifficulty diff) {
+    return Duration(
+      seconds: CompetencyExamConfig.groupFor(diff).durationSeconds,
+    );
+  }
+
+  List<int> _indicesInGroup(QuestionDifficulty diff) {
+    final questions = _session?.questions ?? const <AssessmentQuestion>[];
+    final result = <int>[];
+    for (var i = 0; i < questions.length; i++) {
+      if (questions[i].difficulty == diff) result.add(i);
+    }
+    return result;
+  }
+
+  void _switchQuestionInActiveGroup(int targetIndex) {
+    if (!widget.isFinalCompetencyExam || _session == null) return;
+    final activeDiff = _activeGroupDifficulty;
+    if (activeDiff == null) return;
+    if (_session!.questions[targetIndex].difficulty != activeDiff) return;
+    _draftAnswers[_currentIndex] = _answerController.text;
+    setState(() {
+      _currentIndex = targetIndex;
+      _validationError = null;
+      _answerController.text = _draftAnswers[targetIndex] ?? '';
+    });
+  }
+
   void _startQuestionTimer() {
     final questions = _session?.questions;
     if (questions == null || questions.isEmpty) return;
 
-    _questionTimer?.cancel();
-    final limitSeconds = questions[_currentIndex].timeLimitSeconds;
-    _remainingTime = Duration(seconds: limitSeconds);
+    final currentQuestion = questions[_currentIndex];
     _elapsedTime = Duration.zero;
+
+    if (widget.isFinalCompetencyExam) {
+      // Tes Kompeten: timer berbasis timestamp PER KELOMPOK KESULITAN (10 / 30 / 50 menit).
+      // Tidak pernah reset saat rebuild atau perpindahan soal dalam kelompok yang sama.
+      if (_activeGroupDifficulty != currentQuestion.difficulty ||
+          _groupEndsAt == null) {
+        _activeGroupDifficulty = currentQuestion.difficulty;
+        final duration = _groupDurationFor(currentQuestion.difficulty);
+        _groupStartedAt = DateTime.now();
+        _groupEndsAt = _groupStartedAt!.add(duration);
+        _remainingTime = duration;
+      }
+      _questionTimer?.cancel();
+      _questionTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
+        if (!mounted || _isFinished || _groupEndsAt == null) return;
+        final left = _groupEndsAt!.difference(DateTime.now());
+        if (left <= Duration.zero) {
+          _remainingTime = Duration.zero;
+          _handleGroupTimedOut();
+          return;
+        }
+        if (left.inSeconds != _remainingTime.inSeconds) {
+          setState(() {
+            _remainingTime = left;
+            _elapsedTime = DateTime.now().difference(_groupStartedAt!);
+          });
+        }
+      });
+      return;
+    }
+
+    _questionTimer?.cancel();
+    final limitSeconds = currentQuestion.timeLimitSeconds;
+    _remainingTime = Duration(seconds: limitSeconds);
 
     _questionTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted || _isFinished) return;
@@ -176,6 +263,93 @@ class _AssessmentScreenState extends State<AssessmentScreen>
         _elapsedTime += const Duration(seconds: 1);
       });
     });
+  }
+
+  /// Menyelesaikan satu kelompok kesulitan pada Tes Kompeten (baik manual atau waktu habis).
+  Future<void> _submitActiveGroup({required bool timedOut}) async {
+    final session = _session;
+    if (session == null || _isFinished || _isGrading) return;
+    final questions = session.questions;
+    final groupDiff = _activeGroupDifficulty ?? questions[_currentIndex].difficulty;
+
+    _draftAnswers[_currentIndex] = _answerController.text;
+    final indices = _indicesInGroup(groupDiff);
+
+    if (!timedOut) {
+      final unanswered = indices
+          .where((i) => (_draftAnswers[i] ?? '').trim().isEmpty)
+          .length;
+      final confirm = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: Text('Kumpulkan ${CompetencyExamConfig.groupFor(groupDiff).label}?'),
+          content: Text(
+            unanswered > 0
+                ? 'Masih ada $unanswered soal belum dijawab (jawaban kosong dinilai salah). Kelompok yang dikumpulkan tidak dapat diubah lagi dan sisa waktu tidak diteruskan ke kelompok berikutnya.'
+                : 'Semua soal di kelompok ini sudah diisi. Kelompok yang dikumpulkan tidak dapat diubah lagi dan sisa waktu tidak diteruskan ke kelompok berikutnya.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('Periksa Lagi'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('Kumpulkan Kelompok'),
+            ),
+          ],
+        ),
+      );
+      if (confirm != true || !mounted) return;
+    }
+
+    final maxGroupMs =
+        CompetencyExamConfig.groupFor(groupDiff).durationSeconds * 1000;
+    final actualElapsedMs = timedOut
+        ? maxGroupMs
+        : (_groupStartedAt != null
+            ? DateTime.now()
+                .difference(_groupStartedAt!)
+                .inMilliseconds
+                .clamp(0, maxGroupMs)
+            : maxGroupMs);
+    _groupElapsedMs[groupDiff] = actualElapsedMs;
+
+    for (final i in indices) {
+      final q = questions[i];
+      final ans = (_draftAnswers[i] ?? '').trim();
+      _records.add(
+        QuestionAnswerRecord(
+          question: q,
+          answer: ans,
+          elapsed: Duration(milliseconds: actualElapsedMs ~/ indices.length),
+          isCorrect: false,
+          isSlow: timedOut,
+          timedOut: timedOut,
+        ),
+      );
+    }
+
+    final nextIndex = indices.isEmpty ? questions.length : indices.last + 1;
+    if (nextIndex < questions.length) {
+      _currentIndex = nextIndex;
+      _groupStartedAt = null;
+      _groupEndsAt = null;
+      setState(() {
+        _validationError = null;
+        _answerController.text = _draftAnswers[_currentIndex] ?? '';
+      });
+      _startQuestionTimer();
+      return;
+    }
+
+    await _finishAndGrade(session);
+  }
+
+  /// Jika waktu 1 kelompok kesulitan habis di Tes Kompeten, kumpulkan otomatis
+  /// semua soal kelompok tersebut lalu lanjut ke kelompok berikutnya.
+  Future<void> _handleGroupTimedOut() async {
+    await _submitActiveGroup(timedOut: true);
   }
 
   /// Penanganan khusus kamera terhalang:
@@ -233,15 +407,34 @@ class _AssessmentScreenState extends State<AssessmentScreen>
   Future<void> _terminateExamFailed() async {
     _isFinished = true;
     _questionTimer?.cancel();
-    await _audioMonitor.stop();
+    await _audioMonitor?.stop();
     await _proctoringController.releaseCamera();
+    final breakdown = widget.isFinalCompetencyExam
+        ? CompetencyScoreCalculator.calculate(
+            easyCorrectCount: 0,
+            easyElapsedMs: _groupElapsedMs[QuestionDifficulty.easy] ?? 0,
+            mediumCorrectCount: 0,
+            mediumElapsedMs: _groupElapsedMs[QuestionDifficulty.medium] ?? 0,
+            hardCorrectCount: 0,
+            hardElapsedMs: _groupElapsedMs[QuestionDifficulty.hard] ?? 0,
+            disqualified: true,
+          )
+        : null;
     final terminatedResult = AssessmentResult(
       level: widget.levelNode.level,
       score: 0,
+      actualScore: 0.0,
       passed: false,
       terminatedByViolation: true,
       records: List<QuestionAnswerRecord>.unmodifiable(_records),
       nextRecommendedDifficulty: widget.appState.adaptiveDifficulty,
+      isFinalCompetencyExam: widget.isFinalCompetencyExam,
+      scoreBreakdown: breakdown,
+      jobApplicationId: widget.jobApplicationId,
+      companyName: widget.companyName,
+      position: widget.position,
+      requirementsSnapshot: _requirementsSnapshot,
+      completedAtUtc: DateTime.now().toUtc(),
     );
     widget.appState.recordAssessmentResult(terminatedResult);
 
@@ -343,8 +536,13 @@ class _AssessmentScreenState extends State<AssessmentScreen>
       return;
     }
 
+    await _finishAndGrade(session);
+  }
+
+  Future<void> _finishAndGrade(GeneratedAssessmentSession session) async {
     _isFinished = true;
     _questionTimer?.cancel();
+    await _audioMonitor?.stop();
     _proctoringController.pauseDetection();
     setState(() => _isGrading = true);
 
@@ -352,9 +550,20 @@ class _AssessmentScreenState extends State<AssessmentScreen>
       session: session,
       records: List<QuestionAnswerRecord>.unmodifiable(_records),
       level: widget.levelNode.level,
+      isFinalCompetencyExam: widget.isFinalCompetencyExam,
+      groupElapsedMs: _groupElapsedMs,
+      jobApplicationId: widget.jobApplicationId,
+      companyName: widget.companyName,
+      position: widget.position,
+      requirementsSnapshot: _requirementsSnapshot,
     );
 
-    widget.appState.recordAssessmentResult(result);
+    widget.appState.recordAssessmentResult(
+      result,
+      modeLabel: widget.isFinalCompetencyExam
+          ? 'Tes Kompeten (${widget.companyName ?? "8 Soal"})'
+          : 'Tes Belajar Bab ${widget.levelNode.level}',
+    );
 
     if (!mounted) return;
     await Navigator.of(context).pushReplacement(
@@ -415,7 +624,13 @@ class _AssessmentScreenState extends State<AssessmentScreen>
     if (_isLoadingQuestions || _session == null) {
       return Scaffold(
         backgroundColor: AppColors.background,
-        appBar: AppBar(title: Text('Level ${widget.levelNode.level}')),
+        appBar: AppBar(
+          title: Text(
+            widget.isFinalCompetencyExam
+                ? 'Tes Kompeten Akhir'
+                : 'Level ${widget.levelNode.level}',
+          ),
+        ),
         body: const SafeArea(child: AssessmentQuestionSkeleton()),
       );
     }
@@ -424,7 +639,18 @@ class _AssessmentScreenState extends State<AssessmentScreen>
     final question = questions[_currentIndex];
     final isLastQuestion = _currentIndex == questions.length - 1;
     final isReported = widget.appState.isQuestionReported(question.id);
-    final isLowTime = _remainingTime.inSeconds <= 15;
+    final isLowTime = widget.isFinalCompetencyExam
+        ? _remainingTime.inSeconds <= 60
+        : _remainingTime.inSeconds <= 15;
+    final finalGroupLabel = switch (question.difficulty) {
+      QuestionDifficulty.easy => 'Kelompok Mudah · 10 Menit (Bobot 10% · Bonus < 08:30)',
+      QuestionDifficulty.medium => 'Kelompok Sedang · 30 Menit (Bobot 30% · Bonus < 25:30)',
+      QuestionDifficulty.hard =>
+        'Kelompok Sulit · 50 Menit (Bobot 60% · Bonus < 42:30)',
+    };
+    final activeGroupIndices = widget.isFinalCompetencyExam
+        ? _indicesInGroup(question.difficulty)
+        : const <int>[];
 
     return PopScope(
       canPop: false,
@@ -450,7 +676,9 @@ class _AssessmentScreenState extends State<AssessmentScreen>
             },
           ),
           title: Text(
-            'Level ${widget.levelNode.level} · Soal ${_currentIndex + 1}/${questions.length}',
+            widget.isFinalCompetencyExam
+                ? 'Tes Kompeten Akhir · ${_currentIndex + 1}/${questions.length}'
+                : 'Level ${widget.levelNode.level} · Soal ${_currentIndex + 1}/${questions.length}',
             style: Theme.of(context).textTheme.titleMedium,
           ),
           actions: [
@@ -494,6 +722,102 @@ class _AssessmentScreenState extends State<AssessmentScreen>
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
+                      if (widget.isFinalCompetencyExam) ...[
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 8,
+                          ),
+                          margin: const EdgeInsets.only(bottom: 12),
+                          decoration: BoxDecoration(
+                            color: question.difficulty == QuestionDifficulty.hard
+                                ? AppColors.softGreen
+                                : AppColors.surface,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color:
+                                  question.difficulty == QuestionDifficulty.hard
+                                      ? AppColors.primary
+                                      : AppColors.border,
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(
+                                question.difficulty == QuestionDifficulty.hard
+                                    ? Icons.workspace_premium_rounded
+                                    : Icons.schedule_rounded,
+                                size: 16,
+                                color: AppColors.primaryDark,
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  finalGroupLabel,
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .labelMedium
+                                      ?.copyWith(
+                                        color: AppColors.primaryDark,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        if (activeGroupIndices.length > 1) ...[
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: activeGroupIndices.map((idx) {
+                              final isCurrent = idx == _currentIndex;
+                              final hasDraft = idx == _currentIndex
+                                  ? _answerController.text.trim().isNotEmpty
+                                  : (_draftAnswers[idx] ?? '')
+                                      .trim()
+                                      .isNotEmpty;
+                              return InkWell(
+                                onTap: () => _switchQuestionInActiveGroup(idx),
+                                borderRadius: BorderRadius.circular(10),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 6,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: isCurrent
+                                        ? AppColors.primaryDark
+                                        : (hasDraft
+                                            ? AppColors.softGreen
+                                            : AppColors.surface),
+                                    borderRadius: BorderRadius.circular(10),
+                                    border: Border.all(
+                                      color: isCurrent
+                                          ? AppColors.primaryDark
+                                          : AppColors.border,
+                                    ),
+                                  ),
+                                  child: Text(
+                                    'Soal ${idx + 1}${hasDraft ? " ✓" : ""}',
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .labelSmall
+                                        ?.copyWith(
+                                          color: isCurrent
+                                              ? Colors.white
+                                              : AppColors.textPrimary,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                  ),
+                                ),
+                              );
+                            }).toList(),
+                          ),
+                          const SizedBox(height: 12),
+                        ],
+                      ],
                       Row(
                         children: [
                           Expanded(
@@ -585,13 +909,25 @@ class _AssessmentScreenState extends State<AssessmentScreen>
                 child: SizedBox(
                   width: double.infinity,
                   child: FilledButton(
-                    onPressed: _isGrading ? null : () => _submitCurrentAnswer(),
+                    onPressed: _isGrading
+                        ? null
+                        : () {
+                            if (widget.isFinalCompetencyExam) {
+                              _submitActiveGroup(timedOut: false);
+                            } else {
+                              _submitCurrentAnswer();
+                            }
+                          },
                     child: Text(
                       _isGrading
                           ? 'Menilai jawaban...'
-                          : (isLastQuestion
-                              ? 'Kirim Jawaban'
-                              : 'Simpan & Soal Berikutnya'),
+                          : (widget.isFinalCompetencyExam
+                              ? (question.difficulty == QuestionDifficulty.hard
+                                  ? 'Kumpulkan Kelompok Sulit & Selesaikan Ujian'
+                                  : 'Kumpulkan ${CompetencyExamConfig.groupFor(question.difficulty).label}')
+                              : (isLastQuestion
+                                  ? 'Kirim Jawaban'
+                                  : 'Simpan & Soal Berikutnya')),
                     ),
                   ),
                 ),

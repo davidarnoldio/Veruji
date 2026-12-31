@@ -3,7 +3,9 @@ import 'package:langkah_karier/app/state/app_state.dart';
 import 'package:langkah_karier/app/theme/app_colors.dart';
 import 'package:langkah_karier/app/theme/app_typography.dart';
 import 'package:langkah_karier/core/utils/duration_formatter.dart';
+import 'package:langkah_karier/features/assessment/domain/competency_scoring.dart';
 import 'package:langkah_karier/features/assessment/domain/question.dart';
+import 'package:langkah_karier/features/assessment/presentation/competency_prep_screen.dart';
 import 'package:langkah_karier/features/interview/presentation/interview_screen.dart';
 import 'package:langkah_karier/features/level_map/domain/level_node.dart';
 
@@ -22,20 +24,39 @@ class AssessmentResultScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final retrainTopics = result.retrainTopics;
-    final String appBarTitle =
-        result.terminatedByViolation ? 'Tes Ditutup' : 'Hasil Tes';
+    final String appBarTitle = result.terminatedByViolation
+        ? 'Tes Ditutup'
+        : (result.pendingGrading
+            ? 'Menunggu Penilaian'
+            : (result.isFinalCompetencyExam ? 'Hasil Tes Kompeten' : 'Hasil Tes'));
     final String subtitle;
 
     if (result.terminatedByViolation) {
-      subtitle = 'Terdeteksi 3 kali pelanggaran pengawasan.';
+      subtitle =
+          'Diskualifikasi (3/3 pelanggaran pengawasan). Nilai akhir 0 tanpa bonus kecepatan. Kamu dapat langsung mengulang Tes Kompeten dengan 8 soal baru.';
+    } else if (result.pendingGrading) {
+      subtitle = result.pendingMessage ??
+          'Jawaban kamu sudah tersimpan. Proses penilaian akan dilanjutkan setelah layanan tersedia kembali.';
+    } else if (result.isFinalCompetencyExam) {
+      subtitle = result.passed
+          ? 'Status: LULUS · KOMPETEN (nilai minimal 90 tercapai). Tes Wawancara untuk lowongan ini kini terbuka.'
+          : 'Status: BELUM KOMPETEN (nilai minimal 90 belum tercapai). Tes Wawancara masih terkunci — kamu dapat langsung mengulang Tes Kompeten tanpa remedial.';
     } else if (result.passed) {
       subtitle = result.level < 10
-          ? 'Level ${result.level + 1} terbuka.'
-          : 'Seluruh 10 level selesai (100%). Bidang dapat diganti kembali.';
+          ? 'Bab ${result.level + 1} terbuka.'
+          : 'Seluruh 10 bab selesai (100%). Pergantian bidang kini terbuka kembali.';
     } else {
       subtitle =
-          'Belum mencapai nilai lulus ${LevelNode.passingScore}. Ulangi setelah melatih topik yang perlu diperkuat.';
+          'Belum mencapai nilai lulus ${LevelNode.passingScore}. Ulangi tes bab ini dengan soal berbeda.';
     }
+
+    final breakdown = result.scoreBreakdown;
+    final canOpenInterview =
+        !result.terminatedByViolation &&
+        !result.pendingGrading &&
+        (result.isFinalCompetencyExam
+            ? result.passed
+            : appState.isInterviewUnlockedForApplication(result.jobApplicationId));
 
     return ListenableBuilder(
       listenable: appState,
@@ -52,21 +73,65 @@ class AssessmentResultScreen extends StatelessWidget {
               padding: const EdgeInsets.fromLTRB(20, 8, 20, 28),
               children: [
                 Text(
-                  'Skor ${result.score}',
+                  result.pendingGrading
+                      ? 'Menunggu Penilaian AI'
+                      : 'Skor ${result.formattedScore}',
                   style: Theme.of(context).textTheme.headlineLarge?.copyWith(
                         fontSize: 32,
                       ),
                 ),
+                if (result.companyName != null || result.position != null) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    [result.position, result.companyName]
+                        .where((e) => e != null && e.trim().isNotEmpty)
+                        .join(' · '),
+                    style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                          color: AppColors.primaryInk,
+                        ),
+                  ),
+                ],
                 const SizedBox(height: 8),
                 Text(
                   subtitle,
                   style: Theme.of(context).textTheme.bodyMedium,
                 ),
+                if (breakdown != null) ...[
+                  const SizedBox(height: 16),
+                  _CompetencyBreakdownCard(breakdown: breakdown),
+                ],
                 const SizedBox(height: 20),
-                if (result.terminatedByViolation)
+                if (result.terminatedByViolation) ...[
                   SizedBox(
                     width: double.infinity,
                     child: FilledButton(
+                      onPressed: () {
+                        Navigator.of(context).pushReplacement(
+                          MaterialPageRoute<void>(
+                            builder: (_) => CompetencyPrepScreen(
+                              appState: appState,
+                              levelNode: LevelNode(
+                                level: result.level,
+                                title: 'Tes Kompeten',
+                                topicSummary: 'Pengulangan Tes Kompeten',
+                                status: LevelStatus.unlocked,
+                              ),
+                              isFinalCompetencyExam: result.isFinalCompetencyExam,
+                              customJobRequirements: result.requirementsSnapshot,
+                              jobApplicationId: result.jobApplicationId,
+                              companyName: result.companyName,
+                              position: result.position,
+                            ),
+                          ),
+                        );
+                      },
+                      child: const Text('Ulangi Tes Kompeten'),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton(
                       onPressed: alreadyAppealed
                           ? null
                           : () {
@@ -88,8 +153,8 @@ class AssessmentResultScreen extends StatelessWidget {
                             : 'Ajukan Banding',
                       ),
                     ),
-                  )
-                else
+                  ),
+                ] else if (canOpenInterview)
                   SizedBox(
                     width: double.infinity,
                     child: FilledButton(
@@ -100,12 +165,42 @@ class AssessmentResultScreen extends StatelessWidget {
                               appBar: AppBar(
                                 title: const Text('Wawancara Verbal'),
                               ),
-                              body: InterviewScreen(appState: appState),
+                              body: InterviewScreen(
+                                appState: appState,
+                                jobApplicationId: result.jobApplicationId,
+                              ),
                             ),
                           ),
                         );
                       },
-                      child: const Text('Lanjut Wawancara'),
+                      child: const Text('Lanjut Tes Wawancara'),
+                    ),
+                  )
+                else if (result.isFinalCompetencyExam && !result.pendingGrading)
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton(
+                      onPressed: () {
+                        Navigator.of(context).pushReplacement(
+                          MaterialPageRoute<void>(
+                            builder: (_) => CompetencyPrepScreen(
+                              appState: appState,
+                              levelNode: LevelNode(
+                                level: result.level,
+                                title: 'Tes Kompeten',
+                                topicSummary: 'Pengulangan Tes Kompeten',
+                                status: LevelStatus.unlocked,
+                              ),
+                              isFinalCompetencyExam: true,
+                              customJobRequirements: result.requirementsSnapshot,
+                              jobApplicationId: result.jobApplicationId,
+                              companyName: result.companyName,
+                              position: result.position,
+                            ),
+                          ),
+                        );
+                      },
+                      child: const Text('Ulangi Tes Kompeten (8 Soal Baru)'),
                     ),
                   ),
                 const SizedBox(height: 12),
@@ -352,6 +447,111 @@ class _RecordRow extends StatelessWidget {
               ),
             ),
           ],
+        ],
+      ),
+    );
+  }
+}
+
+class _CompetencyBreakdownCard extends StatelessWidget {
+  const _CompetencyBreakdownCard({required this.breakdown});
+
+  final CompetencyScoreBreakdown breakdown;
+
+  @override
+  Widget build(BuildContext context) {
+    Widget groupRow(String label, CompetencyGroupScoreBreakdown g) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(
+                '$label (${g.correctCount}/${g.totalQuestions} benar · ${formatStopwatch(Duration(milliseconds: g.elapsedMilliseconds))})',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: AppColors.textPrimary,
+                    ),
+              ),
+            ),
+            Text(
+              '${g.baseScore.toStringAsFixed(2)} + ${g.bonusScore.toStringAsFixed(2)}',
+              style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                    color: AppColors.primaryInk,
+                    fontWeight: FontWeight.w600,
+                  ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: AppColors.surface,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'Rincian Nilai Tes Kompeten',
+            style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            'Benar: ${breakdown.totalCorrectCount} · Salah: ${breakdown.totalWrongCount}',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+          const Divider(height: 16),
+          groupRow('Mudah (10%)', breakdown.easy),
+          groupRow('Sedang (30%)', breakdown.medium),
+          groupRow('Sulit (60%)', breakdown.hard),
+          const Divider(height: 16),
+          Row(
+            children: [
+              const Expanded(child: Text('Total Nilai Dasar')),
+              Text(breakdown.totalBaseScore.toStringAsFixed(2)),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Row(
+            children: [
+              const Expanded(child: Text('Bonus Memenuhi Syarat')),
+              Text('+${breakdown.totalEligibleBonus.toStringAsFixed(3)}'),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Row(
+            children: [
+              const Expanded(child: Text('Bonus Digunakan (Maks. 100)')),
+              Text('+${breakdown.appliedBonus.toStringAsFixed(3)}'),
+            ],
+          ),
+          const Divider(height: 16),
+          Row(
+            children: [
+              Text(
+                'Nilai Akhir Resmi',
+                style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+              ),
+              const Spacer(),
+              Text(
+                breakdown.formattedFinalScore,
+                style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                      color: breakdown.passed
+                          ? AppColors.primaryInk
+                          : AppColors.danger,
+                      fontWeight: FontWeight.w700,
+                    ),
+              ),
+            ],
+          ),
         ],
       ),
     );

@@ -35,9 +35,11 @@ class InterviewScreen extends StatefulWidget {
   const InterviewScreen({
     super.key,
     required this.appState,
+    this.jobApplicationId,
   });
 
   final AppState appState;
+  final String? jobApplicationId;
 
   @override
   State<InterviewScreen> createState() => _InterviewScreenState();
@@ -45,6 +47,20 @@ class InterviewScreen extends StatefulWidget {
 
 class _InterviewScreenState extends State<InterviewScreen> {
   static const int _totalQuestions = 5;
+  static const List<int> _stageMaxDurationSeconds = <int>[
+    120, // Q1: Self Introduction (2 menit)
+    180, // Q2: Behavioral Interview (3 menit)
+    300, // Q3: Technical Interview (5 menit)
+    300, // Q4: Problem Solving (5 menit)
+    300, // Q5: Adaptive Follow-Up (5 menit)
+  ];
+  static const List<String> _stageLabels = <String>[
+    'Self Introduction (maks. 2 mnt)',
+    'Behavioral Interview (maks. 3 mnt)',
+    'Technical Interview (maks. 5 mnt)',
+    'Problem Solving (maks. 5 mnt)',
+    'Adaptive Follow-Up (maks. 5 mnt)',
+  ];
 
   late final CbtFaceProctoringController _proctoringController;
   final SpeechToText _speech = SpeechToText();
@@ -56,7 +72,10 @@ class _InterviewScreenState extends State<InterviewScreen> {
 
   bool _speechAvailable = false;
   String? _resolvedLocaleId;
+  static const int _maxWarnings = 3;
+
   bool _isRecording = false;
+  bool _isTerminated = false;
   bool _isEvaluating = false;
   bool _isDialogOpen = false;
   bool _hasReceivedObstructionAlert = false;
@@ -108,9 +127,11 @@ class _InterviewScreenState extends State<InterviewScreen> {
 
   void _prepareRandomizedQuestions() {
     final track = widget.appState.selectedTrack ?? CareerTrack.frontend;
-    final targetApp = widget.appState.applications.isNotEmpty
-        ? widget.appState.applications.first
-        : null;
+    final targetApp =
+        widget.appState.applicationById(widget.jobApplicationId) ??
+            (widget.appState.applications.isNotEmpty
+                ? widget.appState.applications.first
+                : null);
     _questions = widget.appState.aiRepository
         .generateRandomizedInterviewQuestions(
       track: track,
@@ -119,6 +140,16 @@ class _InterviewScreenState extends State<InterviewScreen> {
       targetPosition: targetApp?.position,
       count: _totalQuestions,
     );
+    if (_questions.isNotEmpty) {
+      final roleLabel = targetApp?.position.isNotEmpty == true
+          ? targetApp!.position
+          : track.fullName;
+      final companyLabel = targetApp?.companyName.isNotEmpty == true
+          ? ' di ${targetApp!.companyName}'
+          : '';
+      _questions[0] =
+          'Perkenalkan diri Anda, latar belakang, pengalaman relevan, dan motivasi Anda melamar posisi $roleLabel$companyLabel.';
+    }
     _currentIndex = 0;
     _completedAnswers.clear();
     _answerElapsed = Duration.zero;
@@ -202,29 +233,68 @@ class _InterviewScreenState extends State<InterviewScreen> {
   }
 
   Future<void> _handleGazeOrIdentityViolation(String reason) async {
-    if (!_isRecording || _isDialogOpen || !mounted) return;
+    // Pengawasan & perhitungan peringatan aktif sepanjang sesi wawancara
+    // (termasuk sebelum user mulai berbicara) untuk mencegah kecurangan.
+    if (_isTerminated || _isEvaluating || _isDialogOpen || !mounted) {
+      return;
+    }
     _gazeWarningCount += 1;
     _proctoringController.pauseDetection();
     _isDialogOpen = true;
+
+    if (_gazeWarningCount > _maxWarnings) {
+      _isTerminated = true;
+      await _stopRecording(
+        reason: 'Wawancara ditutup otomatis karena melewati batas 3 peringatan.',
+      );
+      await _proctoringController.releaseCamera();
+      if (!mounted) return;
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Wawancara Ditutup Otomatis'),
+          content: Text(
+            '$reason\n\n'
+            'Kamu telah melewati batas maksimal $_maxWarnings peringatan pengawasan. '
+            'Sesi wawancara otomatis ditutup dan kamu harus mengulang wawancara dari awal.',
+          ),
+          actions: [
+            FilledButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('Ulangi Wawancara'),
+            ),
+          ],
+        ),
+      );
+      _isDialogOpen = false;
+      if (mounted) {
+        Navigator.of(context).maybePop();
+      }
+      return;
+    }
+
+    final remaining = _maxWarnings - _gazeWarningCount;
     await showDialog<void>(
       context: context,
       barrierDismissible: false,
       builder: (dialogContext) => AlertDialog(
-        title: const Text('Perhatian Fokus Mata & Wajah'),
+        title: Text('Peringatan $_gazeWarningCount dari $_maxWarnings'),
         content: Text(
           '$reason\n\n'
-          'Saat wawancara berlangsung, tatap lurus ke kamera dan pastikan wajah sesuai akun terdaftar.',
+          'Tatap lurus ke kamera dan pastikan wajah sesuai akun terdaftar. '
+          '${remaining > 0 ? 'Sisa toleransi: $remaining peringatan lagi.' : 'Pelanggaran berikutnya akan menutup wawancara secara otomatis.'}',
         ),
         actions: [
           FilledButton(
             onPressed: () => Navigator.of(dialogContext).pop(),
-            child: const Text('Lanjutkan Menjawab'),
+            child: const Text('Mengerti & Lanjutkan'),
           ),
         ],
       ),
     );
     _isDialogOpen = false;
-    if (mounted) _proctoringController.resumeDetection();
+    if (mounted && !_isTerminated) _proctoringController.resumeDetection();
   }
 
   Future<void> _handleCameraObstructed() async {
@@ -455,8 +525,40 @@ class _InterviewScreenState extends State<InterviewScreen> {
     );
 
     if (_currentIndex < _questions.length - 1) {
+      final nextIndex = _currentIndex + 1;
+      // Sebelum Pertanyaan 5 (Adaptive Follow-Up), hasilkan pertanyaan dinamis
+      // berdasarkan jawaban kandidat pada pertanyaan 1-4.
+      if (nextIndex == _totalQuestions - 1) {
+        final targetApp =
+            widget.appState.applicationById(widget.jobApplicationId) ??
+                (widget.appState.applications.isNotEmpty
+                    ? widget.appState.applications.first
+                    : null);
+        final dynamicFollowUp = await widget.appState.aiRepository
+            .generateAdaptiveFollowUpQuestion(
+          track: track,
+          companyName: targetApp?.companyName,
+          position: targetApp?.position,
+          targetJobRequirements: targetApp?.requirementsSummary,
+          previousAnswers: _completedAnswers
+              .asMap()
+              .entries
+              .map(
+                (e) => {
+                  'stage': _stageLabels[e.key],
+                  'question': e.value.question,
+                  'transcript': e.value.transcript,
+                },
+              )
+              .toList(),
+        );
+        if (dynamicFollowUp != null && dynamicFollowUp.isNotEmpty) {
+          _questions[nextIndex] = dynamicFollowUp;
+        }
+      }
+      if (!mounted) return;
       setState(() {
-        _currentIndex += 1;
+        _currentIndex = nextIndex;
         _answerElapsed = Duration.zero;
         _finalTranscript = '';
         _partialTranscript = '';
@@ -465,25 +567,31 @@ class _InterviewScreenState extends State<InterviewScreen> {
       return;
     }
 
-    // Semua 5 soal terjawab -> nilai keseluruhan sesi wawancara oleh AI!
-    final cameraFocusPercent = _totalFocusFrames > 0
+    // Semua 5 soal terjawab -> nilai keseluruhan sesi wawancara berdasarkan data aktual!
+    // Jika kamera tidak merekam frame aktual, kirim null (JANGAN pakai skor buatan).
+    final int? cameraFocusPercent = _totalFocusFrames > 0
         ? (((_focusedFrames / _totalFocusFrames) * 100) -
                 (_gazeWarningCount * 6))
             .round()
-            .clamp(35, 100)
-        : 88;
+            .clamp(0, 100)
+        : null;
+
+    final totalDurationSeconds = _completedAnswers.fold<int>(
+      0,
+      (sum, entry) => sum + entry.duration.inSeconds,
+    );
 
     final combinedPrompt = _completedAnswers
         .asMap()
         .entries
-        .map((e) => 'Soal ${e.key + 1}: ${e.value.question}')
+        .map((e) => 'Soal ${e.key + 1} (${_stageLabels[e.key]}): ${e.value.question}')
         .join('\n');
     final combinedResponse = _completedAnswers
         .asMap()
         .entries
         .map(
           (e) =>
-              'Jawaban ${e.key + 1} (${formatStopwatch(e.value.duration)}): ${e.value.transcript}',
+              'Jawaban ${e.key + 1} (${formatStopwatch(e.value.duration)} / maks ${_stageMaxDurationSeconds[e.key]} dtk): ${e.value.transcript}',
         )
         .join('\n\n');
 
@@ -493,10 +601,17 @@ class _InterviewScreenState extends State<InterviewScreen> {
       question: combinedPrompt,
       transcript: combinedResponse,
       cameraFocusPercent: cameraFocusPercent,
+      totalDurationSeconds: totalDurationSeconds,
+      jobApplicationId: widget.jobApplicationId,
     );
     if (!mounted) return;
     setState(() => _isEvaluating = false);
-    widget.appState.saveInterviewEvaluation(evaluation);
+    final serverUtc = await widget.appState.syncServerUtcTime();
+    widget.appState.saveInterviewEvaluation(
+      evaluation,
+      applicationId: widget.jobApplicationId,
+      serverNowUtc: serverUtc,
+    );
   }
 
   @override

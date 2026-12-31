@@ -5,6 +5,10 @@ import 'package:langkah_karier/app/state/proposal_models.dart';
 import 'package:langkah_karier/app/theme/app_colors.dart';
 import 'package:langkah_karier/core/widgets/editorial_stagger.dart';
 import 'package:langkah_karier/core/widgets/veruji_stitch_widgets.dart';
+import 'package:langkah_karier/features/assessment/presentation/competency_prep_screen.dart';
+import 'package:langkah_karier/features/home/presentation/daily_quest_screen.dart';
+import 'package:langkah_karier/features/home/presentation/review_h1_screen.dart';
+import 'package:langkah_karier/features/interview/presentation/interview_screen.dart';
 import 'package:langkah_karier/features/level_map/domain/level_node.dart';
 import 'package:skeletonizer/skeletonizer.dart';
 
@@ -30,9 +34,79 @@ class _JobTrackerScreenState extends State<JobTrackerScreen> {
   final TextEditingController _positionController = TextEditingController();
   final TextEditingController _reqController = TextEditingController();
   bool _isScanningJobPhoto = false;
+  bool _isAnalyzingManualJob = false;
   String? _scannedFileName;
   List<String> _scannedKeyRequirements = const <String>[];
   CareerTrack? _scannedTrack;
+  JobRequirementAnalysis? _manualJobAnalysis;
+  DateTime? _selectedInterviewDate;
+
+  Future<void> _analyzeManualRequirements() async {
+    final reqText = _reqController.text.trim();
+    if (reqText.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Masukkan atau tempel kriteria lowongan terlebih dahulu.'),
+        ),
+      );
+      return;
+    }
+    setState(() => _isAnalyzingManualJob = true);
+    final analysis = await widget.appState.aiRepository.analyzeJobRequirements(
+      companyName: _companyController.text.trim(),
+      position: _positionController.text.trim(),
+      track: _scannedTrack ??
+          widget.appState.selectedTrack ??
+          CareerTrack.frontend,
+      requirementsText: reqText,
+    );
+    if (!mounted) return;
+    setState(() {
+      _isAnalyzingManualJob = false;
+      if (analysis != null) {
+        _manualJobAnalysis = analysis.copyWith(confirmed: true);
+        _scannedTrack = analysis.track;
+        if (_positionController.text.trim().isEmpty &&
+            analysis.position.trim().isNotEmpty) {
+          _positionController.text = analysis.position.trim();
+        }
+      }
+    });
+    if (analysis == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Layanan analisis AI sedang sibuk. Kriteria manual tetap bisa disimpan.',
+          ),
+        ),
+      );
+    }
+  }
+
+  Future<void> _pickInterviewDate({JobApplication? existing}) async {
+    final now = DateTime.now();
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: existing?.interviewDate ??
+          _selectedInterviewDate ??
+          now.add(const Duration(days: 2)),
+      firstDate: now,
+      lastDate: now.add(const Duration(days: 365)),
+    );
+    if (picked == null || !mounted) return;
+    if (existing != null) {
+      widget.appState.setApplicationInterviewDate(existing.id, picked);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Jadwal wawancara ${existing.companyName} diperbarui. Review H-1 otomatis menyesuaikan.',
+          ),
+        ),
+      );
+    } else {
+      setState(() => _selectedInterviewDate = picked);
+    }
+  }
 
   Future<void> _pickAndScanJobPhoto() async {
     if (_isScanningJobPhoto) return;
@@ -346,9 +420,79 @@ class _JobTrackerScreenState extends State<JobTrackerScreen> {
           minLines: 3,
           maxLines: 5,
           decoration: const InputDecoration(
-            hintText: 'Job requirements hasil scan AI (bisa diedit manual)...',
+            hintText:
+                'Tempel atau tulis kriteria lowongan kerja (bahasa, framework, tanggung jawab, kualifikasi)...',
           ),
         ),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed:
+                    _isAnalyzingManualJob ? null : _analyzeManualRequirements,
+                icon: Icon(
+                  _isAnalyzingManualJob
+                      ? Icons.hourglass_top_rounded
+                      : Icons.auto_awesome_outlined,
+                  size: 18,
+                ),
+                label: Text(
+                  _isAnalyzingManualJob
+                      ? 'Menganalisis...'
+                      : 'Analisis Kriteria AI',
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            OutlinedButton.icon(
+              onPressed: () => _pickInterviewDate(),
+              icon: const Icon(Icons.event_outlined, size: 18),
+              label: Text(
+                _selectedInterviewDate == null
+                    ? 'Jadwal'
+                    : '${_selectedInterviewDate!.day}/${_selectedInterviewDate!.month}',
+              ),
+            ),
+          ],
+        ),
+        if (_manualJobAnalysis != null) ...[
+          const SizedBox(height: 12),
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: AppColors.softGreen,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: AppColors.primary),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Hasil Analisis AI (Terkonfirmasi)',
+                  style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                        color: AppColors.primaryDark,
+                        fontWeight: FontWeight.w700,
+                      ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  _manualJobAnalysis!.summary,
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                if (_manualJobAnalysis!.coreTestTopics.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    'Kompetensi utama yang akan diuji: ${_manualJobAnalysis!.coreTestTopics.join(', ')}',
+                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                          color: AppColors.textPrimary,
+                        ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
         const SizedBox(height: 18),
         SizedBox(
           width: double.infinity,
@@ -375,11 +519,15 @@ class _JobTrackerScreenState extends State<JobTrackerScreen> {
                       widget.appState.selectedTrack ??
                       CareerTrack.frontend,
                   appliedAtLabel: 'Hari ini',
-                  status: ApplicationStatus.waiting,
+                  status: _selectedInterviewDate != null
+                      ? ApplicationStatus.interview
+                      : ApplicationStatus.waiting,
                   requirementsSummary: _reqController.text.trim().isEmpty
                       ? 'Lowongan temuan pengguna.'
                       : _reqController.text.trim(),
                   isFromAiRecommendation: _scannedFileName != null,
+                  interviewDate: _selectedInterviewDate,
+                  jobAnalysis: _manualJobAnalysis,
                 ),
               );
               _companyController.clear();
@@ -389,12 +537,14 @@ class _JobTrackerScreenState extends State<JobTrackerScreen> {
                 _scannedFileName = null;
                 _scannedKeyRequirements = const <String>[];
                 _scannedTrack = null;
+                _manualJobAnalysis = null;
+                _selectedInterviewDate = null;
                 _subTab = 2;
               });
               ScaffoldMessenger.of(context).showSnackBar(
                 const SnackBar(
                   content: Text(
-                    'Lowongan & job requirements disimpan. Soal tes & wawancara kini menyesuaikan syarat ini.',
+                    'Lowongan & job requirements disimpan. Soal Tes Kompeten & Wawancara kini menyesuaikan syarat ini.',
                   ),
                 ),
               );
@@ -456,63 +606,203 @@ class _JobTrackerScreenState extends State<JobTrackerScreen> {
         ),
         const SizedBox(height: 14),
         for (final app in applications) ...[
+          _buildApplicationCard(context, app),
+          const SizedBox(height: 12),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildApplicationCard(BuildContext context, JobApplication app) {
+    final dq = widget.appState.dailyQuestAvailabilityFor(applicationId: app.id);
+    final h1Open = widget.appState.isH1ReviewAvailableFor(app);
+    final canTakeCompetency = widget.appState.isFinalCompetencyUnlocked;
+
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: AppColors.surface,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
           InkWell(
             onTap: () => _showStatusPicker(context, app),
-            borderRadius: BorderRadius.circular(18),
-            child: Container(
-              padding: const EdgeInsets.all(16),
-              decoration: BoxDecoration(
-                color: AppColors.surface,
-                borderRadius: BorderRadius.circular(18),
-              ),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          app.position,
-                          style: Theme.of(context).textTheme.titleSmall,
-                        ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        app.position,
+                        style: Theme.of(context).textTheme.titleSmall,
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        '${app.companyName} · ${app.appliedAtLabel}',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                      if (app.interviewDate != null) ...[
                         const SizedBox(height: 3),
                         Text(
-                          '${app.companyName} · ${app.appliedAtLabel}',
-                          style: Theme.of(context).textTheme.bodySmall,
+                          'Jadwal wawancara: ${app.interviewDate!.day}/${app.interviewDate!.month}/${app.interviewDate!.year}',
+                          style: Theme.of(context)
+                              .textTheme
+                              .labelSmall
+                              ?.copyWith(color: AppColors.primaryInk),
                         ),
                       ],
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: app.status == ApplicationStatus.accepted ||
+                            app.status == ApplicationStatus.interview
+                        ? AppColors.mintSoft
+                        : AppColors.background,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    app.status.label,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: AppColors.textPrimary,
                     ),
                   ),
-                  const SizedBox(width: 8),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 5,
-                    ),
-                    decoration: BoxDecoration(
-                      color: app.status == ApplicationStatus.accepted ||
-                              app.status == ApplicationStatus.interview
-                          ? AppColors.mintSoft
-                          : AppColors.background,
-                      borderRadius: BorderRadius.circular(999),
-                    ),
-                    child: Text(
-                      app.status.label,
-                      style: const TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        color: AppColors.textPrimary,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
+                ),
+              ],
             ),
           ),
           const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              ActionChip(
+                label: Text(
+                  app.competencyPassed
+                      ? 'Kompeten (${app.latestCompetencyScore?.toStringAsFixed(2) ?? "90+"})'
+                      : (canTakeCompetency
+                          ? 'Tes Kompeten'
+                          : 'Tes Kompeten (${widget.appState.completedLevelCount}/6 Bab)'),
+                ),
+                onPressed: () {
+                  if (!canTakeCompetency) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text(
+                          'Selesaikan minimal 6 bab di Pusat Pembelajaran untuk membuka Tes Kompeten.',
+                        ),
+                      ),
+                    );
+                    return;
+                  }
+                  Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => CompetencyPrepScreen(
+                        appState: widget.appState,
+                        levelNode: const LevelNode(
+                          level: 6,
+                          title: 'Tes Kompeten',
+                          topicSummary: 'Kriteria Lowongan Kerja',
+                          status: LevelStatus.unlocked,
+                        ),
+                        isFinalCompetencyExam: true,
+                        customJobRequirements: app.requirementsSummary,
+                        jobApplicationId: app.id,
+                        companyName: app.companyName,
+                        position: app.position,
+                      ),
+                    ),
+                  );
+                },
+              ),
+              ActionChip(
+                label: Text(
+                  app.competencyPassed
+                      ? (app.interviewCompleted
+                          ? 'Wawancara (Selesai)'
+                          : 'Mulai Wawancara')
+                      : 'Wawancara (Terkunci)',
+                ),
+                onPressed: () {
+                  if (!app.competencyPassed) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text(
+                          'Lulus Tes Kompeten (nilai minimal 90) untuk lowongan ini agar Wawancara terbuka.',
+                        ),
+                      ),
+                    );
+                    return;
+                  }
+                  Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => Scaffold(
+                        appBar: AppBar(title: const Text('Wawancara Verbal')),
+                        body: InterviewScreen(
+                          appState: widget.appState,
+                          jobApplicationId: app.id,
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+              ActionChip(
+                label: Text(
+                  dq.isUnlocked
+                      ? (dq.isCompletedToday
+                          ? 'Daily Quest (Selesai)'
+                          : 'Daily Quest (${dq.recommendedQuestionCount} Soal)')
+                      : 'Daily Quest (Terkunci)',
+                ),
+                onPressed: () {
+                  if (!dq.isUnlocked) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(content: Text(dq.reason)),
+                    );
+                    return;
+                  }
+                  Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => DailyQuestScreen(
+                        appState: widget.appState,
+                        applicationId: app.id,
+                      ),
+                    ),
+                  );
+                },
+              ),
+              if (h1Open)
+                ActionChip(
+                  label: const Text('Review H-1'),
+                  onPressed: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => ReviewH1Screen(
+                          appState: widget.appState,
+                          application: app,
+                        ),
+                      ),
+                    );
+                  },
+                ),
+            ],
+          ),
         ],
-      ],
+      ),
     );
   }
 
@@ -548,6 +838,55 @@ class _JobTrackerScreenState extends State<JobTrackerScreen> {
                       Navigator.of(sheetContext).pop();
                     },
                   ),
+                const Divider(),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.event_outlined),
+                  title: const Text('Atur / Ubah Jadwal Wawancara Perusahaan'),
+                  onTap: () {
+                    Navigator.of(sheetContext).pop();
+                    _pickInterviewDate(existing: application);
+                  },
+                ),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(
+                    Icons.delete_outline,
+                    color: AppColors.danger,
+                  ),
+                  title: const Text(
+                    'Hapus Lamaran',
+                    style: TextStyle(color: AppColors.danger),
+                  ),
+                  onTap: () async {
+                    Navigator.of(sheetContext).pop();
+                    final confirm = await showDialog<bool>(
+                      context: context,
+                      builder: (dCtx) => AlertDialog(
+                        title: const Text('Hapus lamaran ini?'),
+                        content: Text(
+                          'Lamaran ${application.position} di ${application.companyName} akan dihapus dari riwayat.',
+                        ),
+                        actions: [
+                          TextButton(
+                            onPressed: () => Navigator.of(dCtx).pop(false),
+                            child: const Text('Batal'),
+                          ),
+                          FilledButton(
+                            onPressed: () => Navigator.of(dCtx).pop(true),
+                            style: FilledButton.styleFrom(
+                              backgroundColor: AppColors.danger,
+                            ),
+                            child: const Text('Hapus'),
+                          ),
+                        ],
+                      ),
+                    );
+                    if (confirm == true) {
+                      widget.appState.deleteApplication(application.id);
+                    }
+                  },
+                ),
               ],
             ),
           ),

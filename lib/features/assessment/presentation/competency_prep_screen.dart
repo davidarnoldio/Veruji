@@ -19,11 +19,21 @@ class CompetencyPrepScreen extends StatefulWidget {
     required this.appState,
     required this.levelNode,
     this.initialTab = 0,
+    this.isFinalCompetencyExam = false,
+    this.customJobRequirements,
+    this.jobApplicationId,
+    this.companyName,
+    this.position,
   });
 
   final AppState appState;
   final LevelNode levelNode;
   final int initialTab;
+  final bool isFinalCompetencyExam;
+  final String? customJobRequirements;
+  final String? jobApplicationId;
+  final String? companyName;
+  final String? position;
 
   @override
   State<CompetencyPrepScreen> createState() => _CompetencyPrepScreenState();
@@ -67,6 +77,23 @@ class _CompetencyPrepScreenState extends State<CompetencyPrepScreen> {
           builder: (_) => AssessmentScreen(
             appState: widget.appState,
             levelNode: widget.levelNode,
+            isFinalCompetencyExam: widget.isFinalCompetencyExam,
+            customJobRequirements: widget.customJobRequirements,
+            jobApplicationId: widget.jobApplicationId,
+            companyName: widget.companyName,
+            position: widget.position,
+          ),
+        ),
+      );
+      return;
+    }
+
+    if (!widget.appState
+        .isInterviewUnlockedForApplication(widget.jobApplicationId)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Tes Wawancara terkunci. Lulus Tes Kompeten (nilai minimal 90) terlebih dahulu untuk lowongan ini.',
           ),
         ),
       );
@@ -77,7 +104,10 @@ class _CompetencyPrepScreenState extends State<CompetencyPrepScreen> {
       MaterialPageRoute<void>(
         builder: (_) => Scaffold(
           appBar: AppBar(title: const Text('Wawancara Verbal')),
-          body: InterviewScreen(appState: widget.appState),
+          body: InterviewScreen(
+            appState: widget.appState,
+            jobApplicationId: widget.jobApplicationId,
+          ),
         ),
       ),
     );

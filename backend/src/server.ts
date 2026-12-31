@@ -9,9 +9,22 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 
+function sanitizeEnv(value: string | undefined): string {
+  return (value ?? '')
+    .replace(/[\u200B-\u200D\uFEFF\r\n]/g, '')
+    .trim();
+}
+
 const PORT = Number(process.env.PORT ?? 8080);
-const MODEL = process.env.GEMINI_MODEL ?? 'gemini-2.5-flash';
-const apiKey = process.env.GEMINI_API_KEY;
+const rawModel = sanitizeEnv(process.env.GEMINI_MODEL);
+const MODEL =
+  !rawModel || rawModel === 'gemini-2.5-flash'
+    ? 'gemini-3.5-flash-lite'
+    : rawModel;
+const apiKey = sanitizeEnv(process.env.GEMINI_API_KEY).replace(
+  /[^\x21-\x7E]/g,
+  '',
+);
 
 if (!apiKey) {
   console.warn(
@@ -19,7 +32,7 @@ if (!apiKey) {
   );
 }
 
-const ai = new GoogleGenAI({ apiKey: apiKey ?? '' });
+const ai = new GoogleGenAI({ apiKey });
 
 type Difficulty = 'easy' | 'medium' | 'hard';
 type QuestionType = 'essay' | 'syntaxCompletion';
@@ -40,8 +53,149 @@ interface AssessmentSession {
   sessionId: string;
   track: string;
   level: number;
+  mode: string;
   questions: StoredQuestion[];
   createdAt: number;
+  status: 'ready' | 'in_progress' | 'submitted' | 'pending_grading' | 'graded' | 'disqualified';
+  gradedResult?: Record<string, unknown>;
+}
+
+const COMPETENCY_CONFIG = {
+  mode: 'competency',
+  requiredCompletedChapters: 6,
+  questionCount: 8,
+  totalDurationSeconds: 5400,
+  passingScoreMilli: 90000,
+  maximumScoreMilli: 100000,
+  maximumBonusMilli: 5000,
+  groups: {
+    easy: {
+      questionCount: 2,
+      durationSeconds: 600,
+      weight: 0.1,
+      pointsPerCorrectMilli: 5000,
+      bonusThresholdMs: 510 * 1000,
+      bonusPerCorrectMilli: 250,
+    },
+    medium: {
+      questionCount: 4,
+      durationSeconds: 1800,
+      weight: 0.3,
+      pointsPerCorrectMilli: 7500,
+      bonusThresholdMs: 1530 * 1000,
+      bonusPerCorrectMilli: 375,
+    },
+    hard: {
+      questionCount: 2,
+      durationSeconds: 3000,
+      weight: 0.6,
+      pointsPerCorrectMilli: 30000,
+      bonusThresholdMs: 2550 * 1000,
+      bonusPerCorrectMilli: 1500,
+    },
+  },
+} as const;
+
+function isCompetencyMode(mode: string): boolean {
+  return mode === 'competency' || mode === 'tes_kompeten_akhir';
+}
+
+function computeCompetencyScore(input: {
+  easyCorrectCount: number;
+  easyElapsedMs: number;
+  mediumCorrectCount: number;
+  mediumElapsedMs: number;
+  hardCorrectCount: number;
+  hardElapsedMs: number;
+  disqualified?: boolean;
+}) {
+  const disqualified = Boolean(input.disqualified);
+  const calcGroup = (
+    diff: Difficulty,
+    correctRaw: number,
+    elapsedRawMs: number,
+  ) => {
+    const cfg = COMPETENCY_CONFIG.groups[diff];
+    const correctCount = disqualified
+      ? 0
+      : Math.max(0, Math.min(cfg.questionCount, Math.trunc(correctRaw)));
+    const elapsedMilliseconds = Math.max(0, Math.trunc(elapsedRawMs));
+    // Wajib operator < (eksklusif), bukan <=
+    const bonusEligible = !disqualified && elapsedMilliseconds < cfg.bonusThresholdMs;
+    const baseScoreMilli = correctCount * cfg.pointsPerCorrectMilli;
+    const bonusScoreMilli = bonusEligible
+      ? correctCount * cfg.bonusPerCorrectMilli
+      : 0;
+    return {
+      difficulty: diff,
+      totalQuestions: cfg.questionCount,
+      correctCount,
+      elapsedMilliseconds,
+      baseScoreMilli,
+      bonusScoreMilli,
+      baseScore: baseScoreMilli / 1000,
+      bonusScore: bonusScoreMilli / 1000,
+      bonusEligible,
+    };
+  };
+
+  const easy = calcGroup('easy', input.easyCorrectCount, input.easyElapsedMs);
+  const medium = calcGroup('medium', input.mediumCorrectCount, input.mediumElapsedMs);
+  const hard = calcGroup('hard', input.hardCorrectCount, input.hardElapsedMs);
+
+  if (disqualified) {
+    return {
+      easy,
+      medium,
+      hard,
+      totalBaseScoreMilli: 0,
+      totalEligibleBonusMilli: 0,
+      appliedBonusMilli: 0,
+      finalScoreMilli: 0,
+      totalBaseScore: 0,
+      totalEligibleBonus: 0,
+      appliedBonus: 0,
+      actualFinalScore: 0,
+      formattedFinalScore: '0.00',
+      passed: false,
+      disqualified: true,
+    };
+  }
+
+  const totalBaseScoreMilli =
+    easy.baseScoreMilli + medium.baseScoreMilli + hard.baseScoreMilli;
+  const totalEligibleBonusMilli =
+    easy.bonusScoreMilli + medium.bonusScoreMilli + hard.bonusScoreMilli;
+  const appliedBonusMilli =
+    totalBaseScoreMilli >= COMPETENCY_CONFIG.maximumScoreMilli
+      ? 0
+      : Math.min(
+          totalEligibleBonusMilli,
+          COMPETENCY_CONFIG.maximumScoreMilli - totalBaseScoreMilli,
+        );
+  const finalScoreMilli = Math.min(
+    COMPETENCY_CONFIG.maximumScoreMilli,
+    totalBaseScoreMilli + appliedBonusMilli,
+  );
+  const actualFinalScore = finalScoreMilli / 1000;
+  const passed = finalScoreMilli >= COMPETENCY_CONFIG.passingScoreMilli;
+
+  return {
+    easy,
+    medium,
+    hard,
+    totalBaseScoreMilli,
+    totalEligibleBonusMilli,
+    appliedBonusMilli,
+    finalScoreMilli,
+    totalBaseScore: totalBaseScoreMilli / 1000,
+    totalEligibleBonus: totalEligibleBonusMilli / 1000,
+    appliedBonus: appliedBonusMilli / 1000,
+    actualFinalScore,
+    formattedFinalScore: actualFinalScore.toFixed(2),
+    passed,
+    disqualified: false,
+  };
 }
 
 // Penyimpanan sesi aktif, bank soal lintas pengguna (hemat biaya AI), & batas percobaan.
@@ -189,6 +343,7 @@ function saveToQuestionBank(
 }
 
 function questionCountFor(level: number, mode: string): number {
+  if (isCompetencyMode(mode)) return COMPETENCY_CONFIG.questionCount;
   if (mode === 'daily_quest') return 4;
   if (level <= 3) return 3;
   if (level <= 9) return 4;
@@ -199,7 +354,12 @@ function difficultyPlanFor(
   level: number,
   adaptiveDifficulty: Difficulty,
   count: number,
+  mode = 'tes_belajar',
 ): Difficulty[] {
+  // Spesifikasi resmi Tes Kompeten: 8 soal dengan distribusi wajib 2-4-2
+  if (isCompetencyMode(mode)) {
+    return ['easy', 'easy', 'medium', 'medium', 'medium', 'medium', 'hard', 'hard'];
+  }
   // Standarisasi Proposal Veruji: Level 1 selalu 3 soal (mudah, sedang, sulit).
   if (level === 1 && count === 3) {
     return ['easy', 'medium', 'hard'];
@@ -340,8 +500,8 @@ const OTP_RESEND_COOLDOWN_MS = 60 * 1000; // 60 detik
 const OTP_MAX_ATTEMPTS = 5;
 const OTP_MAX_RESENDS = 3;
 const OTP_SIGNING_SECRET =
-  process.env.OTP_SIGNING_SECRET ??
-  process.env.GEMINI_API_KEY ??
+  sanitizeEnv(process.env.OTP_SIGNING_SECRET) ||
+  apiKey ||
   'veruji-otp-signing-secret-v1';
 
 function hashOtp(code: string, salt: string): string {
@@ -384,8 +544,8 @@ async function deliverOtpViaGmail(
   code: string,
   purpose: string,
 ): Promise<void> {
-  const user = process.env.GMAIL_USER?.trim();
-  const pass = process.env.GMAIL_APP_PASSWORD?.trim();
+  const user = sanitizeEnv(process.env.GMAIL_USER);
+  const pass = sanitizeEnv(process.env.GMAIL_APP_PASSWORD);
   if (!user || !pass) {
     throw new Error(
       'Pengiriman OTP Gmail belum dikonfigurasi (isi GMAIL_USER dan GMAIL_APP_PASSWORD di backend/.env).',
@@ -597,7 +757,96 @@ app.get('/health', (_req, res) => {
     ok: true,
     service: 'veruji-backend',
     geminiConfigured: Boolean(apiKey),
+    model: MODEL,
   });
+});
+
+app.get('/api/time/utc', (_req, res) => {
+  const now = new Date();
+  const utcDateKey = now.toISOString().slice(0, 10);
+  const nextReset = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 0, 0),
+  );
+  res.json({
+    utcIso: now.toISOString(),
+    utcDateKey,
+    unixMs: now.getTime(),
+    nextUtcResetIso: nextReset.toISOString(),
+  });
+});
+
+app.post('/api/jobs/analyze', async (req, res) => {
+  try {
+    if (!apiKey) {
+      res.status(503).json({ error: 'GEMINI_API_KEY belum dikonfigurasi di server.' });
+      return;
+    }
+
+    const {
+      companyName = '',
+      position = '',
+      track = 'frontend',
+      requirementsText = '',
+    } = req.body ?? {};
+
+    const cleanedText = String(requirementsText).trim();
+    if (!cleanedText) {
+      res.status(400).json({ error: 'Deskripsi/kriteria lowongan wajib diisi.' });
+      return;
+    }
+
+    const jobAnalyzeSchema = {
+      type: 'object',
+      properties: {
+        position: { type: 'string' },
+        track: { type: 'string', enum: ['frontend', 'backend', 'mobile', 'uiux'] },
+        summary: { type: 'string' },
+        technicalCompetencies: { type: 'array', items: { type: 'string' } },
+        theoreticalCompetencies: { type: 'array', items: { type: 'string' } },
+        practicalSkills: { type: 'array', items: { type: 'string' } },
+        languages: { type: 'array', items: { type: 'string' } },
+        frameworks: { type: 'array', items: { type: 'string' } },
+        responsibilities: { type: 'array', items: { type: 'string' } },
+        coreTestTopics: { type: 'array', items: { type: 'string' } },
+      },
+      required: [
+        'position',
+        'track',
+        'summary',
+        'technicalCompetencies',
+        'theoreticalCompetencies',
+        'practicalSkills',
+        'languages',
+        'frameworks',
+        'responsibilities',
+        'coreTestTopics',
+      ],
+    };
+
+    const response = await ai.models.generateContent({
+      model: MODEL,
+      contents: [
+        'Kamu adalah analis karier TI VERUJI. Analisis informasi lowongan pekerjaan berikut secara terstruktur dalam bahasa Indonesia.',
+        `Perusahaan: ${companyName || 'Tidak disebutkan'}`,
+        `Posisi: ${position || 'Tidak disebutkan'}`,
+        `Bidang awal: ${track}`,
+        `Deskripsi & persyaratan lowongan:\n${cleanedText}`,
+        'Ekstrak kompetensi teknis, kompetensi teori, kemampuan praktis, bahasa pemrograman, framework, tanggung jawab, dan kompetensi utama yang wajib diuji pada Tes Kompeten.',
+      ].join('\n'),
+      config: {
+        responseMimeType: 'application/json',
+        responseJsonSchema: jobAnalyzeSchema,
+      },
+    });
+
+    const parsed = JSON.parse(response.text ?? '{}');
+    res.json(parsed);
+  } catch (err) {
+    console.error('[jobs/analyze]', err);
+    res.status(503).json({
+      error: 'Layanan analisis lowongan AI sedang tidak tersedia. Silakan coba lagi.',
+    });
+  }
 });
 
 app.post('/api/jobs/scan-screenshot', async (req, res) => {
@@ -760,7 +1009,9 @@ app.post('/api/assessment/generate', async (req, res) => {
       Number(level),
       adaptiveDifficulty as Difficulty,
       count,
+      String(mode),
     );
+    const isFinalExam = isCompetencyMode(String(mode));
 
     const bucketKey = `${track}:L${level}:${mode}:${adaptiveDifficulty}`;
     const hasCustomContext =
@@ -802,7 +1053,9 @@ app.post('/api/assessment/generate', async (req, res) => {
 
         const prompt = [
           'Kamu adalah pembuat soal asesmen karier TI untuk aplikasi Veruji dalam bahasa Indonesia.',
-          `Bidang karier: ${track}. Bab/Level AKTIF: ${level} dari 10. Mode: ${mode}.`,
+          isFinalExam
+            ? `UJIAN TES KOMPETEN AKHIR (8 soal, 90 menit: 2 Mudah 10 mnt, 4 Sedang 30 mnt, 2 Sulit 50 mnt). Bidang: ${track}.`
+            : `Bidang karier: ${track}. Bab/Level AKTIF: ${level} dari 10. Mode: ${mode}.`,
           `Buat tepat ${needed} soal BARU & UNIK dengan urutan tingkat kesulitan: ${remainingPlan.join(', ')}.`,
           `ID variasi acak sesi: ${crypto.randomUUID()} (percobaan verifikasi #${pass + 1}).`,
           'ATURAN WAJIB (SANGAT KETAT):',
@@ -810,15 +1063,17 @@ app.post('/api/assessment/generate', async (req, res) => {
           '- Untuk "syntaxCompletion", isi codeBefore dan codeAfter dengan potongan kode realistis di mana pengguna cukup melengkapi bagian sintaks yang kosong.',
           '- Untuk "essay", kosongkan codeBefore dan codeAfter.',
           '- Sertakan "rubric" penilaian objektif yang jelas untuk setiap soal.',
-          `- FOKUS KHUSUS BAB/LEVEL ${level}: Jangan membuat soal umum yang biasanya muncul di bab/level lain; fokus spesifik pada materi bab ${level} ini saja.`,
-          moduleMaterialContext
+          isFinalExam
+            ? '- KHUSUS TES KOMPETEN AKHIR: Semua soal WAJIB disusun MURNI berdasarkan analisis kriteria lowongan kerja yang diinputkan pengguna (BUKAN dari modul pembelajaran). Soal tingkat "hard" (Sulit) harus menguji skenario produksi nyata yang menjadi penentu utama kelulusan kompeten.'
+            : `- FOKUS KHUSUS BAB/LEVEL ${level}: Jangan membuat soal umum yang biasanya muncul di bab/level lain; fokus spesifik pada materi bab ${level} ini saja.`,
+          !isFinalExam && moduleMaterialContext
             ? `- WAJIB SELARAS DENGAN MATERI BAB ${level} BERIKUT:\n${moduleMaterialContext}`
             : '',
           retrainTopics.length > 0
             ? `- Sisipkan sudut pandang/kasus BARU untuk topik latihan ulang: ${retrainTopics.join(', ')}.`
             : '',
           targetJobRequirements
-            ? `- Sesuaikan konteks soal dengan syarat lowongan target: ${targetJobRequirements}.`
+            ? `- KRITERIA LOWONGAN KERJA TARGET (ACUAN UTAMA SOAL): ${targetJobRequirements}.`
             : '',
           forbiddenList.length > 0
             ? `- DILARANG KERAS mengulang, memparafrase, atau memakai skenario/pertanyaan yang mirip dengan daftar soal yang SUDAH PERNAH MUNCUL lintas bab berikut (${forbiddenList.length} soal):\n${forbiddenList.slice(-35).map((p, idx) => `${idx + 1}. ${p}`).join('\n')}`
@@ -885,14 +1140,17 @@ app.post('/api/assessment/generate', async (req, res) => {
       sessionId,
       track: String(track),
       level: Number(level),
+      mode: String(mode),
       questions: storedQuestions,
       createdAt: Date.now(),
+      status: 'in_progress',
     });
 
     // Kirim soal ke Flutter TANPA rubrik/kunci jawaban.
     res.json({
       sessionId,
       source,
+      serverStartedAtUtc: new Date().toISOString(),
       questions: storedQuestions.map(
         ({ rubric: _rubric, ...clientQuestion }) => clientQuestion,
       ),
@@ -910,10 +1168,21 @@ app.post('/api/assessment/grade', async (req, res) => {
       return;
     }
 
-    const { sessionId, answers = [] } = req.body ?? {};
+    const {
+      sessionId,
+      answers = [],
+      groupElapsedMs = {},
+      disqualified = false,
+    } = req.body ?? {};
     const session = sessions.get(String(sessionId));
     if (!session) {
       res.status(404).json({ error: 'Sesi tes tidak ditemukan atau sudah kedaluwarsa.' });
+      return;
+    }
+
+    // Idempotensi: pengiriman ulang tidak menggandakan atau mengubah hasil resmi.
+    if (session.gradedResult) {
+      res.json(session.gradedResult);
       return;
     }
 
@@ -927,6 +1196,37 @@ app.post('/api/assessment/grade', async (req, res) => {
         elapsedSeconds: Number(item.elapsedSeconds ?? 0),
         timedOut: Boolean(item.timedOut),
       });
+    }
+
+    const isFinalExam = isCompetencyMode(session.mode);
+
+    if (disqualified && isFinalExam) {
+      const breakdown = computeCompetencyScore({
+        easyCorrectCount: 0,
+        easyElapsedMs: Number(groupElapsedMs.easy ?? 0),
+        mediumCorrectCount: 0,
+        mediumElapsedMs: Number(groupElapsedMs.medium ?? 0),
+        hardCorrectCount: 0,
+        hardElapsedMs: Number(groupElapsedMs.hard ?? 0),
+        disqualified: true,
+      });
+      const resultPayload = {
+        level: session.level,
+        score: 0,
+        actualScore: 0,
+        formattedScore: '0.00',
+        passed: false,
+        disqualified: true,
+        isFinalCompetencyExam: true,
+        scoreBreakdown: breakdown,
+        completedAtUtc: new Date().toISOString(),
+        nextRecommendedDifficulty: 'medium',
+        evaluations: [],
+      };
+      session.status = 'disqualified';
+      session.gradedResult = resultPayload;
+      res.json(resultPayload);
+      return;
     }
 
     const gradingInput = session.questions.map((q) => {
@@ -947,8 +1247,9 @@ app.post('/api/assessment/grade', async (req, res) => {
       model: MODEL,
       contents: [
         'Nilai setiap jawaban kandidat secara objektif (0-100) berdasarkan rubrik server berikut.',
-        'Jika userAnswer kosong, beri skor 0 dan isCorrect false.',
-        'Jawaban dianggap isCorrect true jika skor >= 80.',
+        'Jika userAnswer kosong, WAJIB beri skor 0 dan isCorrect false.',
+        'Jawaban dianggap isCorrect true HANYA jika memenuhi kriteria kebenaran rubrik (skor >= 80).',
+        'Kembalikan TEPAT satu evaluasi untuk setiap questionId yang diberikan tanpa duplikat.',
         'Berikan feedback singkat 1 kalimat dalam bahasa Indonesia.',
         JSON.stringify(gradingInput),
       ].join('\n'),
@@ -967,14 +1268,107 @@ app.post('/api/assessment/grade', async (req, res) => {
       }>;
     };
 
-    const evals = parsed.evaluations ?? [];
+    const rawEvals = parsed.evaluations ?? [];
+    const expectedIds = new Set(session.questions.map((q) => q.id));
+    const evalMap = new Map<
+      string,
+      { questionId: string; score: number; isCorrect: boolean; feedback: string }
+    >();
+    for (const e of rawEvals) {
+      if (!expectedIds.has(e.questionId) || evalMap.has(e.questionId)) continue;
+      const ans = answerMap.get(e.questionId);
+      const isEmpty = !ans || ans.answer.trim().length === 0;
+      evalMap.set(e.questionId, {
+        questionId: e.questionId,
+        score: isEmpty ? 0 : Math.max(0, Math.min(100, Math.round(e.score))),
+        isCorrect: isEmpty ? false : Boolean(e.isCorrect),
+        feedback: String(e.feedback ?? ''),
+      });
+    }
+
+    if (evalMap.size !== session.questions.length) {
+      session.status = 'pending_grading';
+      res.status(503).json({
+        pendingGrading: true,
+        error:
+          'Hasil evaluasi AI belum lengkap. Jawaban Anda tersimpan dan dapat dinilai ulang.',
+      });
+      return;
+    }
+
+    const evals = session.questions.map((q) => evalMap.get(q.id)!);
+
+    if (isFinalExam) {
+      let easyCorrect = 0;
+      let mediumCorrect = 0;
+      let hardCorrect = 0;
+      let easyFallbackMs = 0;
+      let mediumFallbackMs = 0;
+      let hardFallbackMs = 0;
+
+      for (const q of session.questions) {
+        const ev = evalMap.get(q.id);
+        const ans = answerMap.get(q.id);
+        const elapsedMs = Math.max(0, (ans?.elapsedSeconds ?? 0) * 1000);
+        if (q.difficulty === 'easy') {
+          easyFallbackMs += elapsedMs;
+          if (ev?.isCorrect) easyCorrect += 1;
+        } else if (q.difficulty === 'medium') {
+          mediumFallbackMs += elapsedMs;
+          if (ev?.isCorrect) mediumCorrect += 1;
+        } else {
+          hardFallbackMs += elapsedMs;
+          if (ev?.isCorrect) hardCorrect += 1;
+        }
+      }
+
+      const breakdown = computeCompetencyScore({
+        easyCorrectCount: easyCorrect,
+        easyElapsedMs:
+          typeof groupElapsedMs.easy === 'number'
+            ? groupElapsedMs.easy
+            : easyFallbackMs,
+        mediumCorrectCount: mediumCorrect,
+        mediumElapsedMs:
+          typeof groupElapsedMs.medium === 'number'
+            ? groupElapsedMs.medium
+            : mediumFallbackMs,
+        hardCorrectCount: hardCorrect,
+        hardElapsedMs:
+          typeof groupElapsedMs.hard === 'number'
+            ? groupElapsedMs.hard
+            : hardFallbackMs,
+        disqualified: false,
+      });
+
+      const resultPayload = {
+        level: session.level,
+        score: Math.round(breakdown.actualFinalScore),
+        actualScore: breakdown.actualFinalScore,
+        formattedScore: breakdown.formattedFinalScore,
+        passed: breakdown.passed,
+        disqualified: false,
+        isFinalCompetencyExam: true,
+        hardGroupPassed: breakdown.hard.correctCount === COMPETENCY_CONFIG.groups.hard.questionCount,
+        scoreBreakdown: breakdown,
+        completedAtUtc: new Date().toISOString(),
+        nextRecommendedDifficulty: breakdown.passed ? 'hard' : 'medium',
+        evaluations: evals,
+      };
+      session.status = 'graded';
+      session.gradedResult = resultPayload;
+      res.json(resultPayload);
+      return;
+    }
+
+    // Tes Belajar (Bab 1-10): passing grade 85.
     const totalScore =
       evals.length === 0
         ? 0
         : Math.round(
-            evals.reduce((sum, e) => sum + Math.max(0, Math.min(100, e.score)), 0) /
-              evals.length,
+            evals.reduce((sum, e) => sum + e.score, 0) / evals.length,
           );
+    const passed = totalScore >= 85;
 
     const slowOrTimeoutCount = session.questions.filter((q) => {
       const limit = q.difficulty === 'easy' ? 60 : q.difficulty === 'medium' ? 90 : 120;
@@ -989,18 +1383,77 @@ app.post('/api/assessment/grade', async (req, res) => {
           ? 'medium'
           : 'easy';
 
-    sessions.delete(session.sessionId);
-
-    res.json({
+    const learningPayload = {
       level: session.level,
       score: totalScore,
-      passed: totalScore >= 85,
+      actualScore: totalScore,
+      formattedScore: String(totalScore),
+      passed,
+      isFinalCompetencyExam: false,
+      hardGroupPassed: null,
+      completedAtUtc: new Date().toISOString(),
       nextRecommendedDifficulty,
       evaluations: evals,
-    });
+    };
+    session.status = 'graded';
+    session.gradedResult = learningPayload;
+    res.json(learningPayload);
   } catch (err) {
     console.error('[grade]', err);
-    res.status(500).json({ error: 'Gagal menilai jawaban melalui Gemini API.' });
+    res.status(503).json({
+      pendingGrading: true,
+      error: 'Layanan penilaian AI sedang tidak tersedia. Jawaban Anda tetap aman.',
+    });
+  }
+});
+
+app.post('/api/interview/followup', async (req, res) => {
+  try {
+    if (!apiKey) {
+      res.status(503).json({ error: 'GEMINI_API_KEY belum dikonfigurasi di server.' });
+      return;
+    }
+    const {
+      track = 'frontend',
+      companyName = '',
+      position = '',
+      targetJobRequirements = '',
+      previousAnswers = [],
+    } = req.body ?? {};
+
+    const schema = {
+      type: 'object',
+      properties: {
+        question: { type: 'string' },
+        focusArea: { type: 'string' },
+      },
+      required: ['question', 'focusArea'],
+    };
+
+    const response = await ai.models.generateContent({
+      model: MODEL,
+      contents: [
+        'Kamu adalah pewawancara teknis TI VERUJI. Buat TEPAT 1 pertanyaan lanjutan adaptif (Pertanyaan 5) dalam bahasa Indonesia.',
+        `Bidang: ${track}. Perusahaan: ${companyName || '-'}. Posisi: ${position || '-'}.`,
+        targetJobRequirements
+          ? `Persyaratan lowongan: ${targetJobRequirements}`
+          : '',
+        `Jawaban kandidat pada pertanyaan 1-4:\n${JSON.stringify(previousAnswers)}`,
+        'WAJIB menggali secara spesifik jawaban kandidat sebelumnya (jangan membuat pertanyaan generik).',
+      ]
+        .filter(Boolean)
+        .join('\n'),
+      config: {
+        responseMimeType: 'application/json',
+        responseJsonSchema: schema,
+      },
+    });
+
+    const parsed = JSON.parse(response.text ?? '{}');
+    res.json(parsed);
+  } catch (err) {
+    console.error('[interview/followup]', err);
+    res.status(503).json({ error: 'Gagal membuat pertanyaan lanjutan adaptif.' });
   }
 });
 
@@ -1011,27 +1464,71 @@ app.post('/api/interview/evaluate', async (req, res) => {
       return;
     }
 
-    const { track, question, transcript, cameraFocusPercent = 90 } = req.body ?? {};
+    const {
+      track,
+      question,
+      transcript,
+      cameraFocusPercent = null,
+      totalDurationSeconds = 0,
+    } = req.body ?? {};
+
+    const detailedInterviewSchema = {
+      type: 'object',
+      properties: {
+        contentScore: { type: 'integer' },
+        fluencyScore: { type: 'integer' },
+        confidenceScore: { type: 'integer' },
+        cameraFocusScore: { type: 'integer' },
+        feedback: { type: 'string' },
+        strengths: { type: 'array', items: { type: 'string' } },
+        weaknesses: { type: 'array', items: { type: 'string' } },
+        betterAnswerExample: { type: 'string' },
+        practiceRecommendation: { type: 'string' },
+      },
+      required: [
+        'contentScore',
+        'fluencyScore',
+        'confidenceScore',
+        'cameraFocusScore',
+        'feedback',
+        'strengths',
+        'weaknesses',
+        'betterAnswerExample',
+        'practiceRecommendation',
+      ],
+    };
+
+    const hasCamera = typeof cameraFocusPercent === 'number';
     const response = await ai.models.generateContent({
       model: MODEL,
       contents: [
-        'Kamu adalah pewawancara teknis TI Veruji. Nilai transkrip jawaban lisan kandidat dalam bahasa Indonesia.',
-        `Bidang: ${track}. Pertanyaan: ${question}`,
-        `Transkrip kandidat: ${transcript}`,
-        `Skor fokus tatapan kamera dari perangkat CBT: ${cameraFocusPercent}/100.`,
-        'Berikan nilai 0-100 untuk contentScore, fluencyScore, confidenceScore, cameraFocusScore, dan feedback konstruktif 2 kalimat.',
+        'Kamu adalah pewawancara teknis TI VERUJI. Evaluasi transkrip wawancara lisan kandidat secara objektif dalam bahasa Indonesia.',
+        `Bidang: ${track}. Total durasi bicara: ${totalDurationSeconds} detik.`,
+        `Pertanyaan: ${question}`,
+        `Transkrip aktual kandidat: ${transcript}`,
+        hasCamera
+          ? `Data aktual fokus kamera dari perangkat CBT: ${cameraFocusPercent}/100.`
+          : 'Data fokus kamera belum tersedia (set cameraFocusScore = 0).',
+        'Aturan penting:',
+        '- Nilai contentScore, fluencyScore, dan confidenceScore (cara penyampaian yang dapat diamati) murni dari transkrip dan durasi aktual.',
+        '- JANGAN menyimpulkan kondisi psikologis dan JANGAN mengarang pengalaman baru pada betterAnswerExample.',
+        '- Berikan strengths (2-3 poin), weaknesses (2-3 poin), betterAnswerExample (perbaikan dengan mempertahankan gaya bahasa & pengalaman kandidat), dan practiceRecommendation.',
       ].join('\n'),
       config: {
         responseMimeType: 'application/json',
-        responseJsonSchema: interviewResponseSchema,
+        responseJsonSchema: detailedInterviewSchema,
       },
     });
 
     const parsed = JSON.parse(response.text ?? '{}');
-    res.json(parsed);
+    res.json({
+      ...parsed,
+      cameraFocusMeasured: hasCamera,
+      completedAtUtc: new Date().toISOString(),
+    });
   } catch (err) {
     console.error('[interview]', err);
-    res.status(500).json({ error: 'Gagal menilai wawancara verbal.' });
+    res.status(503).json({ error: 'Gagal menilai wawancara verbal.' });
   }
 });
 

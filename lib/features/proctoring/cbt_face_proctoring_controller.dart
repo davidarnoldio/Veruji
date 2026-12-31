@@ -16,6 +16,62 @@ enum CbtCameraStatus {
   unavailable,
 }
 
+/// Pelacak durasi aktual pelanggaran pengawasan:
+/// - Gerakan 2 detik tidak memicu peringatan.
+/// - Gerakan tepat 3,000 detik belum melewati batas.
+/// - Gerakan > 3,000 detik secara terus-menerus memicu TEPAT 1 peringatan.
+/// - Satu kejadian berkelanjutan (mis. 10 detik) tidak menggandakan peringatan
+///   sampai kondisi kembali normal lalu terjadi pelanggaran baru.
+class ProctoringEpisodeTracker {
+  ProctoringEpisodeTracker({
+    this.thresholdMs = CbtFaceTelemetry.violationThresholdMs,
+    this.maxViolations = 3,
+  });
+
+  final int thresholdMs;
+  final int maxViolations;
+
+  DateTime? _episodeStartedAt;
+  bool _firedForCurrentEpisode = false;
+  int _violationCount = 0;
+
+  int get violationCount => _violationCount;
+  bool get isDisqualified => _violationCount >= maxViolations;
+  bool get hasFiredCurrentEpisode => _firedForCurrentEpisode;
+
+  /// Evaluasi satu sampel telemetri pada waktu aktual [now].
+  /// Mengembalikan `true` tepat satu kali saat kejadian melewati > [thresholdMs].
+  ({bool triggered, int elapsedMs}) recordSample({
+    required bool hasAnomaly,
+    required DateTime now,
+    int? customThresholdMs,
+  }) {
+    if (!hasAnomaly) {
+      _episodeStartedAt = null;
+      _firedForCurrentEpisode = false;
+      return (triggered: false, elapsedMs: 0);
+    }
+
+    _episodeStartedAt ??= now;
+    final elapsedMs = now.difference(_episodeStartedAt!).inMilliseconds;
+    final limit = customThresholdMs ?? thresholdMs;
+
+    // Wajib strictly greater than (>), bukan >=.
+    if (!_firedForCurrentEpisode && elapsedMs > limit) {
+      _firedForCurrentEpisode = true;
+      _violationCount += 1;
+      return (triggered: true, elapsedMs: elapsedMs);
+    }
+
+    return (triggered: false, elapsedMs: elapsedMs);
+  }
+
+  void resetEpisode() {
+    _episodeStartedAt = null;
+    _firedForCurrentEpisode = false;
+  }
+}
+
 /// Telemetri pengawasan wajah real-time bergaya CBT.
 class CbtFaceTelemetry {
   const CbtFaceTelemetry({
@@ -114,8 +170,7 @@ class CbtFaceProctoringController extends ChangeNotifier {
   bool _isPaused = false;
   Timer? _webPollTimer;
   DateTime _lastProcessedAt = DateTime.fromMillisecondsSinceEpoch(0);
-  DateTime? _anomalyStartedAt;
-  DateTime? _lastViolationFiredAt;
+  final ProctoringEpisodeTracker _episodeTracker = ProctoringEpisodeTracker();
 
   CameraController? get cameraController => _cameraController;
   CbtCameraStatus get status => _status;
@@ -309,13 +364,13 @@ class CbtFaceProctoringController extends ChangeNotifier {
 
   void pauseDetection() {
     _isPaused = true;
-    _anomalyStartedAt = null;
+    _episodeTracker.resetEpisode();
     if (kIsWeb) WebProctorBridge.setAntiCheat(false);
   }
 
   void resumeDetection() {
     _isPaused = false;
-    _anomalyStartedAt = null;
+    _episodeTracker.resetEpisode();
     if (kIsWeb) WebProctorBridge.setAntiCheat(enableViolationTrigger);
   }
 
@@ -699,33 +754,25 @@ class CbtFaceProctoringController extends ChangeNotifier {
       }
     }
 
-    int elapsedMs = 0;
     final thresholdMs = cameraObstructed
-        ? 2000 // Kamera terhalang langsung memicu alert lebih cepat (2 detik)
+        ? 2000 // Kamera terhalang memicu alert lebih cepat (> 2 detik)
         : CbtFaceTelemetry.violationThresholdMs;
 
-    if (anomalyReason != null) {
-      _anomalyStartedAt ??= now;
-      elapsedMs = now.difference(_anomalyStartedAt!).inMilliseconds;
+    final sample = _episodeTracker.recordSample(
+      hasAnomaly: anomalyReason != null,
+      now: now,
+      customThresholdMs: thresholdMs,
+    );
+    final elapsedMs = sample.elapsedMs;
 
-      if (enableViolationTrigger && elapsedMs >= thresholdMs) {
-        final canFire = _lastViolationFiredAt == null ||
-            now.difference(_lastViolationFiredAt!).inSeconds >= 2;
-        if (canFire) {
-          _lastViolationFiredAt = now;
-          _anomalyStartedAt = null;
-          elapsedMs = 0;
-          if (cameraObstructed && onCameraObstructedTriggered != null) {
-            onCameraObstructedTriggered!.call();
-          } else {
-            onViolationTriggered?.call(
-              '$anomalyReason melebihi batas ${(thresholdMs / 1000).toStringAsFixed(0)} detik.',
-            );
-          }
-        }
+    if (enableViolationTrigger && sample.triggered && anomalyReason != null) {
+      if (cameraObstructed && onCameraObstructedTriggered != null) {
+        onCameraObstructedTriggered!.call();
+      } else {
+        onViolationTriggered?.call(
+          '$anomalyReason melebihi batas ${(thresholdMs / 1000).toStringAsFixed(0)} detik.',
+        );
       }
-    } else {
-      _anomalyStartedAt = null;
     }
 
     _telemetry = CbtFaceTelemetry(

@@ -15,9 +15,11 @@ class DailyQuestScreen extends StatefulWidget {
   const DailyQuestScreen({
     super.key,
     required this.appState,
+    this.applicationId,
   });
 
   final AppState appState;
+  final String? applicationId;
 
   @override
   State<DailyQuestScreen> createState() => _DailyQuestScreenState();
@@ -29,23 +31,46 @@ class _DailyQuestScreenState extends State<DailyQuestScreen> {
   int _currentIndex = 0;
   Duration _elapsed = Duration.zero;
   Timer? _timer;
+  DateTime? _serverUtcNow;
 
   @override
   void initState() {
     super.initState();
-    _questions = QuestionMockData.questionsFor(
+    final availability = widget.appState.dailyQuestAvailabilityFor(
+      applicationId: widget.applicationId,
+    );
+    final baseQuestions = QuestionMockData.questionsFor(
       track: widget.appState.selectedTrack ?? CareerTrack.frontend,
-      level: 4, // 4 pertanyaan sesuai daily_quest.png
+      level: 4,
       adaptiveDifficulty: QuestionDifficulty.easy,
     );
+    final extraCount =
+        (availability.recommendedQuestionCount - baseQuestions.length)
+            .clamp(0, 4);
+    final extraQuestions = extraCount > 0
+        ? QuestionMockData.questionsFor(
+            track: widget.appState.selectedTrack ?? CareerTrack.frontend,
+            level: 5,
+            adaptiveDifficulty: QuestionDifficulty.medium,
+          ).take(extraCount).toList()
+        : const <AssessmentQuestion>[];
+    _questions = [...baseQuestions, ...extraQuestions];
     _controllers = List.generate(
       _questions.length,
       (_) => TextEditingController(),
     );
+    unawaited(_syncUtc());
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
       setState(() => _elapsed += const Duration(seconds: 1));
     });
+  }
+
+  Future<void> _syncUtc() async {
+    final utc = await widget.appState.syncServerUtcTime();
+    if (mounted) {
+      setState(() => _serverUtcNow = utc);
+    }
   }
 
   @override
@@ -61,7 +86,11 @@ class _DailyQuestScreenState extends State<DailyQuestScreen> {
     _timer?.cancel();
     final answeredCount =
         _controllers.where((c) => c.text.trim().isNotEmpty).length;
-    widget.appState.completeDailyQuest(_elapsed);
+    widget.appState.completeDailyQuest(
+      _elapsed,
+      applicationId: widget.applicationId,
+      serverNowUtc: _serverUtcNow ?? widget.appState.effectiveServerUtcNow,
+    );
 
     Navigator.of(context).pushReplacement(
       MaterialPageRoute<void>(

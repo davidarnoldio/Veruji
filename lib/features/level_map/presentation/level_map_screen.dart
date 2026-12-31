@@ -66,6 +66,98 @@ class _LevelMapScreenState extends State<LevelMapScreen>
     }
   }
 
+  Future<void> _openFinalCompetencySheet(BuildContext context) async {
+    final targetApp = widget.appState.applications.isNotEmpty
+        ? widget.appState.applications.first
+        : null;
+    final existingReq = targetApp?.requirementsSummary ?? '';
+    final reqController = TextEditingController(text: existingReq);
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (sheetContext) {
+        return Padding(
+          padding: EdgeInsets.fromLTRB(
+            20,
+            18,
+            20,
+            MediaQuery.of(sheetContext).viewInsets.bottom + 24,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Tes Kompeten (8 Soal · 90 Menit)',
+                style: Theme.of(context).textTheme.titleLarge,
+              ),
+              const SizedBox(height: 6),
+              Text(
+                '2 Mudah (10 mnt, bobot 10%) · 4 Sedang (30 mnt, bobot 30%) · 2 Sulit (50 mnt, bobot 60%). Passing grade 90 + bonus kecepatan per jawaban benar.',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              const SizedBox(height: 14),
+              TextField(
+                controller: reqController,
+                minLines: 3,
+                maxLines: 5,
+                decoration: const InputDecoration(
+                  hintText:
+                      'Tempel atau tulis kriteria lowongan kerja target (mis. Flutter, REST API, state management, unit testing)...',
+                ),
+              ),
+              const SizedBox(height: 16),
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton(
+                  onPressed: () {
+                    final req = reqController.text.trim();
+                    if (req.isEmpty) {
+                      ScaffoldMessenger.of(sheetContext).showSnackBar(
+                        const SnackBar(
+                          content: Text(
+                            'Masukkan kriteria lowongan kerja terlebih dahulu sebelum memulai Tes Kompeten.',
+                          ),
+                        ),
+                      );
+                      return;
+                    }
+                    Navigator.of(sheetContext).pop();
+                    final levels = widget.appState.levels;
+                    final node = levels.isNotEmpty
+                        ? levels.last
+                        : const LevelNode(
+                            level: 6,
+                            title: 'Tes Kompeten',
+                            topicSummary: 'Kriteria Lowongan Kerja',
+                            status: LevelStatus.unlocked,
+                          );
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => CompetencyPrepScreen(
+                          appState: widget.appState,
+                          levelNode: node,
+                          isFinalCompetencyExam: true,
+                          customJobRequirements: req,
+                          jobApplicationId: targetApp?.id,
+                          companyName: targetApp?.companyName,
+                          position: targetApp?.position,
+                        ),
+                      ),
+                    );
+                  },
+                  child: const Text('Lanjut Cek Perangkat & Mulai Ujian'),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+    reqController.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -139,6 +231,14 @@ class _LevelMapScreenState extends State<LevelMapScreen>
                 ),
               ),
               const Divider(),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 12, 20, 6),
+                child: _FinalCompetencyGateCard(
+                  unlocked: widget.appState.isFinalCompetencyUnlocked,
+                  completedCount: widget.appState.completedLevelCount,
+                  onStartFinalExam: () => _openFinalCompetencySheet(context),
+                ),
+              ),
               Expanded(
                 child: LayoutBuilder(
                   builder: (context, constraints) {
@@ -389,6 +489,94 @@ class _RuleLine extends StatelessWidget {
           ),
         ),
       ],
+    );
+  }
+}
+
+class _FinalCompetencyGateCard extends StatelessWidget {
+  const _FinalCompetencyGateCard({
+    required this.unlocked,
+    required this.completedCount,
+    required this.onStartFinalExam,
+  });
+
+  final bool unlocked;
+  final int completedCount;
+  final VoidCallback onStartFinalExam;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: unlocked ? AppColors.softGreen : AppColors.surface,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+          color: unlocked ? AppColors.primary : AppColors.border,
+          width: unlocked ? 1.4 : 1.0,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                unlocked
+                    ? Icons.workspace_premium_rounded
+                    : Icons.lock_outline_rounded,
+                size: 20,
+                color: unlocked ? AppColors.primaryDark : AppColors.textSecondary,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Tes Kompeten (8 Soal · 90 Menit)',
+                  style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.textPrimary,
+                  ),
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: unlocked
+                      ? AppColors.primaryDark
+                      : AppColors.surfaceMuted,
+                  borderRadius: BorderRadius.circular(99),
+                ),
+                child: Text(
+                  unlocked ? 'Terbuka' : '$completedCount/6 Bab',
+                  style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                    color: unlocked ? Colors.white : AppColors.textSecondary,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            unlocked
+                ? 'Minimal 6 bab tuntas (60%)! 2 Mudah (10 mnt) · 4 Sedang (30 mnt) · 2 Sulit (50 mnt) dengan passing grade 90. Bab 7–10 tetap bisa dilanjutkan kapan saja.'
+                : 'Selesaikan minimal 6 bab (60%) untuk membuka Tes Kompeten (8 soal · 90 menit, passing grade 90). Pergantian bidang tetap menunggu 10/10 bab.',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+          if (unlocked) ...[
+            const SizedBox(height: 10),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                onPressed: onStartFinalExam,
+                icon: const Icon(Icons.play_arrow_rounded, size: 18),
+                label: const Text('Mulai Tes Kompeten'),
+              ),
+            ),
+          ],
+        ],
+      ),
     );
   }
 }

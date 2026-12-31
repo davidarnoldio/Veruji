@@ -4,7 +4,9 @@ import 'package:flutter/foundation.dart';
 import 'package:langkah_karier/app/state/proposal_models.dart';
 import 'package:langkah_karier/core/services/veruji_firebase_service.dart';
 import 'package:langkah_karier/features/assessment/data/ai_assessment_repository.dart';
+import 'package:langkah_karier/features/assessment/domain/competency_scoring.dart';
 import 'package:langkah_karier/features/assessment/domain/question.dart';
+import 'package:langkah_karier/features/home/domain/utc_daily_quest_engine.dart';
 import 'package:langkah_karier/features/level_map/data/level_mock_data.dart';
 import 'package:langkah_karier/features/level_map/domain/level_node.dart';
 import 'package:langkah_karier/features/proctoring/face_profile_storage.dart';
@@ -77,6 +79,8 @@ class AppState extends ChangeNotifier {
   CareerRecommendation? _latestRecommendation;
   InterviewEvaluation? _latestInterview;
 
+  final Map<CareerTrack, TrackProgress> _trackProgressMap =
+      <CareerTrack, TrackProgress>{};
   final Map<int, int> _bestScores = <int, int>{};
   final List<String> _retrainTopics = <String>[];
   final List<String> _reportedQuestionIds = <String>[];
@@ -85,6 +89,8 @@ class AppState extends ChangeNotifier {
   final List<AssessmentAttemptHistory> _attemptHistory =
       <AssessmentAttemptHistory>[];
   final List<String> _notifications = <String>[];
+  DateTime? _lastServerUtcNow;
+  DateTime? _lastServerUtcFetchedAt;
 
   bool get isAuthenticated => _isAuthenticated;
   bool get isFirebaseSignedIn =>
@@ -128,6 +134,139 @@ class AppState extends ChangeNotifier {
   int get completedLevelCount => _bestScores.values
       .where((score) => score >= LevelNode.passingScore)
       .length;
+
+  /// Tes Kompeten terbuka setelah menyelesaikan minimal 6 bab (60%) pada bidang aktif.
+  /// Pembukaan Tes Kompeten TIDAK membuka akses pergantian bidang.
+  bool get isFinalCompetencyUnlocked =>
+      completedLevelCount >= CompetencyExamConfig.requiredCompletedChapters;
+
+  /// Pergantian bidang hanya diizinkan saat progres 0% (belum mulai belajar)
+  /// atau setelah menyelesaikan seluruh 10 bab (100%).
+  bool get canSwitchTrack {
+    if (_selectedTrack == null) return true;
+    if (completedLevelCount >= CompetencyExamConfig.totalChapters) return true;
+    return !_isTrackLocked && completedLevelCount == 0;
+  }
+
+  /// Perkiraan waktu server UTC saat ini (menggunakan offset server bila sudah diambil).
+  DateTime get effectiveServerUtcNow {
+    if (_lastServerUtcNow != null && _lastServerUtcFetchedAt != null) {
+      final elapsed = DateTime.now().difference(_lastServerUtcFetchedAt!);
+      return _lastServerUtcNow!.add(elapsed);
+    }
+    return DateTime.now().toUtc();
+  }
+
+  /// Sinkronisasi waktu UTC resmi dari backend agar perubahan jam perangkat tidak memanipulasi Daily Quest.
+  Future<DateTime> syncServerUtcTime() async {
+    final serverUtc = await aiRepository.fetchServerUtcTime();
+    if (serverUtc != null) {
+      _lastServerUtcNow = serverUtc.toUtc();
+      _lastServerUtcFetchedAt = DateTime.now();
+      notifyListeners();
+      return _lastServerUtcNow!;
+    }
+    return effectiveServerUtcNow;
+  }
+
+  JobApplication? applicationById(String? id) {
+    if (id == null || id.isEmpty) return null;
+    for (final app in _applications) {
+      if (app.id == id) return app;
+    }
+    return null;
+  }
+
+  /// Tes Wawancara hanya terbuka untuk lowongan yang sudah lulus Tes Kompeten (nilai >= 90).
+  bool isInterviewUnlockedForApplication(String? applicationId) {
+    if (applicationId != null && applicationId.isNotEmpty) {
+      final app = applicationById(applicationId);
+      return app?.competencyPassed == true;
+    }
+    return _applications.any((app) => app.competencyPassed);
+  }
+
+  /// Evaluasi ketersediaan Daily Quest berdasarkan UTC server untuk lowongan terkait.
+  DailyQuestAvailability dailyQuestAvailabilityFor({
+    String? applicationId,
+    DateTime? serverNowUtc,
+  }) {
+    final app = applicationById(applicationId) ??
+        (_applications.isNotEmpty ? _applications.first : null);
+    final nowUtc = (serverNowUtc ?? effectiveServerUtcNow).toUtc();
+
+    if (app == null) {
+      return UtcDailyQuestEngine.evaluate(
+        competencyPassed: false,
+        interviewCompleted: false,
+        competencyCompletedAtUtc: null,
+        interviewCompletedAtUtc: null,
+        persistedFirstAvailableAtUtc: null,
+        completedUtcDateKeys: const <String>[],
+        serverNowUtc: nowUtc,
+      );
+    }
+
+    return UtcDailyQuestEngine.evaluate(
+      competencyPassed: app.competencyPassed,
+      interviewCompleted: app.interviewCompleted,
+      competencyCompletedAtUtc: app.competencyCompletedAtUtc,
+      interviewCompletedAtUtc: app.interviewCompletedAtUtc,
+      persistedFirstAvailableAtUtc: app.firstDailyQuestAvailableAtUtc,
+      completedUtcDateKeys: app.dailyQuestCompletedDatesUtc,
+      serverNowUtc: nowUtc,
+    );
+  }
+
+  /// Review H-1 terbuka 1 hari sebelum jadwal wawancara perusahaan pada Job Tracker.
+  bool isH1ReviewAvailableFor(JobApplication app, {DateTime? now}) {
+    if (app.interviewDate != null) {
+      return UtcDailyQuestEngine.isH1ReviewAvailable(
+        companyInterviewDate: app.interviewDate,
+        now: now ?? DateTime.now(),
+      );
+    }
+    return app.status == ApplicationStatus.interview;
+  }
+
+  /// Menyimpan snapshot progres bidang aktif ke peta independen per bidang.
+  void _snapshotCurrentTrackProgress() {
+    final active = _selectedTrack;
+    if (active == null) return;
+    _trackProgressMap[active] = TrackProgress(
+      unlockedLevel: _unlockedLevel,
+      isTrackLocked: _isTrackLocked,
+      adaptiveDifficulty: _adaptiveDifficulty,
+      bestScores: Map<int, int>.from(_bestScores),
+      retrainTopics: List<String>.from(_retrainTopics),
+    );
+  }
+
+  /// Memuat progres independen milik [track] (0% jika belum pernah dipelajari).
+  void _loadTrackProgress(CareerTrack track) {
+    final saved = _trackProgressMap[track];
+    _bestScores.clear();
+    _retrainTopics.clear();
+    if (saved != null) {
+      _unlockedLevel = saved.unlockedLevel.clamp(1, 10);
+      _isTrackLocked = saved.isTrackLocked;
+      _adaptiveDifficulty = saved.adaptiveDifficulty;
+      _bestScores.addAll(saved.bestScores);
+      _retrainTopics.addAll(saved.retrainTopics);
+    } else {
+      _unlockedLevel = 1;
+      _isTrackLocked = false;
+      _adaptiveDifficulty = QuestionDifficulty.medium;
+    }
+    _justUnlockedLevel = null;
+  }
+
+  TrackProgress? progressForTrack(CareerTrack track) {
+    if (track == _selectedTrack) {
+      _snapshotCurrentTrackProgress();
+    }
+    return _trackProgressMap[track];
+  }
 
   List<String> get retrainTopics => List<String>.unmodifiable(_retrainTopics);
 
@@ -334,6 +473,24 @@ class AppState extends ChangeNotifier {
             }
           });
         }
+        if (data['trackProgress'] is Map) {
+          _trackProgressMap.clear();
+          (data['trackProgress'] as Map).forEach((k, v) {
+            final track = CareerTrack.values
+                .where((t) => t.name == k.toString())
+                .firstOrNull;
+            if (track != null && v is Map<String, dynamic>) {
+              _trackProgressMap[track] = TrackProgress.fromJson(v);
+            }
+          });
+          if (_selectedTrack != null &&
+              _trackProgressMap.containsKey(_selectedTrack)) {
+            _loadTrackProgress(_selectedTrack!);
+          }
+        } else if (_selectedTrack != null) {
+          // Migrasi aman data lama: simpan progres aktif ke peta per bidang.
+          _snapshotCurrentTrackProgress();
+        }
         if (data['retrainTopics'] is List) {
           _retrainTopics
             ..clear()
@@ -405,6 +562,8 @@ class AppState extends ChangeNotifier {
                   .where((s) => s.name == raw['status'])
                   .firstOrNull ??
               ApplicationStatus.waiting;
+          DateTime? parseIso(dynamic rawVal) =>
+              rawVal is String ? DateTime.tryParse(rawVal) : null;
           _applications.add(
             JobApplication(
               id: (raw['id'] as String?) ??
@@ -415,6 +574,30 @@ class AppState extends ChangeNotifier {
               status: status,
               appliedAtLabel: (raw['appliedAtLabel'] as String?) ?? 'Tersimpan',
               requirementsSummary: (raw['requirementsSummary'] as String?) ?? '',
+              interviewDate: parseIso(raw['interviewDate']),
+              jobAnalysis: raw['jobAnalysis'] is Map<String, dynamic>
+                  ? JobRequirementAnalysis.fromJson(
+                      raw['jobAnalysis'] as Map<String, dynamic>,
+                    )
+                  : null,
+              competencyPassed: raw['competencyPassed'] == true,
+              latestCompetencyScore:
+                  (raw['latestCompetencyScore'] as num?)?.toDouble(),
+              competencyCompletedAtUtc:
+                  parseIso(raw['competencyCompletedAtUtc']),
+              interviewCompleted: raw['interviewCompleted'] == true,
+              interviewCompletedAtUtc:
+                  parseIso(raw['interviewCompletedAtUtc']),
+              firstDailyQuestAvailableAtUtc:
+                  parseIso(raw['firstDailyQuestAvailableAtUtc']),
+              dailyQuestCompletedDatesUtc:
+                  (raw['dailyQuestCompletedDatesUtc'] as List?)
+                          ?.map((e) => e.toString())
+                          .toList() ??
+                      const <String>[],
+              lastDailyQuestDurationSec:
+                  (raw['lastDailyQuestDurationSec'] as num?)?.toInt(),
+              skippedH1Review: raw['skippedH1Review'] == true,
             ),
           );
         }
@@ -453,6 +636,7 @@ class AppState extends ChangeNotifier {
       'uploadedCvName': _uploadedCvName,
       'adaptiveDifficulty': _adaptiveDifficulty.name,
       'bestScores': _bestScores.map((k, v) => MapEntry('$k', v)),
+      'trackProgress': _trackProgressMap.map((k, v) => MapEntry(k.name, v.toJson())),
       'retrainTopics': _retrainTopics,
       'reportedQuestionIds': _reportedQuestionIds,
       'appealedLevels': _appealedLevels,
@@ -522,6 +706,7 @@ class AppState extends ChangeNotifier {
     _latestRecommendation = null;
     _latestInterview = null;
     _bestScores.clear();
+    _trackProgressMap.clear();
     _retrainTopics.clear();
     _reportedQuestionIds.clear();
     _appealedLevels.clear();
@@ -617,12 +802,17 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Mengganti bidang hanya diizinkan selama progres 0% (belum terkunci) atau 100%.
+  /// Mengganti bidang hanya diizinkan selama belum mulai belajar (progres 0%)
+  /// atau setelah menyelesaikan 100% (10/10 bab).
+  /// Progres tiap bidang bersifat independen: progres bidang sebelumnya tetap tersimpan,
+  /// dan bidang baru dimulai dari 0% (atau memulihkan progres sebelumnya bila pernah dipelajari).
   bool selectTrack(CareerTrack track) {
-    if (_isTrackLocked || track == _selectedTrack) return false;
+    if (track == _selectedTrack) return false;
+    if (!canSwitchTrack) return false;
+    _snapshotCurrentTrackProgress();
     _selectedTrack = track;
-    _dailyQuestCompleted = false;
-    _lastDailyQuestDuration = null;
+    _loadTrackProgress(track);
+    _snapshotCurrentTrackProgress();
     notifyListeners();
     _syncToFirestore();
     return true;
@@ -643,6 +833,7 @@ class AppState extends ChangeNotifier {
   void lockTrackForAssessment() {
     if (_isTrackLocked) return;
     _isTrackLocked = true;
+    _snapshotCurrentTrackProgress();
     notifyListeners();
     _syncToFirestore();
   }
@@ -654,33 +845,152 @@ class AppState extends ChangeNotifier {
     _syncToFirestore();
   }
 
-  void completeDailyQuest(Duration elapsed) {
+  void completeDailyQuest(
+    Duration elapsed, {
+    String? applicationId,
+    DateTime? serverNowUtc,
+  }) {
+    final nowUtc = (serverNowUtc ?? effectiveServerUtcNow).toUtc();
+    final todayKey = UtcDailyQuestEngine.formatUtcDateKey(nowUtc);
     _dailyQuestCompleted = true;
     _lastDailyQuestDuration = elapsed;
+
+    final targetIndex = applicationId != null
+        ? _applications.indexWhere((a) => a.id == applicationId)
+        : (_applications.isNotEmpty ? 0 : -1);
+    if (targetIndex != -1) {
+      final app = _applications[targetIndex];
+      final dates = List<String>.from(app.dailyQuestCompletedDatesUtc);
+      if (!dates.contains(todayKey)) {
+        dates.add(todayKey);
+      }
+      final updated = app.copyWith(
+        dailyQuestCompletedDatesUtc: dates,
+        lastDailyQuestDurationSec: elapsed.inSeconds,
+      );
+      _applications[targetIndex] = updated;
+      _persistApplication(updated);
+    }
+
     notifyListeners();
     _syncToFirestore();
   }
 
-  void saveInterviewEvaluation(InterviewEvaluation evaluation) {
+  void saveInterviewEvaluation(
+    InterviewEvaluation evaluation, {
+    String? applicationId,
+    DateTime? serverNowUtc,
+  }) {
     _latestInterview = evaluation;
+    final nowUtc =
+        (evaluation.completedAtUtc ?? serverNowUtc ?? effectiveServerUtcNow)
+            .toUtc();
+    final targetId = applicationId ?? evaluation.jobApplicationId;
+    final index = targetId != null
+        ? _applications.indexWhere((a) => a.id == targetId)
+        : _applications.indexWhere((a) => a.competencyPassed);
+    if (index != -1) {
+      final app = _applications[index];
+      // Jangan geser firstDailyQuestAvailableAtUtc bila sudah pernah ditetapkan.
+      final firstAvailable = app.firstDailyQuestAvailableAtUtc ??
+          (app.competencyPassed
+              ? UtcDailyQuestEngine.computeFirstAvailableAtUtc(
+                  app.competencyCompletedAtUtc != null &&
+                          app.competencyCompletedAtUtc!.isAfter(nowUtc)
+                      ? app.competencyCompletedAtUtc!
+                      : nowUtc,
+                )
+              : null);
+      final updated = app.copyWith(
+        interviewCompleted: true,
+        interviewCompletedAtUtc: app.interviewCompletedAtUtc ?? nowUtc,
+        firstDailyQuestAvailableAtUtc: firstAvailable,
+      );
+      _applications[index] = updated;
+      _persistApplication(updated);
+    }
     notifyListeners();
     _syncToFirestore();
+  }
+
+  void _persistApplication(JobApplication application) {
+    final uid = _firebase.currentUid;
+    if (uid == null) return;
+    unawaited(
+      _firebase.saveApplication(uid, application.id, {
+        'id': application.id,
+        'companyName': application.companyName,
+        'position': application.position,
+        'track': application.track.name,
+        'status': application.status.name,
+        'requirementsSummary': application.requirementsSummary,
+        'appliedAtLabel': application.appliedAtLabel,
+        'isFromAiRecommendation': application.isFromAiRecommendation,
+        'interviewDate': application.interviewDate?.toIso8601String(),
+        'jobAnalysis': application.jobAnalysis?.toJson(),
+        'competencyPassed': application.competencyPassed,
+        'latestCompetencyScore': application.latestCompetencyScore,
+        'competencyCompletedAtUtc':
+            application.competencyCompletedAtUtc?.toIso8601String(),
+        'interviewCompleted': application.interviewCompleted,
+        'interviewCompletedAtUtc':
+            application.interviewCompletedAtUtc?.toIso8601String(),
+        'firstDailyQuestAvailableAtUtc':
+            application.firstDailyQuestAvailableAtUtc?.toIso8601String(),
+        'dailyQuestCompletedDatesUtc': application.dailyQuestCompletedDatesUtc,
+        'lastDailyQuestDurationSec': application.lastDailyQuestDurationSec,
+        'skippedH1Review': application.skippedH1Review,
+      }),
+    );
   }
 
   void addApplication(JobApplication application) {
     _applications.insert(0, application);
-    final uid = _firebase.currentUid;
-    if (uid != null) {
-      unawaited(
-        _firebase.saveApplication(uid, application.id, {
-          'companyName': application.companyName,
-          'position': application.position,
-          'track': application.track.name,
-          'status': application.status.name,
-          'requirementsSummary': application.requirementsSummary,
-        }),
-      );
-    }
+    _persistApplication(application);
+    notifyListeners();
+  }
+
+  void updateApplication(JobApplication updated) {
+    final index = _applications.indexWhere((item) => item.id == updated.id);
+    if (index == -1) return;
+    _applications[index] = updated;
+    _persistApplication(updated);
+    notifyListeners();
+  }
+
+  void deleteApplication(String id) {
+    _applications.removeWhere((item) => item.id == id);
+    notifyListeners();
+  }
+
+  void setApplicationInterviewDate(String id, DateTime? interviewDate) {
+    final index = _applications.indexWhere((item) => item.id == id);
+    if (index == -1) return;
+    final updated = _applications[index].copyWith(
+      interviewDate: interviewDate,
+      clearInterviewDate: interviewDate == null,
+      status: interviewDate != null
+          ? ApplicationStatus.interview
+          : _applications[index].status,
+    );
+    _applications[index] = updated;
+    _persistApplication(updated);
+    notifyListeners();
+  }
+
+  void saveApplicationJobAnalysis(String id, JobRequirementAnalysis analysis) {
+    final index = _applications.indexWhere((item) => item.id == id);
+    if (index == -1) return;
+    final updated = _applications[index].copyWith(jobAnalysis: analysis);
+    _applications[index] = updated;
+    _persistApplication(updated);
+    notifyListeners();
+  }
+
+  void skipH1Review(String id) {
+    final index = _applications.indexWhere((item) => item.id == id);
+    if (index == -1) return;
+    _applications[index] = _applications[index].copyWith(skippedH1Review: true);
     notifyListeners();
   }
 
@@ -743,13 +1053,98 @@ class AppState extends ChangeNotifier {
     AssessmentResult result, {
     String? modeLabel,
   }) {
-    final previousBest = _bestScores[result.level] ?? 0;
-    if (result.score > previousBest) {
-      _bestScores[result.level] = result.score;
+    // Jika penilaian AI gagal (Pending Grading), simpan riwayat secara aman
+    // TANPA mengubah skor terbaik atau membuka fitur berikutnya.
+    if (result.pendingGrading) {
+      final attemptId = 'att_${DateTime.now().millisecondsSinceEpoch}';
+      final entry = AssessmentAttemptHistory(
+        id: attemptId,
+        modeLabel: modeLabel ?? 'Tes Kompeten (Menunggu Penilaian)',
+        level: result.level.clamp(1, 10),
+        score: 0,
+        passed: false,
+        completedAt: DateTime.now(),
+        items: result.records
+            .map(
+              (r) => AttemptQuestionFeedback(
+                topic: r.question.topic,
+                prompt: r.question.prompt,
+                userAnswer: r.answer,
+                isCorrect: false,
+                aiFeedback:
+                    'Jawaban tersimpan. Menunggu penilaian resmi dari layanan AI.',
+              ),
+            )
+            .toList(growable: false),
+        trackId: _selectedTrack?.name,
+        jobApplicationId: result.jobApplicationId,
+        requirementsSnapshot: result.requirementsSnapshot,
+        pendingGrading: true,
+      );
+      _attemptHistory.insert(0, entry);
+      notifyListeners();
+      return;
     }
 
-    if (!result.terminatedByViolation) {
-      _adaptiveDifficulty = result.nextRecommendedDifficulty;
+    if (result.isFinalCompetencyExam) {
+      // Tes Kompeten bersifat mandiri per lowongan (TIDAK mengubah progres bab).
+      final actualScore = result.effectiveScore;
+      final passedOfficial =
+          !result.terminatedByViolation &&
+          actualScore >= CompetencyExamConfig.passingScore;
+      final nowUtc = (result.completedAtUtc ?? effectiveServerUtcNow).toUtc();
+
+      if (result.jobApplicationId != null) {
+        final idx = _applications
+            .indexWhere((a) => a.id == result.jobApplicationId);
+        if (idx != -1) {
+          final app = _applications[idx];
+          final updatedPassed = app.competencyPassed || passedOfficial;
+          final bestCompetencyScore = app.latestCompetencyScore == null
+              ? actualScore
+              : (actualScore > app.latestCompetencyScore!
+                  ? actualScore
+                  : app.latestCompetencyScore!);
+          final updated = app.copyWith(
+            competencyPassed: updatedPassed,
+            latestCompetencyScore: bestCompetencyScore,
+            competencyCompletedAtUtc: passedOfficial
+                ? (app.competencyCompletedAtUtc ?? nowUtc)
+                : app.competencyCompletedAtUtc,
+          );
+          _applications[idx] = updated;
+          _persistApplication(updated);
+        }
+      }
+    } else {
+      // Tes Belajar (Bab 1–10): passing grade 85, membuka bab berikutnya,
+      // mengulang bab yang sudah lulus tidak menggandakan progres.
+      final previousBest = _bestScores[result.level] ?? 0;
+      if (result.score > previousBest) {
+        _bestScores[result.level] = result.score;
+      }
+
+      if (!result.terminatedByViolation) {
+        _adaptiveDifficulty = result.nextRecommendedDifficulty;
+      }
+
+      // Kunci bidang begitu mulai belajar sampai seluruh 10 bab selesai (100%).
+      // Pembukaan Tes Kompeten di 6 bab (60%) TIDAK membuka pergantian bidang.
+      _isTrackLocked = completedLevelCount < CompetencyExamConfig.totalChapters;
+
+      final passedChapter = !result.terminatedByViolation &&
+          result.score >= LevelNode.passingScore;
+      if (passedChapter) {
+        if (result.level >= _unlockedLevel && _unlockedLevel < 10) {
+          _unlockedLevel = (result.level + 1).clamp(1, 10);
+          _justUnlockedLevel = _unlockedLevel;
+          _recentUnlockRevision += 1;
+        }
+        if (completedLevelCount >= CompetencyExamConfig.totalChapters) {
+          _isTrackLocked = false;
+        }
+      }
+      _snapshotCurrentTrackProgress();
     }
 
     for (final topic in result.retrainTopics) {
@@ -757,16 +1152,7 @@ class AppState extends ChangeNotifier {
         _retrainTopics.insert(0, topic);
       }
     }
-
-    if (result.passed && !result.terminatedByViolation) {
-      if (result.level >= _unlockedLevel && _unlockedLevel < 10) {
-        _unlockedLevel = (result.level + 1).clamp(1, 10);
-        _justUnlockedLevel = _unlockedLevel;
-        _recentUnlockRevision += 1;
-      } else if (result.level == 10) {
-        _isTrackLocked = false;
-      }
-    }
+    _snapshotCurrentTrackProgress();
 
     // Simpan riwayat pengerjaan lengkap beserta saran AI untuk setiap soal.
     final attemptId = 'att_${DateTime.now().millisecondsSinceEpoch}';
@@ -788,12 +1174,19 @@ class AppState extends ChangeNotifier {
 
     final entry = AssessmentAttemptHistory(
       id: attemptId,
-      modeLabel: modeLabel ?? 'Tes Kompeten Level ${result.level}',
-      level: result.level,
-      score: result.score,
+      modeLabel: modeLabel ??
+          (result.isFinalCompetencyExam
+              ? 'Tes Kompeten (${result.companyName ?? "Lowongan"})'
+              : 'Tes Belajar Bab ${result.level}'),
+      level: result.level.clamp(1, 10),
+      score: result.effectiveScore.round().clamp(0, 100),
       passed: result.passed && !result.terminatedByViolation,
       completedAt: DateTime.now(),
       items: items,
+      trackId: _selectedTrack?.name,
+      jobApplicationId: result.jobApplicationId,
+      actualScore: result.effectiveScore,
+      requirementsSnapshot: result.requirementsSnapshot,
     );
     _attemptHistory.insert(0, entry);
     aiRepository.seedSeenPrompts(items.map((i) => i.prompt));
@@ -857,6 +1250,7 @@ class AppState extends ChangeNotifier {
     _latestRecommendation = null;
     _latestInterview = null;
     _bestScores.clear();
+    _trackProgressMap.clear();
     _retrainTopics.clear();
     _reportedQuestionIds.clear();
     _appealedLevels.clear();
