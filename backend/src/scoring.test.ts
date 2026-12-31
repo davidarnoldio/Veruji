@@ -8,7 +8,11 @@ import {
   validateCompetencyQuestions,
   type StoredQuestion,
 } from './scoring.js';
-import { VerujiDurableStore, type PersistedAssessmentSession } from './store.js';
+import {
+  stripUndefinedForFirestore,
+  VerujiDurableStore,
+  type PersistedAssessmentSession,
+} from './store.js';
 
 function makeValid8Questions(): StoredQuestion[] {
   return COMPETENCY_CONFIG.requiredDistribution.map((diff, i) => ({
@@ -198,4 +202,117 @@ test('VerujiDurableStore: session persistence, revision-safe draft, and incident
   });
   assert.equal(r3?.warningCount, 3);
   assert.equal(r3?.disqualified, true);
+});
+
+test('Firestore serialization: stripUndefinedForFirestore removes all nested undefined fields', () => {
+  const raw = {
+    sessionId: 's1',
+    jobApplicationId: undefined,
+    startedAtMs: undefined,
+    questions: [
+      {
+        id: 'q1',
+        prompt: 'Esai tanpa codeBefore dan codeAfter',
+        codeBefore: undefined,
+        codeAfter: undefined,
+      },
+    ],
+    nullableField: null,
+  };
+
+  const clean = stripUndefinedForFirestore(raw) as Record<string, unknown>;
+  assert.equal('jobApplicationId' in clean, false);
+  assert.equal('startedAtMs' in clean, false);
+  assert.equal(clean.nullableField, null);
+  const q0 = (clean.questions as Array<Record<string, unknown>>)[0];
+  assert.equal('codeBefore' in q0, false);
+  assert.equal('codeAfter' in q0, false);
+});
+
+test('E2E Skenario 1, 2, 4: Server-authoritative group-start (idempotent), concurrent drafts, group lock, & 91.875 scoring', async () => {
+  const store = new VerujiDurableStore({ forceMemoryOnly: true });
+  const t0 = Date.UTC(2027, 0, 1, 10, 0, 0);
+  const session: PersistedAssessmentSession = {
+    sessionId: 'e2e_sess_1',
+    userId: 'uid_e2e',
+    track: 'backend',
+    level: 6,
+    mode: 'competency',
+    configVersion: COMPETENCY_CONFIG.version,
+    jobApplicationId: 'app_e2e',
+    questions: makeValid8Questions(),
+    status: 'READY',
+    createdAtMs: t0,
+    expiresAtMs: t0 + 3 * 3600_000,
+    currentQuestionIndex: 0,
+    currentGroup: 'easy',
+    groups: {
+      easy: { locked: false },
+      medium: { locked: false },
+      hard: { locked: false },
+    },
+    drafts: {},
+    warningCount: 0,
+    incidents: [],
+  };
+  await store.saveSession(session);
+
+  // 1. Start Easy group idempotently: repeated startGroup MUST NOT move deadline!
+  const easyStart1 = await store.startGroup('e2e_sess_1', 'easy', t0);
+  const easyStart2 = await store.startGroup('e2e_sess_1', 'easy', t0 + 60_000);
+  assert.equal(easyStart1?.deadlineAtMs, t0 + 600_000);
+  assert.equal(easyStart2?.deadlineAtMs, easyStart1?.deadlineAtMs);
+
+  // 2. Concurrent drafts on Q1 & Q2 -> zero lost updates!
+  await Promise.all([
+    store.saveDraft('e2e_sess_1', {
+      questionId: 'sess_q1',
+      answer: 'Jawaban Q1',
+      revision: 1,
+      updatedAtMs: t0 + 10_000,
+    }),
+    store.saveDraft('e2e_sess_1', {
+      questionId: 'sess_q2',
+      answer: 'Jawaban Q2',
+      revision: 1,
+      updatedAtMs: t0 + 10_000,
+    }),
+  ]);
+
+  // 3. Submit Easy at 7 minutes (420,000 ms < 510,000 ms -> bonus eligible)
+  const easySub = await store.submitGroup('e2e_sess_1', 'easy', [], t0 + 7 * 60_000);
+  assert.equal(easySub?.officialElapsedMs, 7 * 60_000);
+  assert.equal(easySub?.locked, true);
+
+  // Locked group rejects further drafts!
+  const lockedWrite = await store.saveDraft('e2e_sess_1', {
+    questionId: 'sess_q1',
+    answer: 'Coba ubah setelah dikunci',
+    revision: 99,
+    updatedAtMs: t0 + 8 * 60_000,
+  });
+  assert.equal(lockedWrite.saved, false);
+  assert.equal(lockedWrite.reason, 'group_locked');
+
+  // 4. Medium (24m) & Hard (40m) using official server timestamps
+  const tMedStart = t0 + 8 * 60_000;
+  await store.startGroup('e2e_sess_1', 'medium', tMedStart);
+  const medSub = await store.submitGroup('e2e_sess_1', 'medium', [], tMedStart + 24 * 60_000);
+
+  const tHardStart = tMedStart + 25 * 60_000;
+  await store.startGroup('e2e_sess_1', 'hard', tHardStart);
+  const hardSub = await store.submitGroup('e2e_sess_1', 'hard', [], tHardStart + 40 * 60_000);
+
+  // 5. Compute official score using ONLY server officialElapsedMs
+  const breakdown = computeCompetencyScore({
+    easyCorrectCount: 1,
+    easyElapsedMs: easySub!.officialElapsedMs!,
+    mediumCorrectCount: 3,
+    mediumElapsedMs: medSub!.officialElapsedMs!,
+    hardCorrectCount: 2,
+    hardElapsedMs: hardSub!.officialElapsedMs!,
+  });
+  assert.equal(breakdown.actualFinalScore, 91.875);
+  assert.equal(breakdown.formattedFinalScore, '91.88');
+  assert.equal(breakdown.passed, true);
 });

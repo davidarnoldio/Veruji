@@ -53,10 +53,9 @@ class _ReviewH1ScreenState extends State<ReviewH1Screen> {
     if (app == null) return;
     setState(() => _loadingAi = true);
     final wrong = _scopedWrongItems;
-    final interviewTranscript =
-        widget.appState.latestInterview?.jobApplicationId == app.id
-            ? widget.appState.latestInterview?.transcript
-            : null;
+    final interviewTranscript = widget.appState
+        .getLatestInterviewForApplication(app.id)
+        ?.transcript;
     final data = await widget.appState.aiRepository.generateReviewH1(
       userId: widget.appState.userEmail.isNotEmpty
           ? widget.appState.userEmail

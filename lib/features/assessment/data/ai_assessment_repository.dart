@@ -30,6 +30,7 @@ class GeneratedAssessmentSession {
     required this.questions,
     required this.isFromAiBackend,
     this.sessionId,
+    this.sessionToken,
     this.errorMessage,
     this.serverStartedAtUtc,
   });
@@ -37,6 +38,7 @@ class GeneratedAssessmentSession {
   final List<AssessmentQuestion> questions;
   final bool isFromAiBackend;
   final String? sessionId;
+  final String? sessionToken;
   final String? errorMessage;
   final DateTime? serverStartedAtUtc;
 
@@ -217,6 +219,7 @@ class AiAssessmentRepository {
         if (response.statusCode == 200) {
           final data = jsonDecode(response.body) as Map<String, dynamic>;
           final sessionId = data['sessionId'] as String?;
+          final sessionToken = data['sessionToken'] as String?;
           final serverStartedAt = data['serverStartedAtUtc'] is String
               ? DateTime.tryParse(data['serverStartedAtUtc'] as String)?.toUtc()
               : null;
@@ -245,6 +248,7 @@ class AiAssessmentRepository {
               _rememberPrompts(questions);
               return GeneratedAssessmentSession(
                 sessionId: sessionId,
+                sessionToken: sessionToken,
                 questions: questions,
                 isFromAiBackend: true,
                 serverStartedAtUtc: serverStartedAt,
@@ -262,6 +266,7 @@ class AiAssessmentRepository {
             _rememberPrompts(questions);
             return GeneratedAssessmentSession(
               sessionId: sessionId,
+              sessionToken: sessionToken,
               questions: questions,
               isFromAiBackend: true,
               serverStartedAtUtc: serverStartedAt,
@@ -407,6 +412,47 @@ class AiAssessmentRepository {
           )
           .timeout(const Duration(seconds: 6));
     } catch (_) {}
+  }
+
+  /// Memulihkan sesi ujian aktif beserta draft jawaban, kelompok aktif, dan warning count dari backend.
+  Future<Map<String, dynamic>?> recoverSession(String sessionId) async {
+    if (!isRemoteConfigured || sessionId.trim().isEmpty) return null;
+    try {
+      final res = await _client
+          .get(Uri.parse('$_baseUrl/api/assessment/session/$sessionId'))
+          .timeout(const Duration(seconds: 10));
+      if (res.statusCode == 200) {
+        return jsonDecode(res.body) as Map<String, dynamic>;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// Mengevaluasi jawaban Daily Quest oleh backend AI untuk mengidentifikasi
+  /// topik yang masih lemah (untuk Daily Quest berikutnya & Review H-1).
+  Future<Map<String, dynamic>?> evaluateDailyQuest({
+    required String assignmentId,
+    required List<Map<String, dynamic>> answers,
+    required int durationSeconds,
+  }) async {
+    if (!isRemoteConfigured) return null;
+    try {
+      final res = await _client
+          .post(
+            Uri.parse('$_baseUrl/api/daily-quest/evaluate'),
+            headers: const {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'assignmentId': assignmentId,
+              'answers': answers,
+              'durationSeconds': durationSeconds,
+            }),
+          )
+          .timeout(const Duration(seconds: 20));
+      if (res.statusCode == 200) {
+        return jsonDecode(res.body) as Map<String, dynamic>;
+      }
+    } catch (_) {}
+    return null;
   }
 
   /// Menghasilkan Daily Quest personal via Gemini AI (cached per user + job + UTC date).
@@ -559,6 +605,8 @@ class AiAssessmentRepository {
               headers: const {'Content-Type': 'application/json'},
               body: jsonEncode({
                 'sessionId': session.sessionId,
+                if (session.sessionToken != null)
+                  'sessionToken': session.sessionToken,
                 'disqualified': disqualified,
                 'groupElapsedMs': {
                   'easy': easyMs,
@@ -630,36 +678,32 @@ class AiAssessmentRepository {
 
           CompetencyScoreBreakdown? breakdown;
           if (serverFinalExam) {
-            final easyCorrect = updatedRecords
-                .where(
-                  (r) =>
-                      r.question.difficulty == QuestionDifficulty.easy &&
-                      r.isCorrect,
-                )
-                .length;
-            final medCorrect = updatedRecords
-                .where(
-                  (r) =>
-                      r.question.difficulty == QuestionDifficulty.medium &&
-                      r.isCorrect,
-                )
-                .length;
-            final hardCorrect = updatedRecords
-                .where(
-                  (r) =>
-                      r.question.difficulty == QuestionDifficulty.hard &&
-                      r.isCorrect,
-                )
-                .length;
-            breakdown = CompetencyScoreCalculator.calculate(
-              easyCorrectCount: easyCorrect,
-              easyElapsedMs: easyMs,
-              mediumCorrectCount: medCorrect,
-              mediumElapsedMs: mediumMs,
-              hardCorrectCount: hardCorrect,
-              hardElapsedMs: hardMs,
-              disqualified: disqualified,
-            );
+            // Prioritaskan scoreBreakdown resmi dari backend (menggunakan officialElapsedMs server).
+            final serverBd = data['scoreBreakdown'] as Map<String, dynamic>?;
+            if (serverBd != null &&
+                serverBd['easy'] is Map<String, dynamic> &&
+                serverBd['medium'] is Map<String, dynamic> &&
+                serverBd['hard'] is Map<String, dynamic>) {
+              final eMap = serverBd['easy'] as Map<String, dynamic>;
+              final mMap = serverBd['medium'] as Map<String, dynamic>;
+              final hMap = serverBd['hard'] as Map<String, dynamic>;
+              breakdown = CompetencyScoreCalculator.calculate(
+                easyCorrectCount: (eMap['correctCount'] as num?)?.toInt() ?? 0,
+                easyElapsedMs:
+                    (eMap['elapsedMilliseconds'] as num?)?.toInt() ??
+                        CompetencyExamConfig.easy.durationSeconds * 1000,
+                mediumCorrectCount:
+                    (mMap['correctCount'] as num?)?.toInt() ?? 0,
+                mediumElapsedMs:
+                    (mMap['elapsedMilliseconds'] as num?)?.toInt() ??
+                        CompetencyExamConfig.medium.durationSeconds * 1000,
+                hardCorrectCount: (hMap['correctCount'] as num?)?.toInt() ?? 0,
+                hardElapsedMs:
+                    (hMap['elapsedMilliseconds'] as num?)?.toInt() ??
+                        CompetencyExamConfig.hard.durationSeconds * 1000,
+                disqualified: disqualified,
+              );
+            }
           }
 
           return AssessmentResult(
@@ -686,50 +730,27 @@ class AiAssessmentRepository {
       }
     }
 
-    // ATURAN PENANGANAN KEGAGALAN AI:
-    // Untuk Tes Kompeten resmi, JANGAN pernah menghasilkan nilai buatan!
-    // Simpan jawaban secara aman dan tandai Pending Grading agar bisa retry.
-    if (isFinalCompetencyExam) {
-      return AssessmentResult(
-        sessionId: session.sessionId,
-        level: level,
-        score: 0,
-        actualScore: 0.0,
-        passed: false,
-        terminatedByViolation: false,
-        records: records,
-        nextRecommendedDifficulty: QuestionDifficulty.medium,
-        isFinalCompetencyExam: true,
-        pendingGrading: true,
-        pendingMessage:
-            'Jawaban kamu sudah tersimpan. Proses penilaian akan dilanjutkan setelah layanan tersedia kembali.',
-        jobApplicationId: jobApplicationId,
-        companyName: companyName,
-        position: position,
-        requirementsSnapshot: requirementsSnapshot,
-        completedAtUtc: DateTime.now().toUtc(),
-      );
-    }
-
-    // Mode latihan lokal Tes Belajar (saat offline).
-    final correctCount = records.where((r) => r.isCorrect).length;
-    final score =
-        records.isEmpty ? 0 : ((correctCount / records.length) * 100).round();
-    final slowOrTimeoutCount =
-        records.where((r) => r.isSlow || r.timedOut).length;
-    final nextDifficulty = (score >= 90 && slowOrTimeoutCount == 0)
-        ? QuestionDifficulty.hard
-        : (score >= 70 ? QuestionDifficulty.medium : QuestionDifficulty.easy);
-
+    // ATURAN INTEGRITAS PENILAIAN RESMI:
+    // Baik Tes Kompeten maupun Tes Belajar resmi TIDAK BOLEH membuka progres
+    // berdasarkan penilaian lokal/panjang karakter saat layanan AI gagal.
     return AssessmentResult(
+      sessionId: session.sessionId,
       level: level,
-      score: score,
-      actualScore: score.toDouble(),
-      passed: score >= LevelNode.passingScore,
+      score: 0,
+      actualScore: 0.0,
+      passed: false,
       terminatedByViolation: false,
       records: records,
-      nextRecommendedDifficulty: nextDifficulty,
-      isFinalCompetencyExam: false,
+      nextRecommendedDifficulty: QuestionDifficulty.medium,
+      isFinalCompetencyExam: isFinalCompetencyExam,
+      pendingGrading: true,
+      pendingMessage:
+          'Jawaban kamu sudah tersimpan. Proses penilaian akan dilanjutkan setelah layanan tersedia kembali.',
+      jobApplicationId: jobApplicationId,
+      companyName: companyName,
+      position: position,
+      requirementsSnapshot: requirementsSnapshot,
+      completedAtUtc: DateTime.now().toUtc(),
     );
   }
 
@@ -953,62 +974,12 @@ class AiAssessmentRepository {
           );
         }
       } catch (_) {
-        // Lanjut ke pemindaian lokal cerdas.
+        // Jangan membuat ekstraksi lowongan palsu dari nama file!
       }
     }
 
-    // Pemindaian lokal dari nama berkas & bidang aktif agar tetap menghasilkan
-    // daftar requirement spesifik yang bisa langsung diedit/dikonfirmasi user.
-    final lower = fileName.toLowerCase();
-    CareerTrack detectedTrack = fallbackTrack;
-    if (lower.contains('back') || lower.contains('api') || lower.contains('node')) {
-      detectedTrack = CareerTrack.backend;
-    } else if (lower.contains('mobile') || lower.contains('flutter') || lower.contains('android')) {
-      detectedTrack = CareerTrack.mobile;
-    } else if (lower.contains('ui') || lower.contains('ux') || lower.contains('design')) {
-      detectedTrack = CareerTrack.uiux;
-    } else if (lower.contains('front') || lower.contains('react') || lower.contains('web')) {
-      detectedTrack = CareerTrack.frontend;
-    }
-
-    final cleanName = fileName
-        .replaceAll(RegExp(r'\.[a-zA-Z0-9]+$'), '')
-        .replaceAll(RegExp(r'[_\-]+'), ' ')
-        .trim();
-
-    final reqs = switch (detectedTrack) {
-      CareerTrack.frontend => const [
-          'HTML Semantik, CSS Responsif, & JavaScript/TypeScript',
-          'Penguasaan komponen UI modern (React / Next.js / Vue)',
-          'Integrasi REST API & penanganan loading/error state',
-          'Aksesibilitas dasar & kolaborasi Git',
-        ],
-      CareerTrack.backend => const [
-          'Perancangan REST API aman & autentikasi token',
-          'Basis data relasional/NoSQL (SQL, indexing, transaksi)',
-          'Penanganan error, logging, & keamanan kredensial server',
-          'Pengujian endpoint & manajemen versi Git',
-        ],
-      CareerTrack.mobile => const [
-          'Pengembangan aplikasi mobile responsif (Flutter / Android / iOS)',
-          'Manajemen state bersih & performa scroll 60 FPS',
-          'Integrasi API, penyimpanan lokal/cloud, & izin kamera/mikrofon',
-          'Pengujian widget dan kesiapan rilis aplikasi',
-        ],
-      CareerTrack.uiux => const [
-          'Riset pengguna, user flow, dan arsitektur informasi',
-          'Wireframing & prototipe interaktif di Figma',
-          'Design system konsisten & standar aksesibilitas kontras',
-          'Uji kegunaan (usability testing) & handoff ke developer',
-        ],
-    };
-
-    return ScannedJobRequirement(
-      companyName: cleanName.isNotEmpty ? 'Lowongan · $cleanName' : 'Perusahaan Target',
-      position: 'Junior ${detectedTrack.fullName}',
-      track: detectedTrack,
-      requirementsSummary: reqs.join(' · '),
-      keyRequirements: reqs,
+    throw Exception(
+      'Layanan AI scan foto lowongan sedang tidak tersedia. Silakan coba lagi atau masukkan kriteria lowongan secara manual.',
     );
   }
 

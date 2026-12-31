@@ -125,13 +125,41 @@ class _DailyQuestScreenState extends State<DailyQuestScreen> {
     _timer?.cancel();
     final answeredCount =
         _controllers.where((c) => c.text.trim().isNotEmpty).length;
-    final completionUtc = await widget.appState.syncServerUtcTime();
+    final answersPayload = _questions.asMap().entries.map((e) {
+      return {
+        'questionId': e.value.id,
+        'topic': e.value.topic,
+        'prompt': e.value.prompt,
+        'answer': _controllers[e.key].text.trim(),
+      };
+    }).toList();
+
+    final originUtcKey = _serverUtcNow?.toIso8601String().substring(0, 10) ?? '';
+    final userId = widget.appState.userEmail.isNotEmpty
+        ? widget.appState.userEmail
+        : 'user';
+    final assignmentId =
+        '${userId}_${widget.applicationId ?? "default"}_$originUtcKey';
+
+    final evalData = await widget.appState.aiRepository.evaluateDailyQuest(
+      assignmentId: assignmentId,
+      answers: answersPayload,
+      durationSeconds: _elapsed.inSeconds,
+    );
+
+    if (!mounted) return;
+    // Pertahankan hubungan hasil dengan tanggal UTC asal assignment (mis. mulai 23:55, selesai 00:05).
+    final assignmentUtc =
+        _serverUtcNow ?? await widget.appState.syncServerUtcTime();
     if (!mounted) return;
     widget.appState.completeDailyQuest(
       _elapsed,
       applicationId: widget.applicationId,
-      serverNowUtc: _serverUtcNow ?? completionUtc,
+      serverNowUtc: assignmentUtc,
     );
+
+    final feedback = evalData?['feedback'] as String?;
+    final correctCount = (evalData?['correctCount'] as num?)?.toInt();
 
     Navigator.of(context).pushReplacement(
       MaterialPageRoute<void>(
@@ -139,6 +167,8 @@ class _DailyQuestScreenState extends State<DailyQuestScreen> {
           answeredCount: answeredCount,
           totalCount: _questions.length,
           elapsed: _elapsed,
+          correctCount: correctCount,
+          aiFeedback: feedback,
         ),
       ),
     );
@@ -408,11 +438,15 @@ class DailyQuestProgressScreen extends StatelessWidget {
     required this.answeredCount,
     required this.totalCount,
     required this.elapsed,
+    this.correctCount,
+    this.aiFeedback,
   });
 
   final int answeredCount;
   final int totalCount;
   final Duration elapsed;
+  final int? correctCount;
+  final String? aiFeedback;
 
   @override
   Widget build(BuildContext context) {
@@ -454,6 +488,23 @@ class DailyQuestProgressScreen extends StatelessWidget {
                       'Durasi tercatat: ${formatStopwatch(elapsed)}',
                       style: Theme.of(context).textTheme.bodyMedium,
                     ),
+                    if (correctCount != null) ...[
+                      const SizedBox(height: 6),
+                      Text(
+                        'Evaluasi AI: $correctCount dari $totalCount jawaban tepat',
+                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                              color: AppColors.primaryInk,
+                              fontWeight: FontWeight.w600,
+                            ),
+                      ),
+                    ],
+                    if (aiFeedback != null && aiFeedback!.trim().isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        aiFeedback!,
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ],
                   ],
                 ),
               ),

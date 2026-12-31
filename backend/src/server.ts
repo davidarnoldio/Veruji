@@ -15,6 +15,7 @@ import {
 } from './scoring.js';
 import {
   durableStore,
+  verifyFirebaseBearerToken,
   type PersistedAssessmentSession,
 } from './store.js';
 
@@ -386,6 +387,86 @@ function verifyChallengeToken(token: string): {
   }
 }
 
+const SESSION_AES_KEY = crypto
+  .createHash('sha256')
+  .update(`veruji-session-aes:${OTP_SIGNING_SECRET}`)
+  .digest();
+
+/**
+ * Mengenkripsi snapshot sesi (termasuk rubrik server-only) memakai AES-256-GCM
+ * agar tidak terbaca oleh klien, namun dapat dipulihkan secara deterministik
+ * lintas instance Vercel Serverless apabila Firestore Admin belum dikonfigurasi.
+ */
+function encryptSessionToken(session: PersistedAssessmentSession): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', SESSION_AES_KEY, iv);
+  const plaintext = JSON.stringify({
+    sessionId: session.sessionId,
+    userId: session.userId,
+    track: session.track,
+    level: session.level,
+    mode: session.mode,
+    configVersion: session.configVersion,
+    jobApplicationId: session.jobApplicationId,
+    requirementsSnapshot: session.requirementsSnapshot,
+    questions: session.questions,
+    createdAtMs: session.createdAtMs,
+    expiresAtMs: session.expiresAtMs,
+  });
+  const encrypted = Buffer.concat([
+    cipher.update(plaintext, 'utf8'),
+    cipher.final(),
+  ]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString('base64url')}.${tag.toString('base64url')}.${encrypted.toString('base64url')}`;
+}
+
+function decryptSessionToken(token: string): PersistedAssessmentSession | null {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+    const [ivB64, tagB64, dataB64] = parts;
+    const iv = Buffer.from(ivB64, 'base64url');
+    const tag = Buffer.from(tagB64, 'base64url');
+    const encrypted = Buffer.from(dataB64, 'base64url');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', SESSION_AES_KEY, iv);
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([
+      decipher.update(encrypted),
+      decipher.final(),
+    ]).toString('utf8');
+    const parsed = JSON.parse(decrypted) as Partial<PersistedAssessmentSession>;
+    if (!parsed.sessionId || !Array.isArray(parsed.questions)) return null;
+    if (parsed.expiresAtMs && Date.now() > parsed.expiresAtMs) return null;
+    return {
+      sessionId: parsed.sessionId,
+      userId: parsed.userId ?? 'anonymous',
+      track: parsed.track ?? 'frontend',
+      level: parsed.level ?? 1,
+      mode: parsed.mode ?? 'learning',
+      configVersion: parsed.configVersion ?? COMPETENCY_CONFIG.version,
+      jobApplicationId: parsed.jobApplicationId,
+      requirementsSnapshot: parsed.requirementsSnapshot,
+      questions: parsed.questions,
+      status: 'IN_PROGRESS',
+      createdAtMs: parsed.createdAtMs ?? Date.now(),
+      expiresAtMs: parsed.expiresAtMs ?? Date.now() + 3 * 3600_000,
+      currentQuestionIndex: 0,
+      currentGroup: 'easy',
+      groups: {
+        easy: { locked: false },
+        medium: { locked: false },
+        hard: { locked: false },
+      },
+      drafts: {},
+      warningCount: 0,
+      incidents: [],
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function deliverOtpViaGmail(
   toEmail: string,
   code: string,
@@ -605,6 +686,7 @@ app.get('/health', (_req, res) => {
     service: 'veruji-backend',
     geminiConfigured: Boolean(apiKey),
     model: MODEL,
+    storage: durableStore.statusSummary,
   });
 });
 
@@ -1002,11 +1084,10 @@ app.post('/api/assessment/generate', async (req, res) => {
     }
 
     const nowMs = Date.now();
-    const easyDeadlineMs =
-      nowMs + COMPETENCY_CONFIG.groups.easy.durationSeconds * 1000;
+    const verifiedUid = await verifyFirebaseBearerToken(req.headers.authorization);
     const persistedSession: PersistedAssessmentSession = {
       sessionId,
-      userId: String(userId || 'anonymous'),
+      userId: verifiedUid || String(userId || 'anonymous'),
       track: String(track),
       level: Number(level),
       mode: normalizedMode,
@@ -1016,19 +1097,14 @@ app.post('/api/assessment/generate', async (req, res) => {
         : undefined,
       requirementsSnapshot: String(targetJobRequirements || ''),
       questions: storedQuestions,
+      // Status READY: waktu resmi kelompok BELUM dimulai sampai pengguna memanggil group-start!
       status: 'READY',
       createdAtMs: nowMs,
-      startedAtMs: nowMs,
       expiresAtMs: nowMs + 3 * 60 * 60 * 1000, // 3 jam mencakup ujian + retry grading
       currentQuestionIndex: 0,
       currentGroup: 'easy',
       groups: {
-        easy: {
-          startedAtMs: normalizedMode === 'competency' ? nowMs : undefined,
-          deadlineAtMs:
-            normalizedMode === 'competency' ? easyDeadlineMs : undefined,
-          locked: false,
-        },
+        easy: { locked: false },
         medium: { locked: false },
         hard: { locked: false },
       },
@@ -1036,13 +1112,16 @@ app.post('/api/assessment/generate', async (req, res) => {
       warningCount: 0,
       incidents: [],
     };
-    await durableStore.saveSession(persistedSession);
+    const saveRes = await durableStore.saveSession(persistedSession);
+    const sessionToken = encryptSessionToken(persistedSession);
 
-    // Kirim soal ke Flutter TANPA rubrik/kunci jawaban.
+    // Kirim soal ke Flutter TANPA rubrik/kunci jawaban (sessionToken terenkripsi AES-256-GCM).
     res.json({
       sessionId,
+      sessionToken,
       source,
       status: persistedSession.status,
+      savedPermanently: saveRes.persisted,
       configVersion: COMPETENCY_CONFIG.version,
       serverStartedAtUtc: new Date(nowMs).toISOString(),
       groupTiming: persistedSession.groups,
@@ -1081,23 +1160,31 @@ app.get('/api/assessment/session/:sessionId', async (req, res) => {
   });
 });
 
-// Autosave draft jawaban berbasis revision agar jawaban lama tidak menimpa yang lebih baru.
+// Autosave draft jawaban berbasis revision (atomik via Firestore transaction).
 app.post('/api/assessment/session/draft', async (req, res) => {
   const { sessionId, questionId, answer = '', revision = 1 } = req.body ?? {};
-  const ok = await durableStore.saveDraft(String(sessionId), {
+  const outcome = await durableStore.saveDraft(String(sessionId), {
     questionId: String(questionId),
     answer: String(answer),
     revision: Number(revision) || 1,
     updatedAtMs: Date.now(),
   });
-  if (!ok) {
-    res.status(404).json({ saved: false, error: 'Sesi tidak ditemukan.' });
+  if (!outcome.saved) {
+    res.status(outcome.reason === 'group_locked' ? 409 : 404).json({
+      saved: false,
+      savedPermanently: false,
+      error: outcome.reason ?? 'Sesi tidak ditemukan.',
+    });
     return;
   }
-  res.json({ saved: true, serverNowMs: Date.now() });
+  res.json({
+    saved: true,
+    savedPermanently: outcome.persisted,
+    serverNowMs: Date.now(),
+  });
 });
 
-// Pencatatan resmi awal kelompok kesulitan (server-authoritative deadline).
+// Pencatatan resmi awal kelompok kesulitan (idempoten, server-authoritative deadline).
 app.post('/api/assessment/session/group-start', async (req, res) => {
   const { sessionId, difficulty } = req.body ?? {};
   const diff = String(difficulty) as Difficulty;
@@ -1105,26 +1192,18 @@ app.post('/api/assessment/session/group-start', async (req, res) => {
     res.status(400).json({ error: 'Kelompok kesulitan tidak valid.' });
     return;
   }
-  const session = await durableStore.getSession(String(sessionId));
-  if (!session) {
+  const nowMs = Date.now();
+  const group = await durableStore.startGroup(String(sessionId), diff, nowMs);
+  if (!group) {
     res.status(404).json({ error: 'Sesi tidak ditemukan.' });
     return;
-  }
-  const group = session.groups[diff];
-  if (!group.startedAtMs) {
-    const nowMs = Date.now();
-    const durationMs = COMPETENCY_CONFIG.groups[diff].durationSeconds * 1000;
-    group.startedAtMs = nowMs;
-    group.deadlineAtMs = nowMs + durationMs;
-    session.currentGroup = diff;
-    session.status = 'IN_PROGRESS';
-    await durableStore.saveSession(session);
   }
   res.json({
     difficulty: diff,
     startedAtMs: group.startedAtMs,
     deadlineAtMs: group.deadlineAtMs,
-    serverNowMs: Date.now(),
+    locked: group.locked,
+    serverNowMs: nowMs,
   });
 });
 
@@ -1136,30 +1215,16 @@ app.post('/api/assessment/session/group-submit', async (req, res) => {
     res.status(400).json({ error: 'Kelompok kesulitan tidak valid.' });
     return;
   }
-  const session = await durableStore.getSession(String(sessionId));
-  if (!session) {
+  const nowMs = Date.now();
+  const group = await durableStore.submitGroup(
+    String(sessionId),
+    diff,
+    Array.isArray(answers) ? answers : [],
+    nowMs,
+  );
+  if (!group) {
     res.status(404).json({ error: 'Sesi tidak ditemukan.' });
     return;
-  }
-  const group = session.groups[diff];
-  const nowMs = Date.now();
-  if (!group.locked) {
-    const maxMs = COMPETENCY_CONFIG.groups[diff].durationSeconds * 1000;
-    const startedMs = group.startedAtMs ?? session.startedAtMs ?? nowMs;
-    group.submittedAtMs = nowMs;
-    group.officialElapsedMs = Math.max(0, Math.min(maxMs, nowMs - startedMs));
-    group.locked = true;
-    for (const item of answers) {
-      if (item?.questionId) {
-        session.drafts[String(item.questionId)] = {
-          questionId: String(item.questionId),
-          answer: String(item.answer ?? ''),
-          revision: Number(item.revision ?? 9999),
-          updatedAtMs: nowMs,
-        };
-      }
-    }
-    await durableStore.saveSession(session);
   }
   res.json({
     difficulty: diff,
@@ -1192,11 +1257,19 @@ app.post('/api/assessment/grade', async (req, res) => {
   try {
     const {
       sessionId,
+      sessionToken = '',
       answers = [],
       groupElapsedMs = {},
       disqualified = false,
     } = req.body ?? {};
-    const session = await durableStore.getSession(String(sessionId));
+    let session = await durableStore.getSession(String(sessionId));
+    if (!session && typeof sessionToken === 'string' && sessionToken.trim()) {
+      const recovered = decryptSessionToken(sessionToken.trim());
+      if (recovered && recovered.sessionId === String(sessionId)) {
+        session = recovered;
+        await durableStore.saveSession(session);
+      }
+    }
     if (!session) {
       res.status(404).json({ error: 'Sesi tes tidak ditemukan atau sudah kedaluwarsa.' });
       return;
@@ -1392,26 +1465,22 @@ app.post('/api/assessment/grade', async (req, res) => {
         }
       }
 
-      // Prioritaskan durasi resmi server (group-submit); client groupElapsedMs hanya diagnostik fallback.
+      // SERVER-AUTHORITATIVE BONUS: Gunakan HANYA officialElapsedMs milik server.
+      // Jika durasi resmi server tidak tersedia (kelompok belum ditutup resmi), gunakan
+      // batas maksimum kelompok (tidak memberikan bonus gratis dari jam client!).
       const breakdown = computeCompetencyScore({
         easyCorrectCount: easyCorrect,
         easyElapsedMs:
           session.groups.easy.officialElapsedMs ??
-          (typeof groupElapsedMs.easy === 'number'
-            ? groupElapsedMs.easy
-            : easyFallbackMs),
+          COMPETENCY_CONFIG.groups.easy.durationSeconds * 1000,
         mediumCorrectCount: mediumCorrect,
         mediumElapsedMs:
           session.groups.medium.officialElapsedMs ??
-          (typeof groupElapsedMs.medium === 'number'
-            ? groupElapsedMs.medium
-            : mediumFallbackMs),
+          COMPETENCY_CONFIG.groups.medium.durationSeconds * 1000,
         hardCorrectCount: hardCorrect,
         hardElapsedMs:
           session.groups.hard.officialElapsedMs ??
-          (typeof groupElapsedMs.hard === 'number'
-            ? groupElapsedMs.hard
-            : hardFallbackMs),
+          COMPETENCY_CONFIG.groups.hard.durationSeconds * 1000,
         disqualified: false,
       });
 
@@ -1603,6 +1672,103 @@ app.post('/api/daily-quest/generate', async (req, res) => {
   } catch (err) {
     console.error('[daily-quest/generate]', err);
     res.status(503).json({ error: 'Gagal menyusun Daily Quest personal.' });
+  }
+});
+
+// Evaluasi jawaban Daily Quest oleh AI + pemisahan assignment UTC date vs actual completedAtUtc.
+app.post('/api/daily-quest/evaluate', async (req, res) => {
+  try {
+    const {
+      assignmentId = '',
+      answers = [],
+      durationSeconds = 0,
+    } = req.body ?? {};
+
+    const nowUtcIso = new Date().toISOString();
+    const assignment = assignmentId
+      ? await durableStore.getDailyQuestAssignment(String(assignmentId))
+      : null;
+
+    if (!apiKey) {
+      res.status(503).json({
+        evaluationStatus: 'PENDING_EVALUATION',
+        completedAtUtc: nowUtcIso,
+        error: 'Layanan evaluasi AI sedang tidak tersedia.',
+      });
+      return;
+    }
+
+    const evalSchema = {
+      type: 'object',
+      properties: {
+        correctCount: { type: 'integer' },
+        wrongCount: { type: 'integer' },
+        weakTopics: { type: 'array', items: { type: 'string' } },
+        improvedTopics: { type: 'array', items: { type: 'string' } },
+        feedback: { type: 'string' },
+      },
+      required: [
+        'correctCount',
+        'wrongCount',
+        'weakTopics',
+        'improvedTopics',
+        'feedback',
+      ],
+    };
+
+    const response = await ai.models.generateContent({
+      model: MODEL,
+      contents: [
+        'Kamu adalah mentor karier TI VERUJI. Evaluasi substansi jawaban Daily Quest pengguna secara objektif dalam bahasa Indonesia.',
+        'JANGAN menganggap jawaban benar hanya karena kolom terisi. Jawaban kosong atau tidak relevan adalah salah.',
+        `Daftar soal & jawaban pengguna:\n${JSON.stringify(answers)}`,
+        'Identifikasi correctCount, wrongCount, weakTopics (topik yang masih perlu latihan), improvedTopics (topik yang sudah dikuasai), dan feedback singkat 2 kalimat.',
+      ].join('\n'),
+      config: {
+        responseMimeType: 'application/json',
+        responseJsonSchema: evalSchema,
+      },
+    });
+
+    const parsed = JSON.parse(response.text ?? '{}') as {
+      correctCount?: number;
+      wrongCount?: number;
+      weakTopics?: string[];
+      improvedTopics?: string[];
+      feedback?: string;
+    };
+
+    const evaluation = {
+      correctCount: Math.max(0, Number(parsed.correctCount ?? 0)),
+      wrongCount: Math.max(0, Number(parsed.wrongCount ?? 0)),
+      weakTopics: Array.isArray(parsed.weakTopics) ? parsed.weakTopics : [],
+      improvedTopics: Array.isArray(parsed.improvedTopics)
+        ? parsed.improvedTopics
+        : [],
+      feedback: String(parsed.feedback ?? 'Evaluasi Daily Quest selesai.'),
+      completedAtUtc: nowUtcIso,
+      durationSeconds: Math.max(0, Number(durationSeconds) || 0),
+      evaluationStatus: 'EVALUATED' as const,
+    };
+
+    if (assignment) {
+      assignment.completedAtUtc = nowUtcIso;
+      assignment.durationSeconds = evaluation.durationSeconds;
+      assignment.evaluation = evaluation;
+      await durableStore.saveDailyQuestAssignment(assignment);
+    }
+
+    res.json({
+      ...evaluation,
+      assignmentUtcDateKey: assignment?.utcDateKey ?? nowUtcIso.slice(0, 10),
+    });
+  } catch (err) {
+    console.error('[daily-quest/evaluate]', err);
+    res.status(503).json({
+      evaluationStatus: 'PENDING_EVALUATION',
+      completedAtUtc: new Date().toISOString(),
+      error: 'Jawaban tersimpan, namun evaluasi AI sedang tertunda.',
+    });
   }
 });
 

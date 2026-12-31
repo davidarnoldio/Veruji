@@ -78,6 +78,8 @@ class AppState extends ChangeNotifier {
   QuestionDifficulty _adaptiveDifficulty = QuestionDifficulty.medium;
   CareerRecommendation? _latestRecommendation;
   InterviewEvaluation? _latestInterview;
+  final Map<String, InterviewEvaluation> _interviewsByAppId =
+      <String, InterviewEvaluation>{};
 
   final Map<CareerTrack, TrackProgress> _trackProgressMap =
       <CareerTrack, TrackProgress>{};
@@ -113,6 +115,17 @@ class AppState extends ChangeNotifier {
   QuestionDifficulty get adaptiveDifficulty => _adaptiveDifficulty;
   CareerRecommendation? get latestRecommendation => _latestRecommendation;
   InterviewEvaluation? get latestInterview => _latestInterview;
+
+  /// Mengambil riwayat wawancara terbaru KHUSUS untuk satu lowongan tanpa tercampur perusahaan lain.
+  InterviewEvaluation? getLatestInterviewForApplication(String? applicationId) {
+    if (applicationId == null || applicationId.trim().isEmpty) return null;
+    final scoped = _interviewsByAppId[applicationId];
+    if (scoped != null) return scoped;
+    if (_latestInterview?.jobApplicationId == applicationId) {
+      return _latestInterview;
+    }
+    return null;
+  }
 
   List<JobApplication> get applications =>
       List<JobApplication>.unmodifiable(_applications);
@@ -737,6 +750,7 @@ class AppState extends ChangeNotifier {
     _adaptiveDifficulty = QuestionDifficulty.medium;
     _latestRecommendation = null;
     _latestInterview = null;
+    _interviewsByAppId.clear();
     _bestScores.clear();
     _trackProgressMap.clear();
     _retrainTopics.clear();
@@ -918,6 +932,9 @@ class AppState extends ChangeNotifier {
         (evaluation.completedAtUtc ?? serverNowUtc ?? effectiveServerUtcNow)
             .toUtc();
     final targetId = applicationId ?? evaluation.jobApplicationId;
+    if (targetId != null && targetId.trim().isNotEmpty) {
+      _interviewsByAppId[targetId] = evaluation;
+    }
     final index = targetId != null
         ? _applications.indexWhere((a) => a.id == targetId)
         : _applications.indexWhere((a) => a.competencyPassed);
@@ -1297,6 +1314,7 @@ class AppState extends ChangeNotifier {
     _adaptiveDifficulty = QuestionDifficulty.medium;
     _latestRecommendation = null;
     _latestInterview = null;
+    _interviewsByAppId.clear();
     _bestScores.clear();
     _trackProgressMap.clear();
     _retrainTopics.clear();

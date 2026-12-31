@@ -626,5 +626,111 @@ void main() {
       expect(onMarch1.missedUtcDays, 0);
       expect(onMarch1.todayUtcKey, '2028-03-01');
     });
+
+    test('Riwayat wawancara independen per lowongan: wawancara B tidak menimpa transkrip A', () {
+      final state = AppState();
+      state.selectTrack(CareerTrack.backend);
+      state.addApplication(
+        const JobApplication(
+          id: 'app_a',
+          companyName: 'Perusahaan A',
+          position: 'Laravel Dev',
+          track: CareerTrack.backend,
+          appliedAtLabel: 'Hari ini',
+          status: ApplicationStatus.waiting,
+          requirementsSummary: 'Laravel',
+          competencyPassed: true,
+          latestCompetencyScore: 92.0,
+        ),
+      );
+      state.addApplication(
+        const JobApplication(
+          id: 'app_b',
+          companyName: 'Perusahaan B',
+          position: 'Go Dev',
+          track: CareerTrack.backend,
+          appliedAtLabel: 'Hari ini',
+          status: ApplicationStatus.waiting,
+          requirementsSummary: 'Golang',
+          competencyPassed: true,
+          latestCompetencyScore: 94.0,
+        ),
+      );
+
+      state.saveInterviewEvaluation(
+        const InterviewEvaluation(
+          question: 'Q A',
+          transcript: 'Transkrip khusus Perusahaan A',
+          contentScore: 88,
+          fluencyScore: 85,
+          confidenceScore: 86,
+          cameraFocusScore: 90,
+          feedback: 'Bagus A',
+          jobApplicationId: 'app_a',
+        ),
+        applicationId: 'app_a',
+      );
+      state.saveInterviewEvaluation(
+        const InterviewEvaluation(
+          question: 'Q B',
+          transcript: 'Transkrip khusus Perusahaan B',
+          contentScore: 90,
+          fluencyScore: 89,
+          confidenceScore: 88,
+          cameraFocusScore: 91,
+          feedback: 'Bagus B',
+          jobApplicationId: 'app_b',
+        ),
+        applicationId: 'app_b',
+      );
+
+      expect(
+        state.getLatestInterviewForApplication('app_a')?.transcript,
+        'Transkrip khusus Perusahaan A',
+      );
+      expect(
+        state.getLatestInterviewForApplication('app_b')?.transcript,
+        'Transkrip khusus Perusahaan B',
+      );
+    });
+
+    test('Cross-midnight Daily Quest: mulai 31 Des 23:55 UTC, selesai 1 Jan 00:05 UTC tetap tercatat untuk 31 Des dan 1 Jan tetap tersedia', () {
+      final state = AppState();
+      state.selectTrack(CareerTrack.frontend);
+      state.addApplication(
+        JobApplication(
+          id: 'app_cm',
+          companyName: 'PT Midnight',
+          position: 'Frontend',
+          track: CareerTrack.frontend,
+          appliedAtLabel: 'Hari ini',
+          status: ApplicationStatus.waiting,
+          requirementsSummary: 'React',
+          competencyPassed: true,
+          latestCompetencyScore: 93.0,
+          competencyCompletedAtUtc: DateTime.utc(2026, 12, 30, 10, 0),
+          interviewCompleted: true,
+          interviewCompletedAtUtc: DateTime.utc(2026, 12, 30, 12, 0),
+          firstDailyQuestAvailableAtUtc: DateTime.utc(2026, 12, 31, 0, 0),
+        ),
+      );
+
+      // Selesaikan assignment yang dimulai pada 31 Des 23:55 UTC
+      state.completeDailyQuest(
+        const Duration(minutes: 10),
+        applicationId: 'app_cm',
+        serverNowUtc: DateTime.utc(2026, 12, 31, 23, 55),
+      );
+
+      // Cek pada 1 Jan 2027 00:05 UTC -> assignment 1 Jan HARUS tetap belum selesai!
+      final jan1Status = state.dailyQuestAvailabilityFor(
+        applicationId: 'app_cm',
+        serverNowUtc: DateTime.utc(2027, 1, 1, 0, 5),
+      );
+      expect(jan1Status.todayUtcKey, '2027-01-01');
+      expect(jan1Status.isUnlocked, isTrue);
+      expect(jan1Status.isCompletedToday, isFalse);
+      expect(jan1Status.missedUtcDays, 0);
+    });
   });
 }

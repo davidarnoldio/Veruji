@@ -87,17 +87,14 @@ class _ChapterTestScreenState extends State<ChapterTestScreen> {
 
     final q = questions[_index];
     final elapsed = DateTime.now().difference(_questionStartedAt);
-    final localMatch = q.expectedKeywords.isNotEmpty
-        ? q.expectedKeywords
-            .any((k) => text.toLowerCase().contains(k.toLowerCase()))
-        : (q.type == QuestionType.essay && text.length >= 20);
-
+    // ATURAN INTEGRITAS: Jangan menilai kebenaran esai resmi berdasarkan panjang karakter!
+    // Penilaian resmi dilakukan oleh backend AI berdasarkan rubrik materi.
     _records.add(
       QuestionAnswerRecord(
         question: q,
         answer: text,
         elapsed: elapsed,
-        isCorrect: localMatch,
+        isCorrect: false,
         isSlow: elapsed.inSeconds > q.slowThresholdSeconds,
       ),
     );

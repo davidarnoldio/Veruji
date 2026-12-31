@@ -67,12 +67,17 @@ class _AssessmentScreenState extends State<AssessmentScreen>
   QuestionDifficulty? _activeGroupDifficulty;
   DateTime? _groupStartedAt;
   DateTime? _groupEndsAt;
+  final Stopwatch _groupMonotonicWatch = Stopwatch();
+  Duration _groupInitialRemaining = Duration.zero;
   Timer? _questionTimer;
   String? _validationError;
   String? _loadErrorMessage;
   String? _requirementsSnapshot;
+  String _autosaveStatus = '';
   int _draftRevision = 0;
   Timer? _autosaveDebounce;
+  ({String sessionId, String questionId, String answer, int revision})?
+      _pendingDraftSnapshot;
   double? _initialScreenWidth;
   double? _initialScreenHeight;
 
@@ -155,24 +160,60 @@ class _AssessmentScreenState extends State<AssessmentScreen>
     _startQuestionTimer();
   }
 
+  /// Mengambil snapshot immutable (sessionId, questionId, answer, revision) SEBELUM
+  /// timer debounce berjalan agar perpindahan soal cepat tidak pernah menukar draft antarsoal.
   void _scheduleAutosaveDraft() {
     final sessionId = _session?.sessionId;
     final questions = _session?.questions;
-    if (sessionId == null || questions == null || _currentIndex >= questions.length) {
+    if (sessionId == null ||
+        questions == null ||
+        _currentIndex >= questions.length) {
       return;
     }
+    _draftRevision += 1;
+    final snapshot = (
+      sessionId: sessionId,
+      questionId: questions[_currentIndex].id,
+      answer: _answerController.text,
+      revision: _draftRevision,
+    );
+    _pendingDraftSnapshot = snapshot;
+    _draftAnswers[_currentIndex] = snapshot.answer;
+    if (_autosaveStatus != 'Menyimpan...') {
+      setState(() => _autosaveStatus = 'Menyimpan...');
+    }
+
     _autosaveDebounce?.cancel();
     _autosaveDebounce = Timer(const Duration(milliseconds: 900), () {
-      _draftRevision += 1;
-      unawaited(
-        widget.appState.aiRepository.saveAnswerDraft(
-          sessionId: sessionId,
-          questionId: questions[_currentIndex].id,
-          answer: _answerController.text,
-          revision: _draftRevision,
-        ),
-      );
+      unawaited(_flushDraftSnapshot(snapshot));
     });
+  }
+
+  Future<void> _flushDraftSnapshot(
+    ({String sessionId, String questionId, String answer, int revision})
+        snapshot,
+  ) async {
+    final ok = await widget.appState.aiRepository.saveAnswerDraft(
+      sessionId: snapshot.sessionId,
+      questionId: snapshot.questionId,
+      answer: snapshot.answer,
+      revision: snapshot.revision,
+    );
+    if (!mounted) return;
+    if (_pendingDraftSnapshot?.revision == snapshot.revision) {
+      _pendingDraftSnapshot = null;
+      setState(() {
+        _autosaveStatus = ok ? 'Tersimpan' : 'Gagal menyimpan';
+      });
+    }
+  }
+
+  Future<void> _flushPendingDraftNow() async {
+    _autosaveDebounce?.cancel();
+    final pending = _pendingDraftSnapshot;
+    if (pending != null) {
+      await _flushDraftSnapshot(pending);
+    }
   }
 
   @override
@@ -190,6 +231,7 @@ class _AssessmentScreenState extends State<AssessmentScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (_isFinished || _isDialogOpen || _isLoadingQuestions) return;
     if (state == AppLifecycleState.paused) {
+      unawaited(_flushPendingDraftNow());
       _handleViolation(
         reason: 'Kamu terdeteksi keluar dari aplikasi saat tes berlangsung.',
       );
@@ -238,6 +280,7 @@ class _AssessmentScreenState extends State<AssessmentScreen>
     final activeDiff = _activeGroupDifficulty;
     if (activeDiff == null) return;
     if (_session!.questions[targetIndex].difficulty != activeDiff) return;
+    unawaited(_flushPendingDraftNow());
     _draftAnswers[_currentIndex] = _answerController.text;
     setState(() {
       _currentIndex = targetIndex;
@@ -254,20 +297,55 @@ class _AssessmentScreenState extends State<AssessmentScreen>
     _elapsedTime = Duration.zero;
 
     if (widget.isFinalCompetencyExam) {
-      // Tes Kompeten: timer berbasis timestamp PER KELOMPOK KESULITAN (10 / 30 / 50 menit).
-      // Tidak pernah reset saat rebuild atau perpindahan soal dalam kelompok yang sama.
+      // Tes Kompeten: sinkronkan awal kelompok dengan backend (server-authoritative deadline)
+      // lalu gunakan monotonic Stopwatch agar perubahan jam perangkat tidak mengganggu countdown.
       if (_activeGroupDifficulty != currentQuestion.difficulty ||
           _groupEndsAt == null) {
         _activeGroupDifficulty = currentQuestion.difficulty;
-        final duration = _groupDurationFor(currentQuestion.difficulty);
+        final fallbackDuration = _groupDurationFor(currentQuestion.difficulty);
         _groupStartedAt = DateTime.now();
-        _groupEndsAt = _groupStartedAt!.add(duration);
-        _remainingTime = duration;
+        _groupEndsAt = _groupStartedAt!.add(fallbackDuration);
+        _groupInitialRemaining = fallbackDuration;
+        _groupMonotonicWatch
+          ..reset()
+          ..start();
+        _remainingTime = fallbackDuration;
+
+        final sessionId = _session?.sessionId;
+        if (sessionId != null && sessionId.isNotEmpty) {
+          unawaited(
+            widget.appState.aiRepository
+                .startCompetencyGroup(
+                  sessionId: sessionId,
+                  difficulty: currentQuestion.difficulty,
+                )
+                .then((timing) {
+                  if (!mounted ||
+                      _isFinished ||
+                      _activeGroupDifficulty != currentQuestion.difficulty) {
+                    return;
+                  }
+                  if (timing.deadline != null && timing.serverNow != null) {
+                    final serverRemaining =
+                        timing.deadline!.difference(timing.serverNow!);
+                    final clamped = serverRemaining.isNegative
+                        ? Duration.zero
+                        : serverRemaining;
+                    _groupInitialRemaining = clamped;
+                    _groupMonotonicWatch
+                      ..reset()
+                      ..start();
+                    _groupEndsAt = DateTime.now().add(clamped);
+                    setState(() => _remainingTime = clamped);
+                  }
+                }),
+          );
+        }
       }
       _questionTimer?.cancel();
       _questionTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
         if (!mounted || _isFinished || _groupEndsAt == null) return;
-        final left = _groupEndsAt!.difference(DateTime.now());
+        final left = _groupInitialRemaining - _groupMonotonicWatch.elapsed;
         if (left <= Duration.zero) {
           _remainingTime = Duration.zero;
           _handleGroupTimedOut();
@@ -276,7 +354,7 @@ class _AssessmentScreenState extends State<AssessmentScreen>
         if (left.inSeconds != _remainingTime.inSeconds) {
           setState(() {
             _remainingTime = left;
-            _elapsedTime = DateTime.now().difference(_groupStartedAt!);
+            _elapsedTime = _groupMonotonicWatch.elapsed;
           });
         }
       });
@@ -340,16 +418,33 @@ class _AssessmentScreenState extends State<AssessmentScreen>
       if (confirm != true || !mounted) return;
     }
 
+    await _flushPendingDraftNow();
     final maxGroupMs =
         CompetencyExamConfig.groupFor(groupDiff).durationSeconds * 1000;
-    final actualElapsedMs = timedOut
-        ? maxGroupMs
-        : (_groupStartedAt != null
-            ? DateTime.now()
-                .difference(_groupStartedAt!)
-                .inMilliseconds
-                .clamp(0, maxGroupMs)
-            : maxGroupMs);
+    final groupAnswersPayload = indices
+        .map(
+          (i) => {
+            'questionId': questions[i].id,
+            'answer': (_draftAnswers[i] ?? '').trim(),
+            'revision': _draftRevision + i + 1,
+          },
+        )
+        .toList();
+
+    int? serverOfficialElapsedMs;
+    if (session.sessionId != null && session.sessionId!.isNotEmpty) {
+      serverOfficialElapsedMs = await widget.appState.aiRepository
+          .submitCompetencyGroup(
+        sessionId: session.sessionId!,
+        difficulty: groupDiff,
+        answers: groupAnswersPayload,
+      );
+    }
+
+    final actualElapsedMs = serverOfficialElapsedMs ??
+        (timedOut
+            ? maxGroupMs
+            : _groupMonotonicWatch.elapsedMilliseconds.clamp(0, maxGroupMs));
     _groupElapsedMs[groupDiff] = actualElapsedMs;
 
     for (final i in indices) {
@@ -490,6 +585,17 @@ class _AssessmentScreenState extends State<AssessmentScreen>
     if (_isFinished || _isDialogOpen || !mounted) return;
     _violationCount += 1;
     _proctoringController.pauseDetection();
+    final sessionId = _session?.sessionId;
+    if (sessionId != null && sessionId.isNotEmpty) {
+      unawaited(
+        widget.appState.aiRepository.recordProctoringIncident(
+          sessionId: sessionId,
+          incidentId: '${sessionId}_inc_$_violationCount',
+          reason: reason,
+          durationMs: CbtFaceTelemetry.violationThresholdMs + 1,
+        ),
+      );
+    }
 
     if (_violationCount < _maxViolations) {
       setState(() {});
