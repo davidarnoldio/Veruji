@@ -347,6 +347,7 @@ async function resolveAuthenticatedActor(
   req: express.Request,
   fallbackUserId?: string,
 ): Promise<{ ok: true; uid: string; verified: boolean } | { ok: false; status: number; error: string }> {
+  await durableStore.ensureReady();
   if (durableStore.isDurableWriteBlockedInProduction) {
     return {
       ok: false,
@@ -705,7 +706,8 @@ app.get('/', (_req, res) => {
   });
 });
 
-app.get('/health', (_req, res) => {
+app.get('/health', async (_req, res) => {
+  await durableStore.ensureReady();
   res.json({
     ok: true,
     service: 'veruji-backend',

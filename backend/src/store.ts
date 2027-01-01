@@ -311,6 +311,15 @@ export class VerujiDurableStore {
     return ensureAdminFirestore();
   }
 
+  /**
+   * Memastikan inisialisasi lazy Firebase Admin selesai sebelum pengecekan
+   * `isFirestoreBacked` / `isDurableWriteBlockedInProduction` pada cold start serverless.
+   */
+  async ensureReady(): Promise<boolean> {
+    await this.getDb();
+    return this.isFirestoreBacked;
+  }
+
   get isFirestoreBacked(): boolean {
     if (this.forceMemoryOnly) return false;
     return firestoreDb !== null;
