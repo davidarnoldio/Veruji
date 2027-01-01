@@ -108,6 +108,7 @@ class _InterviewScreenState extends State<InterviewScreen> {
   }
 
   bool _isEligible = false;
+  String? _interviewSessionId;
 
   @override
   void initState() {
@@ -125,12 +126,27 @@ class _InterviewScreenState extends State<InterviewScreen> {
       return;
     }
     _prepareOrderedCategoryQuestions();
+    _startServerInterviewSession();
     _proctoringController.addListener(_onCameraTelemetry);
     _proctoringController.initialize();
     if (!kIsWeb) {
       _initNativeSpeech();
     } else {
       _speechAvailable = true;
+    }
+  }
+
+  /// SEC-008: Memulai sesi wawancara 5 tahap yang dikelola server.
+  Future<void> _startServerInterviewSession() async {
+    final appId = widget.jobApplicationId;
+    if (appId == null || appId.isEmpty) return;
+    final track = widget.appState.selectedTrack ?? CareerTrack.frontend;
+    final sid = await widget.appState.aiRepository.startInterviewSession(
+      jobApplicationId: appId,
+      track: track,
+    );
+    if (mounted && sid != null && sid.isNotEmpty) {
+      _interviewSessionId = sid;
     }
   }
 
@@ -548,6 +564,16 @@ class _InterviewScreenState extends State<InterviewScreen> {
       ),
     );
 
+    // SEC-008: Catat tahap wawancara ke state machine server secara berurutan.
+    if (_interviewSessionId != null && _interviewSessionId!.isNotEmpty) {
+      await widget.appState.aiRepository.submitInterviewStage(
+        interviewSessionId: _interviewSessionId!,
+        stageIndex: _currentIndex,
+        question: _questions[_currentIndex],
+        transcript: text,
+      );
+    }
+
     if (_currentIndex < _questions.length - 1) {
       final nextIndex = _currentIndex + 1;
       // Sebelum Pertanyaan 5 (Adaptive Follow-Up), hasilkan pertanyaan dinamis
@@ -627,6 +653,7 @@ class _InterviewScreenState extends State<InterviewScreen> {
       cameraFocusPercent: cameraFocusPercent,
       totalDurationSeconds: totalDurationSeconds,
       jobApplicationId: widget.jobApplicationId,
+      interviewSessionId: _interviewSessionId,
     );
     if (!mounted) return;
     setState(() => _isEvaluating = false);
@@ -655,6 +682,7 @@ class _InterviewScreenState extends State<InterviewScreen> {
         (sum, entry) => sum + entry.duration.inSeconds,
       ),
       jobApplicationId: widget.jobApplicationId,
+      interviewSessionId: _interviewSessionId,
     );
     if (!mounted) return;
     setState(() => _isEvaluating = false);

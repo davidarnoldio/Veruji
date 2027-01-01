@@ -25,6 +25,10 @@ class AppState extends ChangeNotifier {
       ({forceRefresh = false}) =>
           _firebase.getIdToken(forceRefresh: forceRefresh),
     );
+    this.aiRepository.setAppCheckTokenProvider(
+      ({forceRefresh = false}) =>
+          _firebase.getAppCheckToken(forceRefresh: forceRefresh),
+    );
 
     // Pulihkan sesi login secara sinkron sejak frame pertama agar pengguna yang
     // belum logout langsung masuk Beranda (tidak pernah diminta daftar/login ulang).
@@ -543,11 +547,16 @@ class AppState extends ChangeNotifier {
       password: password,
     );
     if (err != null) return err;
-    // SEC-002: Konsumsi bukti verifikasi OTP sekali pakai di server untuk menandai emailVerified resmi.
+    // SEC-002: Konsumsi bukti verifikasi OTP sekali pakai di server (fail-closed)
+    // lalu force-refresh Firebase ID Token agar klaim `email_verified` segera aktif.
     final proof = _pendingEmailVerificationProof;
     if (proof != null && proof.isNotEmpty) {
-      await aiRepository.completeEmailVerification(proof);
+      final verified = await aiRepository.completeEmailVerification(proof);
+      if (!verified) {
+        return 'Gagal memverifikasi bukti OTP di server. Silakan coba lagi.';
+      }
       _pendingEmailVerificationProof = null;
+      await _firebase.getIdToken(forceRefresh: true);
     }
     return null;
   }
@@ -828,9 +837,8 @@ class AppState extends ChangeNotifier {
       'deviceVerified': _deviceVerified,
       'uploadedCvName': _uploadedCvName,
       'adaptiveDifficulty': _adaptiveDifficulty.name,
-      // Catatan SEC-010: `bestScores`, `unlockedLevel`, dan `faceRegistered` dilindungi
-      // Firestore Rules dan ditulis resmi oleh backend Admin SDK.
-      'trackProgress': _trackProgressMap.map((k, v) => MapEntry(k.name, v.toJson())),
+      // Catatan SEC-010: `bestScores`, `unlockedLevel`, `trackProgress`, `faceRegistered`,
+      // dan `emailVerifiedByVeruji` dilindungi Firestore Rules dan ditulis resmi oleh backend Admin SDK.
       'retrainTopics': _retrainTopics,
       'reportedQuestionIds': _reportedQuestionIds,
       'appealedLevels': _appealedLevels,
@@ -945,12 +953,17 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  /// SEC-006: Pendaftaran biometrik wajah resmi di backend (Admin SDK, fail-closed).
+  /// SEC-006: Pendaftaran biometrik wajah resmi di backend (Admin SDK, fail-closed)
+  /// menggunakan sesi pendaftaran jangka pendek sekali pakai dari server.
   Future<({bool enrolled, bool duplicate, String? errorMessage})>
-      enrollFaceBiometricOnServer(FaceBiometricSignature signature) {
+      enrollFaceBiometricOnServer(FaceBiometricSignature signature) async {
+    final sessionId = await aiRepository.createBiometricEnrollmentSession(
+      userId: _firebase.currentUid,
+    );
     return aiRepository.enrollFaceBiometric(
       signatureJson: signature.toJson(),
       userId: _firebase.currentUid,
+      enrollmentSessionId: sessionId,
     );
   }
 
@@ -1543,16 +1556,19 @@ class AppState extends ChangeNotifier {
         }
       }
 
-      // 2. Panggil endpoint backend `/api/account/delete` agar koleksi server-only
-      //    (assessmentSessions, dailyQuestAssignments, reviewH1Cache, interviewSessions,
-      //     face_registry, email_registry) ikut terhapus tuntas.
-      final serverRes = await aiRepository.deleteAccountOnServer();
-      if (!serverRes.deleted) {
-        if (serverRes.requiresRecentLogin) {
+      // 2. Panggil endpoint backend `/api/account/delete` agar seluruh koleksi
+      //    server-only & client-side terhapus tuntas dengan paginasi penuh (fail-closed).
+      if (aiRepository.isRemoteConfigured) {
+        final serverRes = await aiRepository.deleteAccountOnServer();
+        if (!serverRes.deleted) {
+          if (serverRes.requiresRecentLogin) {
+            return serverRes.errorMessage ??
+                'Masukkan kata sandi akun Anda untuk menyelesaikan penghapusan permanen.';
+          }
           return serverRes.errorMessage ??
-              'Masukkan kata sandi akun Anda untuk menyelesaikan penghapusan permanen.';
+              'Gagal menghapus seluruh data akun di server. Silakan coba lagi.';
         }
-        // Fallback aman ke penghapusan klien bila backend non-prod belum terhubung.
+      } else {
         final err = await _firebase.deleteUserDataAndAccount(
           uid: uid,
           password: password,

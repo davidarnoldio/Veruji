@@ -66,17 +66,37 @@ export const COMPETENCY_CONFIG = {
   },
 } as const;
 
-export function normalizeAssessmentMode(rawMode: string): AssessmentMode {
-  const m = String(rawMode || '').trim().toLowerCase();
-  if (m === 'competency' || m === 'tes_kompeten_akhir') return 'competency';
+/**
+ * Kebijakan kanonik normalisasi mode asesmen (V2 Regression Fix).
+ * Mengembalikan `null` untuk mode tidak dikenal agar endpoint dapat menolak
+ * input ilegal tanpa fallback diam-diam ke mode belajar.
+ */
+export function parseCanonicalAssessmentMode(
+  rawMode: unknown,
+): AssessmentMode | null {
+  const m = String(rawMode ?? '').trim().toLowerCase();
+  if (m === 'tes_bab' || m === 'tes_belajar' || m === 'learning') {
+    return 'learning';
+  }
+  if (
+    m === 'competency' ||
+    m === 'tes_kompeten' ||
+    m === 'tes_kompeten_akhir'
+  ) {
+    return 'competency';
+  }
   if (m === 'daily_quest') return 'daily_quest';
   if (m === 'interview') return 'interview';
   if (m === 'practice') return 'practice';
-  return 'learning';
+  return null;
+}
+
+export function normalizeAssessmentMode(rawMode: string): AssessmentMode {
+  return parseCanonicalAssessmentMode(rawMode) ?? 'learning';
 }
 
 export function isCompetencyMode(rawMode: string): boolean {
-  return normalizeAssessmentMode(rawMode) === 'competency';
+  return parseCanonicalAssessmentMode(rawMode) === 'competency';
 }
 
 export interface CompetencyGroupScoreBreakdown {

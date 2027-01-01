@@ -136,12 +136,19 @@ class AiAssessmentRepository {
   final String _baseUrl;
   final http.Client _client;
   Future<String?> Function({bool forceRefresh})? _idTokenProvider;
+  Future<String?> Function({bool forceRefresh})? _appCheckTokenProvider;
   final List<String> _seenPrompts = <String>[];
 
   void setIdTokenProvider(
     Future<String?> Function({bool forceRefresh})? provider,
   ) {
     _idTokenProvider = provider;
+  }
+
+  void setAppCheckTokenProvider(
+    Future<String?> Function({bool forceRefresh})? provider,
+  ) {
+    _appCheckTokenProvider = provider;
   }
 
   Future<Map<String, String>> _authHeaders({bool forceRefresh = false}) async {
@@ -151,6 +158,13 @@ class AiAssessmentRepository {
       final token = await provider(forceRefresh: forceRefresh);
       if (token != null && token.trim().isNotEmpty) {
         headers['Authorization'] = 'Bearer ${token.trim()}';
+      }
+    }
+    final appCheckProvider = _appCheckTokenProvider;
+    if (appCheckProvider != null) {
+      final appCheckToken = await appCheckProvider(forceRefresh: forceRefresh);
+      if (appCheckToken != null && appCheckToken.trim().isNotEmpty) {
+        headers['X-Firebase-AppCheck'] = appCheckToken.trim();
       }
     }
     return headers;
@@ -435,11 +449,13 @@ class AiAssessmentRepository {
     return const [];
   }
 
-  /// SEC-006: Pendaftaran biometrik wajah resmi melalui backend (fail-closed).
+  /// SEC-006: Pendaftaran biometrik wajah resmi melalui backend (fail-closed)
+  /// dengan dukungan sesi pendaftaran jangka pendek (`enrollmentSessionId`).
   Future<({bool enrolled, bool duplicate, String? errorMessage})>
       enrollFaceBiometric({
     required Map<String, dynamic> signatureJson,
     String? userId,
+    String? enrollmentSessionId,
   }) async {
     if (!isRemoteConfigured) {
       return (
@@ -454,6 +470,8 @@ class AiAssessmentRepository {
         jsonEncode({
           'signature': signatureJson,
           if (userId != null) 'userId': userId,
+          if (enrollmentSessionId != null && enrollmentSessionId.isNotEmpty)
+            'enrollmentSessionId': enrollmentSessionId,
         }),
         timeout: const Duration(seconds: 12),
       );
@@ -1235,6 +1253,78 @@ class AiAssessmentRepository {
     );
   }
 
+  /// SEC-006: Meminta sesi pendaftaran biometrik jangka pendek dari server.
+  Future<String?> createBiometricEnrollmentSession({String? userId}) async {
+    if (!isRemoteConfigured) return null;
+    try {
+      final uri = Uri.parse('$_baseUrl/api/biometrics/enrollment-session');
+      final response = await _authedPost(
+        uri,
+        jsonEncode({if (userId != null) 'userId': userId}),
+        timeout: const Duration(seconds: 10),
+      );
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body) as Map<String, dynamic>;
+        return data['enrollmentSessionId'] as String?;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// SEC-008: Memulai sesi wawancara 5 tahap yang dikelola server.
+  Future<String?> startInterviewSession({
+    required String jobApplicationId,
+    required CareerTrack track,
+    String? userId,
+  }) async {
+    if (!isRemoteConfigured) return null;
+    try {
+      final uri = Uri.parse('$_baseUrl/api/interview/session/start');
+      final response = await _authedPost(
+        uri,
+        jsonEncode({
+          'jobApplicationId': jobApplicationId,
+          'track': track.name,
+          if (userId != null) 'userId': userId,
+        }),
+        timeout: const Duration(seconds: 12),
+      );
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body) as Map<String, dynamic>;
+        return data['interviewSessionId'] as String?;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// SEC-008: Mengirimkan 1 tahap wawancara (0..4) ke state machine server.
+  Future<bool> submitInterviewStage({
+    required String interviewSessionId,
+    required int stageIndex,
+    required String question,
+    required String transcript,
+    String? userId,
+  }) async {
+    if (!isRemoteConfigured) return false;
+    try {
+      final uri = Uri.parse('$_baseUrl/api/interview/session/stage-submit');
+      final response = await _authedPost(
+        uri,
+        jsonEncode({
+          'interviewSessionId': interviewSessionId,
+          'stageIndex': stageIndex,
+          'question': question,
+          'transcript': transcript,
+          if (userId != null) 'userId': userId,
+        }),
+        timeout: const Duration(seconds: 12),
+      );
+      return response.statusCode == 200;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<InterviewEvaluation> evaluateInterview({
     required CareerTrack track,
     required String question,
@@ -1242,6 +1332,7 @@ class AiAssessmentRepository {
     int? cameraFocusPercent,
     int totalDurationSeconds = 0,
     String? jobApplicationId,
+    String? interviewSessionId,
   }) async {
     if (isRemoteConfigured) {
       try {
@@ -1253,6 +1344,8 @@ class AiAssessmentRepository {
             'question': question,
             'transcript': transcript,
             if (jobApplicationId != null) 'jobApplicationId': jobApplicationId,
+            if (interviewSessionId != null && interviewSessionId.isNotEmpty)
+              'interviewSessionId': interviewSessionId,
             'cameraFocusPercent': cameraFocusPercent,
             'totalDurationSeconds': totalDurationSeconds,
           }),
