@@ -11,8 +11,9 @@ rules_version = '2';
 // Fields (all validated when present; extraneous fields are rejected):
 //   - userName: string (0..120 chars)
 //   - userEmail: string (empty or valid email, 0..254 chars)
-//   - selectedTrack: string | null ('frontend' | 'backend' | 'mobile' | 'uiux')
-//   - isTrackLocked: bool
+//   - selectedTrack: string | null ('frontend' | 'backend' | 'mobile' | 'uiux'; server-managed: absent or null on client create, immutable by client on update; backend updates via POST /api/tracks/select)
+//   - isTrackLocked: bool (server-managed: absent or false on client create, immutable by client on update; backend updates via POST /api/tracks/select)
+//   - legacyTrackMigrated: bool (optional; server-managed: absent or false on client create, immutable by client on update; backend updates via POST /api/tracks/select)
 //   - unlockedLevel: int (1..10; server-managed: 1 on client create, immutable by client on update)
 //   - reduceMotion: bool
 //   - dailyQuestCompleted: bool
@@ -125,18 +126,19 @@ rules_version = '2';
 //   - questionBank
 //   - userQuestionHistory
 //   - biometricEnrollmentSessions
+//   - face_bucket_locks
+//   - activeCompetencyLocks
 //
 // Collection: email_registry
 // Document ID: {emailKey} (base64url-encoded lowercase email, 1..350 chars)
-// Fields (strictly only these allowed):
-//   - uid: string (required, must equal request.auth.uid, immutable)
-//   - exists: bool (required, must be true)
+// Fields (written exclusively by backend Admin SDK via upsertEmailRegistryAdmin / deleteAllUserDataAdmin):
+//   - uid: string (required, owner UID)
+//   - exists: bool (required, true)
 //   - updatedAt: timestamp | ISO-8601 string (optional)
-// Access (SEC-009):
+// Access (P1-05 / SEC-009):
 //   - `get` is restricted to the authenticated owner (`isOwner(resource.data.uid)`) to close public email enumeration.
 //   - `list` is strictly forbidden to prevent enumerating registered emails.
-//   - `create` requires authentication and uid == request.auth.uid.
-//   - `update` and `delete` require ownership (resource.data.uid == request.auth.uid).
+//   - `create`, `update`, `delete` are denied for all clients; backend Admin SDK manages email_registry.
 //
 // Collection: face_registry
 // Document ID: {userId} (must equal request.auth.uid)
@@ -206,11 +208,6 @@ service cloud.firestore {
         status in ['waiting', 'interview', 'rejected', 'accepted'];
     }
 
-    function isValidInterviewEvaluationStatus(status) {
-      return status is string &&
-        status in ['EVALUATED', 'PENDING_EVALUATION'];
-    }
-
     function areImmutableFieldsUnchanged(fields) {
       return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
     }
@@ -221,13 +218,6 @@ service cloud.firestore {
 
     function isScoreInRange(val) {
       return val is int && val >= 0 && val <= 100;
-    }
-
-    function isValidEmailKey(emailKey) {
-      return emailKey is string &&
-        emailKey.size() >= 1 &&
-        emailKey.size() <= 350 &&
-        emailKey.matches("^[A-Za-z0-9_-]+={0,2}$");
     }
 
     // ===============================================================
@@ -324,6 +314,7 @@ service cloud.firestore {
           'userEmail',
           'selectedTrack',
           'isTrackLocked',
+          'legacyTrackMigrated',
           'unlockedLevel',
           'reduceMotion',
           'dailyQuestCompleted',
@@ -349,6 +340,7 @@ service cloud.firestore {
         (!('userEmail' in data) || data.userEmail == '' || isValidEmail(data.userEmail)) &&
         (!('selectedTrack' in data) || data.selectedTrack == null || isValidTrack(data.selectedTrack)) &&
         (!('isTrackLocked' in data) || data.isTrackLocked is bool) &&
+        (!('legacyTrackMigrated' in data) || data.legacyTrackMigrated is bool) &&
         (!('unlockedLevel' in data) || (data.unlockedLevel is int && data.unlockedLevel >= 1 && data.unlockedLevel <= 10)) &&
         (!('reduceMotion' in data) || data.reduceMotion is bool) &&
         (!('dailyQuestCompleted' in data) || data.dailyQuestCompleted is bool) &&
@@ -378,7 +370,10 @@ service cloud.firestore {
     }
 
     function isValidUserCreate(data) {
-      return (!('bestScores' in data) || (data.bestScores is map && data.bestScores.size() == 0)) &&
+      return (!('selectedTrack' in data) || data.selectedTrack == null) &&
+        (!('isTrackLocked' in data) || data.isTrackLocked == false) &&
+        (!('legacyTrackMigrated' in data) || data.legacyTrackMigrated == false) &&
+        (!('bestScores' in data) || (data.bestScores is map && data.bestScores.size() == 0)) &&
         (!('unlockedLevel' in data) || data.unlockedLevel == 1) &&
         (!('faceRegistered' in data) || data.faceRegistered == false) &&
         (!('emailVerifiedByVeruji' in data) || data.emailVerifiedByVeruji == false) &&
@@ -387,6 +382,30 @@ service cloud.firestore {
 
     function areUserProtectedFieldsUnchanged() {
       return (
+          (!('selectedTrack' in resource.data) &&
+            (!('selectedTrack' in request.resource.data) ||
+              request.resource.data.selectedTrack == null)) ||
+          (('selectedTrack' in resource.data) &&
+            ('selectedTrack' in request.resource.data) &&
+            request.resource.data.selectedTrack == resource.data.selectedTrack)
+        ) &&
+        (
+          (!('isTrackLocked' in resource.data) &&
+            (!('isTrackLocked' in request.resource.data) ||
+              request.resource.data.isTrackLocked == false)) ||
+          (('isTrackLocked' in resource.data) &&
+            ('isTrackLocked' in request.resource.data) &&
+            request.resource.data.isTrackLocked == resource.data.isTrackLocked)
+        ) &&
+        (
+          (!('legacyTrackMigrated' in resource.data) &&
+            (!('legacyTrackMigrated' in request.resource.data) ||
+              request.resource.data.legacyTrackMigrated == false)) ||
+          (('legacyTrackMigrated' in resource.data) &&
+            ('legacyTrackMigrated' in request.resource.data) &&
+            request.resource.data.legacyTrackMigrated == resource.data.legacyTrackMigrated)
+        ) &&
+        (
           (!('bestScores' in resource.data) &&
             (!('bestScores' in request.resource.data) ||
               (request.resource.data.bestScores is map && request.resource.data.bestScores.size() == 0))) ||
@@ -508,152 +527,6 @@ service cloud.firestore {
         ]);
     }
 
-    function isValidAttempt(data) {
-      return hasRequiredFields([
-          'id',
-          'modeLabel',
-          'level',
-          'score',
-          'passed',
-          'completedAt'
-        ]) &&
-        hasOnlyAllowedFields([
-          'id',
-          'modeLabel',
-          'level',
-          'score',
-          'passed',
-          'completedAt',
-          'items',
-          'sessionId',
-          'trackId',
-          'jobApplicationId',
-          'companyName',
-          'position',
-          'requirementsSnapshot',
-          'actualScore',
-          'baseScore',
-          'eligibleBonus',
-          'appliedBonus',
-          'disqualified',
-          'pendingGrading',
-          'configVersion',
-          'updatedAt'
-        ]) &&
-        data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
-        data.modeLabel is string && data.modeLabel.size() >= 1 && data.modeLabel.size() <= 100 &&
-        data.level is int && data.level >= 1 && data.level <= 10 &&
-        isScoreInRange(data.score) &&
-        data.passed is bool &&
-        isValidTimestampOrDateString(data.completedAt) &&
-        (!('items' in data) || isValidList(data.items, 10)) &&
-        (!('sessionId' in data) || data.sessionId == null ||
-          (data.sessionId is string && data.sessionId.size() <= 128)) &&
-        (!('trackId' in data) || data.trackId == null || isValidTrack(data.trackId)) &&
-        (!('jobApplicationId' in data) || data.jobApplicationId == null ||
-          (data.jobApplicationId is string && data.jobApplicationId.size() <= 128)) &&
-        (!('companyName' in data) || data.companyName == null ||
-          (data.companyName is string && data.companyName.size() <= 150)) &&
-        (!('position' in data) || data.position == null ||
-          (data.position is string && data.position.size() <= 150)) &&
-        (!('requirementsSnapshot' in data) || data.requirementsSnapshot == null ||
-          (data.requirementsSnapshot is string && data.requirementsSnapshot.size() <= 2500)) &&
-        (!('actualScore' in data) || data.actualScore == null ||
-          (data.actualScore is number && data.actualScore >= 0 && data.actualScore <= 100)) &&
-        (!('baseScore' in data) || data.baseScore == null ||
-          (data.baseScore is number && data.baseScore >= 0 && data.baseScore <= 100)) &&
-        (!('eligibleBonus' in data) || data.eligibleBonus == null ||
-          (data.eligibleBonus is number && data.eligibleBonus >= 0 && data.eligibleBonus <= 10)) &&
-        (!('appliedBonus' in data) || data.appliedBonus == null ||
-          (data.appliedBonus is number && data.appliedBonus >= 0 && data.appliedBonus <= 10)) &&
-        (!('disqualified' in data) || data.disqualified is bool) &&
-        (!('pendingGrading' in data) || data.pendingGrading is bool) &&
-        (!('configVersion' in data) || data.configVersion == null ||
-          (data.configVersion is string && data.configVersion.size() <= 64)) &&
-        (!('updatedAt' in data) || isValidTimestampOrDateString(data.updatedAt));
-    }
-
-    function areAttemptImmutableFieldsUnchanged() {
-      return request.resource.data.id == resource.data.id &&
-        request.resource.data.completedAt == resource.data.completedAt;
-    }
-
-    function isValidInterviewDocument(data) {
-      return hasRequiredFields([
-          'question',
-          'transcript',
-          'contentScore',
-          'fluencyScore',
-          'confidenceScore',
-          'cameraFocusScore',
-          'feedback'
-        ]) &&
-        hasOnlyAllowedFields([
-          'jobApplicationId',
-          'trackId',
-          'sessionId',
-          'competencySessionId',
-          'question',
-          'transcript',
-          'contentScore',
-          'fluencyScore',
-          'confidenceScore',
-          'cameraFocusScore',
-          'feedback',
-          'strengths',
-          'weaknesses',
-          'betterAnswerExample',
-          'practiceRecommendation',
-          'cameraFocusMeasured',
-          'isMeasurementIncomplete',
-          'evaluationStatus',
-          'completedAtUtc',
-          'updatedAt'
-        ]) &&
-        (!('jobApplicationId' in data) || data.jobApplicationId == null ||
-          (data.jobApplicationId is string && data.jobApplicationId.size() <= 128)) &&
-        (!('trackId' in data) || data.trackId == null || isValidTrack(data.trackId)) &&
-        (!('sessionId' in data) || data.sessionId == null ||
-          (data.sessionId is string && data.sessionId.size() <= 128)) &&
-        (!('competencySessionId' in data) || data.competencySessionId == null ||
-          (data.competencySessionId is string && data.competencySessionId.size() <= 128)) &&
-        data.question is string && data.question.size() <= 1000 &&
-        data.transcript is string && data.transcript.size() <= 10000 &&
-        isScoreInRange(data.contentScore) &&
-        isScoreInRange(data.fluencyScore) &&
-        isScoreInRange(data.confidenceScore) &&
-        isScoreInRange(data.cameraFocusScore) &&
-        data.feedback is string && data.feedback.size() <= 3000 &&
-        (!('strengths' in data) || isValidList(data.strengths, 20)) &&
-        (!('weaknesses' in data) || isValidList(data.weaknesses, 20)) &&
-        (!('betterAnswerExample' in data) || data.betterAnswerExample == null ||
-          (data.betterAnswerExample is string && data.betterAnswerExample.size() <= 5000)) &&
-        (!('practiceRecommendation' in data) || data.practiceRecommendation == null ||
-          (data.practiceRecommendation is string && data.practiceRecommendation.size() <= 3000)) &&
-        (!('cameraFocusMeasured' in data) || data.cameraFocusMeasured is bool) &&
-        (!('isMeasurementIncomplete' in data) || data.isMeasurementIncomplete is bool) &&
-        (!('evaluationStatus' in data) || isValidInterviewEvaluationStatus(data.evaluationStatus)) &&
-        (!('completedAtUtc' in data) || data.completedAtUtc == null ||
-          isValidTimestampOrDateString(data.completedAtUtc)) &&
-        (!('updatedAt' in data) || isValidTimestampOrDateString(data.updatedAt));
-    }
-
-    function areInterviewImmutableFieldsUnchanged() {
-      return !('jobApplicationId' in resource.data) ||
-        resource.data.jobApplicationId == null ||
-        request.resource.data.jobApplicationId == resource.data.jobApplicationId;
-    }
-
-    function isValidEmailRegistryEntry(data) {
-      return hasRequiredFields(['uid', 'exists']) &&
-        hasOnlyAllowedFields(['uid', 'exists', 'updatedAt']) &&
-        data.uid is string &&
-        data.uid == request.auth.uid &&
-        data.exists is bool &&
-        data.exists == true &&
-        (!('updatedAt' in data) || isValidTimestampOrDateString(data.updatedAt));
-    }
-
     // ===============================================================
     // Collection Rules
     // ===============================================================
@@ -696,18 +569,11 @@ service cloud.firestore {
       }
     }
 
-    // Owner-only email existence registry (SEC-009: closed public email enumeration)
+    // Owner-readable email existence registry (P1-05 / SEC-009: client writes blocked; backend Admin SDK manages via upsertEmailRegistryAdmin / deleteAllUserDataAdmin)
     match /email_registry/{emailKey} {
       allow get: if isOwner(resource.data.uid);
       allow list: if false;
-      allow create: if isAuthenticated() &&
-        isValidEmailKey(emailKey) &&
-        isValidEmailRegistryEntry(request.resource.data);
-      allow update: if isOwner(resource.data.uid) &&
-        isValidEmailKey(emailKey) &&
-        isValidEmailRegistryEntry(request.resource.data) &&
-        request.resource.data.uid == resource.data.uid;
-      allow delete: if isOwner(resource.data.uid);
+      allow create, update, delete: if false;
     }
 
     // Owner-readable face signature registry (SEC-006: client writes blocked; backend Admin SDK writes via /api/biometrics/enroll)
@@ -720,7 +586,8 @@ service cloud.firestore {
     // Default deny-all rule for all other paths (including server-only collections:
     // assessmentSessions, interviewSessions, dailyQuestAssignments, reviewH1Cache,
     // questionReports, otpChallenges, otpVerificationProofs, otpRateLimits,
-    // attemptLimits, questionBank, userQuestionHistory, biometricEnrollmentSessions)
+    // attemptLimits, questionBank, userQuestionHistory, biometricEnrollmentSessions,
+    // face_bucket_locks, activeCompetencyLocks)
     match /{document=**} {
       allow read, write: if false;
     }
