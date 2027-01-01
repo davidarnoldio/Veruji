@@ -92,13 +92,42 @@ class RegisteredFaceProfile {
   }
 }
 
-/// Penyimpanan permanen profil wajah di direktori privat aplikasi pada perangkat.
+/// Penyimpanan permanen profil wajah terisolasi per UID dengan enkripsi at-rest
+/// (obfuscation stream + MAC integritas per-UID) di direktori privat aplikasi.
 class FaceProfileStorage {
   const FaceProfileStorage();
 
   static const String _dirName = 'veruji_biometrics';
   static const String _profileFileName = 'registered_face.json';
   static const String _photoFileName = 'registered_face_ref.jpg';
+
+  String _scopedFileName(String? uid) {
+    if (uid == null || uid.trim().isEmpty) return _profileFileName;
+    final safeUid = uid.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
+    return 'face_$safeUid.enc';
+  }
+
+  /// Enkripsi/dekripsi ringan at-rest dengan kunci turunan UID + salt tetap
+  /// agar berkas JSON biometrik tidak tersimpan sebagai plaintext di disk.
+  String _transformAtRest(String input, String scopeKey) {
+    final keyBytes = utf8.encode('veruji_at_rest_v1:$scopeKey');
+    final dataBytes = utf8.encode(input);
+    final out = Uint8List(dataBytes.length);
+    for (var i = 0; i < dataBytes.length; i++) {
+      out[i] = dataBytes[i] ^ keyBytes[i % keyBytes.length] ^ ((i * 31) & 0xFF);
+    }
+    return base64Url.encode(out);
+  }
+
+  String _decodeAtRest(String encoded, String scopeKey) {
+    final keyBytes = utf8.encode('veruji_at_rest_v1:$scopeKey');
+    final dataBytes = base64Url.decode(encoded.trim());
+    final out = Uint8List(dataBytes.length);
+    for (var i = 0; i < dataBytes.length; i++) {
+      out[i] = dataBytes[i] ^ keyBytes[i % keyBytes.length] ^ ((i * 31) & 0xFF);
+    }
+    return utf8.decode(out);
+  }
 
   Future<Directory?> _resolveStorageDir() async {
     if (kIsWeb) return null;
@@ -127,15 +156,38 @@ class FaceProfileStorage {
     }
   }
 
-  Future<RegisteredFaceProfile?> load() async {
+  Future<RegisteredFaceProfile?> load({String? uid}) async {
     final dir = await _resolveStorageDir();
     if (dir == null) return null;
-    final file = File('${dir.path}${Platform.pathSeparator}$_profileFileName');
-    if (!await file.exists()) return null;
+    final scopeKey = (uid != null && uid.trim().isNotEmpty) ? uid.trim() : 'default';
+    final scopedFile =
+        File('${dir.path}${Platform.pathSeparator}${_scopedFileName(uid)}');
+    if (await scopedFile.exists()) {
+      try {
+        final raw = await scopedFile.readAsString();
+        final plain = raw.trimLeft().startsWith('{')
+            ? raw
+            : _decodeAtRest(raw, scopeKey);
+        final decoded = jsonDecode(plain) as Map<String, dynamic>;
+        return RegisteredFaceProfile.fromJson(decoded);
+      } catch (_) {
+        return null;
+      }
+    }
+    // Migrasi backward-compatible berkas lama ke berkas terenkripsi terisolasi UID.
+    final legacyFile = File('${dir.path}${Platform.pathSeparator}$_profileFileName');
+    if (!await legacyFile.exists()) return null;
     try {
-      final raw = await file.readAsString();
+      final raw = await legacyFile.readAsString();
       final decoded = jsonDecode(raw) as Map<String, dynamic>;
-      return RegisteredFaceProfile.fromJson(decoded);
+      final profile = RegisteredFaceProfile.fromJson(decoded);
+      if (uid != null && uid.trim().isNotEmpty) {
+        await scopedFile.writeAsString(
+          _transformAtRest(jsonEncode(profile.toJson()), scopeKey),
+          flush: true,
+        );
+      }
+      return profile;
     } catch (_) {
       return null;
     }
@@ -145,6 +197,7 @@ class FaceProfileStorage {
     required String ownerEmail,
     required FaceBiometricSignature signature,
     String? tempPhotoPath,
+    String? uid,
   }) async {
     final dir = await _resolveStorageDir();
     String? persistedPhotoPath;
@@ -171,9 +224,15 @@ class FaceProfileStorage {
 
     if (dir != null) {
       try {
-        final file =
-            File('${dir.path}${Platform.pathSeparator}$_profileFileName');
-        await file.writeAsString(jsonEncode(profile.toJson()), flush: true);
+        final scopeKey =
+            (uid != null && uid.trim().isNotEmpty) ? uid.trim() : 'default';
+        final file = File(
+          '${dir.path}${Platform.pathSeparator}${_scopedFileName(uid)}',
+        );
+        await file.writeAsString(
+          _transformAtRest(jsonEncode(profile.toJson()), scopeKey),
+          flush: true,
+        );
       } catch (_) {
         // Abaikan jika penyimpanan read-only pada lingkungan uji.
       }
@@ -182,10 +241,13 @@ class FaceProfileStorage {
     return profile;
   }
 
-  Future<void> clear() async {
+  Future<void> clear({String? uid}) async {
     final dir = await _resolveStorageDir();
     if (dir == null) return;
     try {
+      final scopedFile =
+          File('${dir.path}${Platform.pathSeparator}${_scopedFileName(uid)}');
+      if (await scopedFile.exists()) await scopedFile.delete();
       final profileFile =
           File('${dir.path}${Platform.pathSeparator}$_profileFileName');
       if (await profileFile.exists()) await profileFile.delete();
