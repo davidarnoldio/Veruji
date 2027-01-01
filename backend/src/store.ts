@@ -300,6 +300,10 @@ async function ensureAdminFirestore(): Promise<Firestore | null> {
       const parsed = JSON.parse(rawJson);
       appMod.initializeApp({
         credential: appMod.cert(parsed),
+        projectId:
+          parsed.project_id ||
+          process.env.FIREBASE_PROJECT_ID ||
+          'veruji-gdgoc-app',
       });
       firestoreDb = fsMod.getFirestore();
       return firestoreDb;
@@ -362,9 +366,15 @@ export async function verifyFirebaseBearerToken(
   const db = await ensureAdminFirestore();
   if (!db) return { ok: false, reason: 'invalid' };
   try {
+    const appMod = await import('firebase-admin/app');
     const authMod = await import('firebase-admin/auth');
+    const adminApp = appMod.getApps()[0];
+    if (!adminApp) {
+      console.error('[verifyIdToken] no_admin_app');
+      return { ok: false, reason: 'invalid' };
+    }
     const decoded = await authMod
-      .getAuth()
+      .getAuth(adminApp)
       .verifyIdToken(token, Boolean(options?.checkRevoked));
     return {
       ok: true,
@@ -376,6 +386,7 @@ export async function verifyFirebaseBearerToken(
     };
   } catch (err) {
     const code = (err as { code?: string })?.code ?? '';
+    console.error('[verifyIdToken]', code || 'unknown', (err as Error)?.message ?? '');
     if (code === 'auth/id-token-revoked') {
       return { ok: false, reason: 'revoked' };
     }
