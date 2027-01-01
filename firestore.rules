@@ -13,11 +13,11 @@ rules_version = '2';
 //   - userEmail: string (empty or valid email, 0..254 chars)
 //   - selectedTrack: string | null ('frontend' | 'backend' | 'mobile' | 'uiux')
 //   - isTrackLocked: bool
-//   - unlockedLevel: int (1..10; on client create must be 1)
+//   - unlockedLevel: int (1..10; server-managed: 1 on client create, immutable by client on update)
 //   - reduceMotion: bool
 //   - dailyQuestCompleted: bool
 //   - lastDailyQuestDurationSec: int | null (0..86400)
-//   - faceRegistered: bool
+//   - faceRegistered: bool (server-managed: false on client create, immutable by client on update)
 //   - deviceVerified: bool
 //   - uploadedCvName: string | null (0..255 chars)
 //   - adaptiveDifficulty: string ('easy' | 'medium' | 'hard')
@@ -111,10 +111,12 @@ rules_version = '2';
 //
 // Server-only collections (blocked from all direct client reads/writes via default deny-all):
 //   - assessmentSessions
+//   - interviewSessions
 //   - dailyQuestAssignments
 //   - reviewH1Cache
 //   - questionReports
 //   - otpChallenges
+//   - otpVerificationProofs
 //   - otpRateLimits
 //   - attemptLimits
 //   - questionBank
@@ -126,22 +128,23 @@ rules_version = '2';
 //   - uid: string (required, must equal request.auth.uid, immutable)
 //   - exists: bool (required, must be true)
 //   - updatedAt: timestamp | ISO-8601 string (optional)
-// Access:
-//   - Single-document `get` is publicly allowed for login existence checks.
-//   - `list` is strictly forbidden to prevent enumerating all registered emails.
+// Access (SEC-009):
+//   - `get` is restricted to the authenticated owner (`isOwner(resource.data.uid)`) to close public email enumeration.
+//   - `list` is strictly forbidden to prevent enumerating registered emails.
 //   - `create` requires authentication and uid == request.auth.uid.
 //   - `update` and `delete` require ownership (resource.data.uid == request.auth.uid).
 //
 // Collection: face_registry
-// Document ID: {userId} (must equal request.auth.uid on writes)
-// Fields (strictly only these allowed; NO raw photo, NO email, NO PII):
-//   - uid: string (required, 1..128 chars, must equal {userId} and request.auth.uid, immutable)
-//   - signature: map (required, 5 numeric landmark ratios validated by isValidFaceSignature)
+// Document ID: {userId} (must equal request.auth.uid)
+// Fields (NO raw photo, NO email, NO PII; written exclusively by backend Admin SDK via /api/biometrics/enroll):
+//   - uid: string (1..128 chars)
+//   - signature: map (5 numeric landmark ratios)
 //   - updatedAt: timestamp | ISO-8601 string (optional)
-// Access:
-//   - `read`, `create`, `update`, `delete` strictly require ownership (request.auth.uid == {userId})
-//     and full schema validation on writes. No client can read other users' biometric signatures;
-//     cross-account duplicate checks ("1 wajah = 1 akun") are handled server-side via Firebase Admin SDK.
+// Access (SEC-006):
+//   - `get` requires ownership (request.auth.uid == {userId}).
+//   - `list` is strictly forbidden.
+//   - `create`, `update`, `delete` are denied for all clients; backend Admin SDK handles biometric enrollment
+//     and cross-account duplicate checks ("1 wajah = 1 akun").
 //
 // ===============================================================
 
@@ -370,16 +373,35 @@ service cloud.firestore {
 
     function isValidUserCreate(data) {
       return (!('bestScores' in data) || (data.bestScores is map && data.bestScores.size() == 0)) &&
-        (!('unlockedLevel' in data) || data.unlockedLevel == 1);
+        (!('unlockedLevel' in data) || data.unlockedLevel == 1) &&
+        (!('faceRegistered' in data) || data.faceRegistered == false);
     }
 
     function areUserProtectedFieldsUnchanged() {
-      return (!('bestScores' in resource.data) &&
-          (!('bestScores' in request.resource.data) ||
-            request.resource.data.bestScores.size() == 0)) ||
-        (('bestScores' in resource.data) &&
-          ('bestScores' in request.resource.data) &&
-          request.resource.data.bestScores == resource.data.bestScores);
+      return (
+          (!('bestScores' in resource.data) &&
+            (!('bestScores' in request.resource.data) ||
+              (request.resource.data.bestScores is map && request.resource.data.bestScores.size() == 0))) ||
+          (('bestScores' in resource.data) &&
+            ('bestScores' in request.resource.data) &&
+            request.resource.data.bestScores == resource.data.bestScores)
+        ) &&
+        (
+          (!('unlockedLevel' in resource.data) &&
+            (!('unlockedLevel' in request.resource.data) ||
+              request.resource.data.unlockedLevel == 1)) ||
+          (('unlockedLevel' in resource.data) &&
+            ('unlockedLevel' in request.resource.data) &&
+            request.resource.data.unlockedLevel == resource.data.unlockedLevel)
+        ) &&
+        (
+          (!('faceRegistered' in resource.data) &&
+            (!('faceRegistered' in request.resource.data) ||
+              request.resource.data.faceRegistered == false)) ||
+          (('faceRegistered' in resource.data) &&
+            ('faceRegistered' in request.resource.data) &&
+            request.resource.data.faceRegistered == resource.data.faceRegistered)
+        );
     }
 
     function isValidApplication(data) {
@@ -450,8 +472,10 @@ service cloud.firestore {
     }
 
     function areApplicationImmutableFieldsUnchanged() {
-      return (!('createdAt' in resource.data) || request.resource.data.createdAt == resource.data.createdAt) &&
-        (!('id' in resource.data) || request.resource.data.id == resource.data.id) &&
+      return (!('createdAt' in resource.data) ||
+          ('createdAt' in request.resource.data && request.resource.data.createdAt == resource.data.createdAt)) &&
+        (!('id' in resource.data) ||
+          ('id' in request.resource.data && request.resource.data.id == resource.data.id)) &&
         areImmutableFieldsUnchanged([
           'competencyPassed',
           'latestCompetencyScore',
@@ -606,18 +630,6 @@ service cloud.firestore {
         (!('updatedAt' in data) || isValidTimestampOrDateString(data.updatedAt));
     }
 
-    function isValidFaceRegistryEntry(data, userId) {
-      return hasRequiredFields(['uid', 'signature']) &&
-        hasOnlyAllowedFields(['uid', 'signature', 'updatedAt']) &&
-        data.uid is string &&
-        data.uid.size() >= 1 &&
-        data.uid.size() <= 128 &&
-        data.uid == userId &&
-        data.uid == request.auth.uid &&
-        isValidFaceSignature(data.signature) &&
-        (!('updatedAt' in data) || isValidTimestampOrDateString(data.updatedAt));
-    }
-
     // ===============================================================
     // Collection Rules
     // ===============================================================
@@ -665,9 +677,9 @@ service cloud.firestore {
       }
     }
 
-    // Minimal email existence registry (single-doc get for login UX, no listing)
+    // Owner-only email existence registry (SEC-009: closed public email enumeration)
     match /email_registry/{emailKey} {
-      allow get: if true;
+      allow get: if isOwner(resource.data.uid);
       allow list: if false;
       allow create: if isAuthenticated() &&
         isValidEmailKey(emailKey) &&
@@ -679,20 +691,17 @@ service cloud.firestore {
       allow delete: if isOwner(resource.data.uid);
     }
 
-    // Owner-only face signature registry ("1 wajah = 1 akun"; cross-account duplicate checks run server-side)
+    // Owner-readable face signature registry (SEC-006: client writes blocked; backend Admin SDK writes via /api/biometrics/enroll)
     match /face_registry/{userId} {
-      allow read: if isOwner(userId);
-      allow create: if isOwner(userId) &&
-        isValidFaceRegistryEntry(request.resource.data, userId);
-      allow update: if isOwner(userId) &&
-        isValidFaceRegistryEntry(request.resource.data, userId) &&
-        request.resource.data.uid == resource.data.uid;
-      allow delete: if isOwner(userId);
+      allow get: if isOwner(userId);
+      allow list: if false;
+      allow create, update, delete: if false;
     }
 
     // Default deny-all rule for all other paths (including server-only collections:
-    // assessmentSessions, dailyQuestAssignments, reviewH1Cache, questionReports,
-    // otpChallenges, otpRateLimits, attemptLimits, questionBank, userQuestionHistory)
+    // assessmentSessions, interviewSessions, dailyQuestAssignments, reviewH1Cache,
+    // questionReports, otpChallenges, otpVerificationProofs, otpRateLimits,
+    // attemptLimits, questionBank, userQuestionHistory)
     match /{document=**} {
       allow read, write: if false;
     }

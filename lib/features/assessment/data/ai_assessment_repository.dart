@@ -236,18 +236,16 @@ class AiAssessmentRepository {
   }) async {
     if (!isRemoteConfigured || requirementsText.trim().isEmpty) return null;
     try {
-      final response = await _client
-          .post(
-            Uri.parse('$_baseUrl/api/jobs/analyze'),
-            headers: const {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'companyName': companyName,
-              'position': position,
-              'track': track.name,
-              'requirementsText': requirementsText,
-            }),
-          )
-          .timeout(const Duration(seconds: 20));
+      final response = await _authedPost(
+        Uri.parse('$_baseUrl/api/jobs/analyze'),
+        jsonEncode({
+          'companyName': companyName,
+          'position': position,
+          'track': track.name,
+          'requirementsText': requirementsText,
+        }),
+        timeout: const Duration(seconds: 20),
+      );
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body) as Map<String, dynamic>;
         return JobRequirementAnalysis.fromJson(data);
@@ -437,6 +435,133 @@ class AiAssessmentRepository {
     return const [];
   }
 
+  /// SEC-006: Pendaftaran biometrik wajah resmi melalui backend (fail-closed).
+  Future<({bool enrolled, bool duplicate, String? errorMessage})>
+      enrollFaceBiometric({
+    required Map<String, dynamic> signatureJson,
+    String? userId,
+  }) async {
+    if (!isRemoteConfigured) {
+      return (
+        enrolled: false,
+        duplicate: false,
+        errorMessage: 'Server verifikasi biometrik belum terhubung.',
+      );
+    }
+    try {
+      final res = await _authedPost(
+        Uri.parse('$_baseUrl/api/biometrics/enroll'),
+        jsonEncode({
+          'signature': signatureJson,
+          if (userId != null) 'userId': userId,
+        }),
+        timeout: const Duration(seconds: 12),
+      );
+      final data = res.body.isNotEmpty
+          ? (jsonDecode(res.body) as Map<String, dynamic>)
+          : const <String, dynamic>{};
+      if (res.statusCode == 200 && data['enrolled'] == true) {
+        return (enrolled: true, duplicate: false, errorMessage: null);
+      }
+      if (res.statusCode == 409 || data['duplicate'] == true) {
+        return (
+          enrolled: false,
+          duplicate: true,
+          errorMessage: data['error'] as String?,
+        );
+      }
+      return (
+        enrolled: false,
+        duplicate: false,
+        errorMessage: (data['error'] as String?) ??
+            'Gagal mendaftarkan biometrik wajah di server.',
+      );
+    } catch (_) {
+      return (
+        enrolled: false,
+        duplicate: false,
+        errorMessage: 'Koneksi terputus saat mendaftarkan biometrik wajah.',
+      );
+    }
+  }
+
+  /// SEC-002: Menyelesaikan verifikasi email resmi di server menggunakan verificationProof OTP.
+  Future<bool> completeEmailVerification(String verificationProof) async {
+    if (!isRemoteConfigured || verificationProof.trim().isEmpty) return false;
+    try {
+      final res = await _authedPost(
+        Uri.parse('$_baseUrl/api/auth/complete-email-verification'),
+        jsonEncode({'verificationProof': verificationProof.trim()}),
+        timeout: const Duration(seconds: 10),
+      );
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        return data['verified'] == true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  /// SEC-014: Menghapus akun dan seluruh data pengguna secara tuntas di backend.
+  Future<({bool deleted, bool requiresRecentLogin, String? errorMessage})>
+      deleteAccountOnServer() async {
+    if (!isRemoteConfigured) {
+      return (
+        deleted: false,
+        requiresRecentLogin: false,
+        errorMessage: 'Server tidak terkonfigurasi.',
+      );
+    }
+    try {
+      final res = await _authedPost(
+        Uri.parse('$_baseUrl/api/account/delete'),
+        jsonEncode(const <String, dynamic>{}),
+        timeout: const Duration(seconds: 20),
+      );
+      final data = res.body.isNotEmpty
+          ? (jsonDecode(res.body) as Map<String, dynamic>)
+          : const <String, dynamic>{};
+      if (res.statusCode == 200 && data['deleted'] == true) {
+        return (deleted: true, requiresRecentLogin: false, errorMessage: null);
+      }
+      return (
+        deleted: false,
+        requiresRecentLogin: data['requiresRecentLogin'] == true,
+        errorMessage: data['error'] as String?,
+      );
+    } catch (_) {
+      return (
+        deleted: false,
+        requiresRecentLogin: false,
+        errorMessage: 'Gagal menghubungi server untuk menghapus akun.',
+      );
+    }
+  }
+
+  /// SEC-007: Mengirim heartbeat pengawasan kamera berkala dengan sequence monotonik.
+  Future<void> sendProctoringHeartbeat({
+    required String sessionId,
+    required int sequenceNumber,
+    required bool cameraReady,
+    required int faceCount,
+    String? userId,
+  }) async {
+    if (!isRemoteConfigured || sessionId.isEmpty) return;
+    try {
+      await _authedPost(
+        Uri.parse('$_baseUrl/api/assessment/session/heartbeat'),
+        jsonEncode({
+          'sessionId': sessionId,
+          'sequenceNumber': sequenceNumber,
+          'cameraReady': cameraReady,
+          'faceCount': faceCount,
+          if (userId != null) 'userId': userId,
+        }),
+        timeout: const Duration(seconds: 6),
+      );
+    } catch (_) {}
+  }
+
   /// Pemeriksaan duplikasi wajah lintas akun di server (Admin SDK).
   Future<bool> checkFaceDuplicateServerSide({
     required Map<String, dynamic> signatureJson,
@@ -528,7 +653,8 @@ class AiAssessmentRepository {
     }
   }
 
-  /// Memulai kelompok kesulitan resmi di server (mengembalikan deadline server & remainingMs).
+  /// Memulai kelompok kesulitan resmi di server (mengembalikan deadline server,
+  /// remainingMs, dan soal kelompok yang baru diungkap / progressive disclosure).
   Future<
       ({
         DateTime? startedAt,
@@ -537,6 +663,7 @@ class AiAssessmentRepository {
         int? remainingMs,
         bool locked,
         bool ok,
+        List<AssessmentQuestion> disclosedQuestions,
       })> startCompetencyGroup({
     required String sessionId,
     required QuestionDifficulty difficulty,
@@ -550,6 +677,7 @@ class AiAssessmentRepository {
         remainingMs: null,
         locked: false,
         ok: false,
+        disclosedQuestions: const <AssessmentQuestion>[],
       );
     }
     try {
@@ -569,6 +697,22 @@ class AiAssessmentRepository {
             (data['deadlineMs'] as num?)?.toInt();
         final serverNowMs = (data['serverNowMs'] as num?)?.toInt();
         final remainingMs = (data['remainingMs'] as num?)?.toInt();
+        final rawQs = (data['questions'] as List<dynamic>? ?? const []);
+        final disclosed = rawQs.whereType<Map<String, dynamic>>().map((map) {
+          return AssessmentQuestion(
+            id: (map['id'] as String?) ?? 'ai_q',
+            topic: (map['topic'] as String?) ?? 'Umum',
+            type: (map['type'] as String?) == 'syntaxCompletion'
+                ? QuestionType.syntaxCompletion
+                : QuestionType.essay,
+            difficulty: _parseDifficulty(map['difficulty'] as String?),
+            prompt: (map['prompt'] as String?) ?? '',
+            hint: (map['hint'] as String?) ?? '',
+            expectedKeywords: const <String>[],
+            codeBefore: map['codeBefore'] as String?,
+            codeAfter: map['codeAfter'] as String?,
+          );
+        }).toList(growable: false);
         return (
           startedAt: startedAtMs != null
               ? DateTime.fromMillisecondsSinceEpoch(startedAtMs, isUtc: true)
@@ -582,6 +726,7 @@ class AiAssessmentRepository {
           remainingMs: remainingMs,
           locked: data['locked'] == true,
           ok: deadlineMs != null && serverNowMs != null,
+          disclosedQuestions: disclosed,
         );
       }
     } catch (_) {}
@@ -592,6 +737,7 @@ class AiAssessmentRepository {
       remainingMs: null,
       locked: false,
       ok: false,
+      disclosedQuestions: const <AssessmentQuestion>[],
     );
   }
 
@@ -1177,13 +1323,11 @@ class AiAssessmentRepository {
   Future<void> reportQuestion(String questionId) async {
     if (!isRemoteConfigured) return;
     try {
-      await _client
-          .post(
-            Uri.parse('$_baseUrl/api/questions/report'),
-            headers: const {'Content-Type': 'application/json'},
-            body: jsonEncode({'questionId': questionId}),
-          )
-          .timeout(const Duration(seconds: 5));
+      await _authedPost(
+        Uri.parse('$_baseUrl/api/questions/report'),
+        jsonEncode({'questionId': questionId}),
+        timeout: const Duration(seconds: 6),
+      );
     } catch (_) {
       // Abaikan error jaringan untuk pelaporan latar belakang.
     }
@@ -1274,17 +1418,15 @@ class AiAssessmentRepository {
     if (isRemoteConfigured) {
       try {
         final uri = Uri.parse('$_baseUrl/api/jobs/scan-screenshot');
-        final response = await _client
-            .post(
-              uri,
-              headers: const {'Content-Type': 'application/json'},
-              body: jsonEncode({
-                'fileName': fileName,
-                'mimeType': mimeType,
-                'base64Data': base64Encode(bytes),
-              }),
-            )
-            .timeout(const Duration(seconds: 25));
+        final response = await _authedPost(
+          uri,
+          jsonEncode({
+            'fileName': fileName,
+            'mimeType': mimeType,
+            'base64Data': base64Encode(bytes),
+          }),
+          timeout: const Duration(seconds: 25),
+        );
 
         if (response.statusCode == 200) {
           final data = jsonDecode(response.body) as Map<String, dynamic>;
@@ -1328,17 +1470,15 @@ class AiAssessmentRepository {
     if (isRemoteConfigured) {
       try {
         final uri = Uri.parse('$_baseUrl/api/cv/analyze');
-        final response = await _client
-            .post(
-              uri,
-              headers: const {'Content-Type': 'application/json'},
-              body: jsonEncode({
-                'fileName': fileName,
-                'mimeType': mimeType,
-                'base64Data': base64Encode(bytes),
-              }),
-            )
-            .timeout(const Duration(seconds: 25));
+        final response = await _authedPost(
+          uri,
+          jsonEncode({
+            'fileName': fileName,
+            'mimeType': mimeType,
+            'base64Data': base64Encode(bytes),
+          }),
+          timeout: const Duration(seconds: 25),
+        );
 
         if (response.statusCode == 200) {
           final data = jsonDecode(response.body) as Map<String, dynamic>;

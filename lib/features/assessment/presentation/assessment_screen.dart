@@ -76,6 +76,8 @@ class _AssessmentScreenState extends State<AssessmentScreen>
   final Stopwatch _groupMonotonicWatch = Stopwatch();
   Duration _groupInitialRemaining = Duration.zero;
   Timer? _questionTimer;
+  Timer? _heartbeatTimer;
+  int _heartbeatSeq = 0;
   String? _validationError;
   String? _loadErrorMessage;
   String? _requirementsSnapshot;
@@ -569,6 +571,7 @@ class _AssessmentScreenState extends State<AssessmentScreen>
     WidgetsBinding.instance.removeObserver(this);
     _autosaveDebounce?.cancel();
     _questionTimer?.cancel();
+    _heartbeatTimer?.cancel();
     _audioMonitor?.dispose();
     _proctoringController.dispose();
     _answerController.dispose();
@@ -683,6 +686,40 @@ class _AssessmentScreenState extends State<AssessmentScreen>
       ..reset()
       ..start();
     _groupEndsAt = DateTime.now().add(clamped);
+
+    // SEC-005: Progressive disclosure — perbarui slot soal kelompok ini dengan soal resmi dari server.
+    if (timing.disclosedQuestions.isNotEmpty && _session != null) {
+      final byId = <String, AssessmentQuestion>{
+        for (final q in timing.disclosedQuestions) q.id: q,
+      };
+      final merged = _session!.questions
+          .map((q) => byId[q.id] ?? q)
+          .toList(growable: false);
+      _session = GeneratedAssessmentSession(
+        sessionId: _session!.sessionId,
+        sessionToken: _session!.sessionToken,
+        questions: merged,
+        isFromAiBackend: _session!.isFromAiBackend,
+        serverStartedAtUtc: _session!.serverStartedAtUtc,
+      );
+    }
+
+    // SEC-007: Mulai heartbeat pengawasan kamera berkala dengan sequence monotonik.
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = Timer.periodic(const Duration(seconds: 20), (_) {
+      final sid = _session?.sessionId;
+      if (_isFinished || sid == null || sid.isEmpty) return;
+      _heartbeatSeq += 1;
+      unawaited(
+        widget.appState.aiRepository.sendProctoringHeartbeat(
+          sessionId: sid,
+          sequenceNumber: _heartbeatSeq,
+          cameraReady: _proctoringController.isCameraReady,
+          faceCount: _proctoringController.telemetry.faceCount,
+          userId: widget.appState.userEmail,
+        ),
+      );
+    });
 
     setState(() {
       _isSyncingGroupTimer = false;

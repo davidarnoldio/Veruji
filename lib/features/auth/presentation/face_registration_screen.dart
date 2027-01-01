@@ -49,9 +49,6 @@ class _FaceRegistrationScreenState extends State<FaceRegistrationScreen> {
   static const int _stage1HoldMs = 1200;
   static const int _stage3HoldMs = 650;
 
-  bool get _isMobilePlatform =>
-      kIsWeb || Platform.isAndroid || Platform.isIOS;
-
   @override
   void initState() {
     super.initState();
@@ -129,49 +126,59 @@ class _FaceRegistrationScreenState extends State<FaceRegistrationScreen> {
 
   Future<void> _persistBiometricProfile() async {
     if (_isSaving) return;
+    // SEC-006: Jangan pernah menggunakan tanda tangan biometrik hardcoded/palsu!
+    final signature = _capturedSignature;
+    if (signature == null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Pindai wajah langsung melalui kamera terlebih dahulu untuk menyelesaikan registrasi.',
+            ),
+          ),
+        );
+      }
+      return;
+    }
     setState(() => _isSaving = true);
 
     final email = widget.pendingEmail ?? widget.appState.userEmail;
-    final signature = _capturedSignature ??
-        const FaceBiometricSignature(
-          eyeDistToFaceWidth: 0.42,
-          noseToEyesRatio: 0.32,
-          mouthWidthToEyeDist: 0.82,
-          faceAspectRatio: 0.85,
-          mouthToNoseRatio: 0.26,
-        );
 
-    // Aturan 1 wajah = 1 akun: cek duplikasi wajah lintas akun sebelum menyimpan.
-    if (_capturedSignature != null) {
-      final isDuplicate =
-          await widget.appState.isFaceDuplicateOnAnotherAccount(signature);
-      if (!mounted) return;
-      if (isDuplicate) {
-        setState(() {
-          _isSaving = false;
-          _stableStartedAt = null;
-          _capturedSignature = null;
-          _stage = _RegistrationStage.alignStraight;
-        });
-        await showDialog<void>(
-          context: context,
-          builder: (dialogContext) {
-            return AlertDialog(
-              title: const Text('Wajah Sudah Terdaftar'),
-              content: const Text(
-                'Wajah ini sudah terdaftar pada akun VERUJI lain. Satu wajah hanya dapat digunakan untuk satu akun. Silakan masuk menggunakan akun Anda yang sudah terdaftar.',
+    // SEC-006: Pendaftaran biometrik resmi melalui backend (fail-closed terhadap duplikat/error).
+    final enroll = await widget.appState.enrollFaceBiometricOnServer(signature);
+    if (!mounted) return;
+    if (enroll.duplicate || !enroll.enrolled) {
+      setState(() {
+        _isSaving = false;
+        _stableStartedAt = null;
+        _capturedSignature = null;
+        _stage = _RegistrationStage.alignStraight;
+      });
+      await showDialog<void>(
+        context: context,
+        builder: (dialogContext) {
+          return AlertDialog(
+            title: Text(
+              enroll.duplicate
+                  ? 'Wajah Sudah Terdaftar'
+                  : 'Registrasi Wajah Gagal',
+            ),
+            content: Text(
+              enroll.duplicate
+                  ? 'Wajah ini sudah terdaftar pada akun VERUJI lain. Satu wajah hanya dapat digunakan untuk satu akun. Silakan masuk menggunakan akun Anda yang sudah terdaftar.'
+                  : (enroll.errorMessage ??
+                      'Gagal memverifikasi dan mendaftarkan biometrik wajah ke server. Periksa koneksi lalu coba lagi.'),
+            ),
+            actions: [
+              FilledButton(
+                onPressed: () => Navigator.of(dialogContext).pop(),
+                child: const Text('Mengerti'),
               ),
-              actions: [
-                FilledButton(
-                  onPressed: () => Navigator.of(dialogContext).pop(),
-                  child: const Text('Mengerti'),
-                ),
-              ],
-            );
-          },
-        );
-        return;
-      }
+            ],
+          );
+        },
+      );
+      return;
     }
 
     final photoPath = await _proctoringController.captureReferencePhoto();
@@ -377,21 +384,12 @@ class _FaceRegistrationScreenState extends State<FaceRegistrationScreen> {
                       child: const Text('Selesaikan Pendaftaran'),
                     ),
                   ),
-                ] else if (isUnavailable && _isMobilePlatform) ...[
+                ] else if (isUnavailable) ...[
                   SizedBox(
                     width: double.infinity,
                     child: FilledButton(
                       onPressed: () => _proctoringController.initialize(),
                       child: const Text('Coba Aktifkan Kamera Lagi'),
-                    ),
-                  ),
-                ] else if (isUnavailable && !_isMobilePlatform) ...[
-                  // Fallback hanya untuk pengujian desktop/widget test tanpa kamera fisik.
-                  SizedBox(
-                    width: double.infinity,
-                    child: FilledButton(
-                      onPressed: _persistBiometricProfile,
-                      child: const Text('Simpan Profil Wajah'),
                     ),
                   ),
                 ] else ...[

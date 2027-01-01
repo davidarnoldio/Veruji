@@ -78,6 +78,11 @@ class AppState extends ChangeNotifier {
   RegisteredFaceProfile? _registeredFaceProfile;
   bool _deviceVerified = false;
   String? _uploadedCvName;
+  String? _pendingEmailVerificationProof;
+
+  void setPendingEmailVerificationProof(String? proof) {
+    _pendingEmailVerificationProof = proof?.trim();
+  }
 
   QuestionDifficulty _adaptiveDifficulty = QuestionDifficulty.medium;
   CareerRecommendation? _latestRecommendation;
@@ -532,11 +537,19 @@ class AppState extends ChangeNotifier {
     required String password,
   }) async {
     if (!_firebase.isReady) return null;
-    return _firebase.setupAccountPassword(
+    final err = await _firebase.setupAccountPassword(
       name: name,
       email: email,
       password: password,
     );
+    if (err != null) return err;
+    // SEC-002: Konsumsi bukti verifikasi OTP sekali pakai di server untuk menandai emailVerified resmi.
+    final proof = _pendingEmailVerificationProof;
+    if (proof != null && proof.isNotEmpty) {
+      await aiRepository.completeEmailVerification(proof);
+      _pendingEmailVerificationProof = null;
+    }
+    return null;
   }
 
   Future<String?> sendPasswordResetFirebase(String email) {
@@ -809,15 +822,14 @@ class AppState extends ChangeNotifier {
       'userEmail': _userEmail,
       'selectedTrack': _selectedTrack?.name,
       'isTrackLocked': _isTrackLocked,
-      'unlockedLevel': _unlockedLevel,
       'reduceMotion': _reduceMotion,
       'dailyQuestCompleted': _dailyQuestCompleted,
       'lastDailyQuestDurationSec': _lastDailyQuestDuration?.inSeconds,
-      'faceRegistered': _faceRegistered,
       'deviceVerified': _deviceVerified,
       'uploadedCvName': _uploadedCvName,
       'adaptiveDifficulty': _adaptiveDifficulty.name,
-      // Catatan: `bestScores` dilindungi Firestore Rules dan ditulis resmi oleh backend Admin SDK.
+      // Catatan SEC-010: `bestScores`, `unlockedLevel`, dan `faceRegistered` dilindungi
+      // Firestore Rules dan ditulis resmi oleh backend Admin SDK.
       'trackProgress': _trackProgressMap.map((k, v) => MapEntry(k.name, v.toJson())),
       'retrainTopics': _retrainTopics,
       'reportedQuestionIds': _reportedQuestionIds,
@@ -925,12 +937,21 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> loadPersistedFaceProfile() async {
-    final stored = await _faceStorage.load();
+    final stored = await _faceStorage.load(uid: _firebase.currentUid);
     if (stored != null) {
       _registeredFaceProfile = stored;
       _faceRegistered = true;
       notifyListeners();
     }
+  }
+
+  /// SEC-006: Pendaftaran biometrik wajah resmi di backend (Admin SDK, fail-closed).
+  Future<({bool enrolled, bool duplicate, String? errorMessage})>
+      enrollFaceBiometricOnServer(FaceBiometricSignature signature) {
+    return aiRepository.enrollFaceBiometric(
+      signatureJson: signature.toJson(),
+      userId: _firebase.currentUid,
+    );
   }
 
   /// Memeriksa lintas akun di server (Admin SDK) apakah wajah [candidate] sudah
@@ -953,6 +974,7 @@ class AppState extends ChangeNotifier {
       ownerEmail: ownerEmail,
       signature: signature,
       tempPhotoPath: tempPhotoPath,
+      uid: _firebase.currentUid,
     );
     _registeredFaceProfile = saved;
     _faceRegistered = true;
@@ -962,10 +984,6 @@ class AppState extends ChangeNotifier {
     );
     notifyListeners();
     _syncToFirestore();
-    final uid = _firebase.currentUid;
-    if (uid != null) {
-      unawaited(_firebase.saveFaceSignatureToRegistry(uid, signature.toJson()));
-    }
   }
 
   void markFaceRegistered() {
@@ -1506,18 +1524,43 @@ class AppState extends ChangeNotifier {
     return savedAttempt;
   }
 
-  /// Menghapus akun Firebase Auth, dokumen Firestore, dan biometrik lokal secara permanen.
-  /// Mengembalikan `null` jika berhasil, atau pesan galat jika gagal (mis. kata sandi salah).
+  /// SEC-014: Menghapus akun Firebase Auth, seluruh dokumen server-side & client-side Firestore,
+  /// serta biometrik lokal terisolasi UID secara permanen.
   Future<String?> deleteAccountPermanently({String? password}) async {
     final uid = _firebase.currentUid;
     if (uid != null) {
-      final err = await _firebase.deleteUserDataAndAccount(
-        uid: uid,
-        password: password,
-      );
-      if (err != null) return err;
+      // 1. Re-autentikasi bila kata sandi disediakan agar token memiliki auth_time terbaru.
+      if (password != null && password.isNotEmpty) {
+        final email = _firebase.currentUser?.email;
+        if (email != null && email.isNotEmpty) {
+          final signInRes = await _firebase.signInWithEmailDetailed(
+            email: email,
+            password: password,
+          );
+          if (!signInRes.isSuccess) {
+            return signInRes.message ?? 'Kata sandi konfirmasi tidak cocok.';
+          }
+        }
+      }
+
+      // 2. Panggil endpoint backend `/api/account/delete` agar koleksi server-only
+      //    (assessmentSessions, dailyQuestAssignments, reviewH1Cache, interviewSessions,
+      //     face_registry, email_registry) ikut terhapus tuntas.
+      final serverRes = await aiRepository.deleteAccountOnServer();
+      if (!serverRes.deleted) {
+        if (serverRes.requiresRecentLogin) {
+          return serverRes.errorMessage ??
+              'Masukkan kata sandi akun Anda untuk menyelesaikan penghapusan permanen.';
+        }
+        // Fallback aman ke penghapusan klien bila backend non-prod belum terhubung.
+        final err = await _firebase.deleteUserDataAndAccount(
+          uid: uid,
+          password: password,
+        );
+        if (err != null) return err;
+      }
     }
-    await _faceStorage.clear();
+    await _faceStorage.clear(uid: uid);
     _clearLocalState(signOutUser: true);
     return null;
   }
