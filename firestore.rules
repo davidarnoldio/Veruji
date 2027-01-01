@@ -18,11 +18,12 @@ rules_version = '2';
 //   - dailyQuestCompleted: bool
 //   - lastDailyQuestDurationSec: int | null (0..86400)
 //   - faceRegistered: bool (server-managed: false on client create, immutable by client on update)
+//   - emailVerifiedByVeruji: bool (optional; server-managed: false or absent on client create, immutable by client on update)
 //   - deviceVerified: bool
 //   - uploadedCvName: string | null (0..255 chars)
 //   - adaptiveDifficulty: string ('easy' | 'medium' | 'hard')
 //   - bestScores: map (max 20 entries, level -> score; server-managed: empty on client create, immutable by client on update)
-//   - trackProgress: map (optional, max 10 entries, per-track independent progress)
+//   - trackProgress: map (optional, max 10 entries, per-track independent progress; server-managed: absent or empty on client create, immutable by client on update)
 //   - activeCompetencySessions: map | null (optional, max 20 entries, jobAppId -> sessionId)
 //   - retrainTopics: list (max 100 items)
 //   - reportedQuestionIds: list (max 500 items)
@@ -62,6 +63,7 @@ rules_version = '2';
 //
 // Subcollection: users/{userId}/attempts
 // Document ID: {attemptId}
+// Access (SEC-010): Read-only for owner; client create/update/delete denied (backend Admin SDK writes official attempts in /api/assessment/grade).
 // Fields (strictly only these allowed):
 //   - id: string (required, 1..128 chars, immutable)
 //   - modeLabel: string (required, 1..100 chars)
@@ -87,6 +89,7 @@ rules_version = '2';
 //
 // Subcollection: users/{userId}/interviews
 // Document ID: {appId} (per-application latest interview evaluation)
+// Access (SEC-010): Read-only for owner; client create/update/delete denied (backend Admin SDK writes official interview outcomes in /api/interview/evaluate).
 // Fields (strictly only these allowed):
 //   - jobApplicationId: string | null (optional, 0..128 chars, immutable once non-null)
 //   - trackId: string | null (optional, 'frontend' | 'backend' | 'mobile' | 'uiux')
@@ -121,6 +124,7 @@ rules_version = '2';
 //   - attemptLimits
 //   - questionBank
 //   - userQuestionHistory
+//   - biometricEnrollmentSessions
 //
 // Collection: email_registry
 // Document ID: {emailKey} (base64url-encoded lowercase email, 1..350 chars)
@@ -325,6 +329,7 @@ service cloud.firestore {
           'dailyQuestCompleted',
           'lastDailyQuestDurationSec',
           'faceRegistered',
+          'emailVerifiedByVeruji',
           'deviceVerified',
           'uploadedCvName',
           'adaptiveDifficulty',
@@ -350,6 +355,7 @@ service cloud.firestore {
         (!('lastDailyQuestDurationSec' in data) || data.lastDailyQuestDurationSec == null ||
           (data.lastDailyQuestDurationSec is int && data.lastDailyQuestDurationSec >= 0 && data.lastDailyQuestDurationSec <= 86400)) &&
         (!('faceRegistered' in data) || data.faceRegistered is bool) &&
+        (!('emailVerifiedByVeruji' in data) || data.emailVerifiedByVeruji is bool) &&
         (!('deviceVerified' in data) || data.deviceVerified is bool) &&
         (!('uploadedCvName' in data) || data.uploadedCvName == null ||
           (data.uploadedCvName is string && data.uploadedCvName.size() <= 255)) &&
@@ -374,7 +380,9 @@ service cloud.firestore {
     function isValidUserCreate(data) {
       return (!('bestScores' in data) || (data.bestScores is map && data.bestScores.size() == 0)) &&
         (!('unlockedLevel' in data) || data.unlockedLevel == 1) &&
-        (!('faceRegistered' in data) || data.faceRegistered == false);
+        (!('faceRegistered' in data) || data.faceRegistered == false) &&
+        (!('emailVerifiedByVeruji' in data) || data.emailVerifiedByVeruji == false) &&
+        (!('trackProgress' in data) || (data.trackProgress is map && data.trackProgress.size() == 0));
     }
 
     function areUserProtectedFieldsUnchanged() {
@@ -401,6 +409,22 @@ service cloud.firestore {
           (('faceRegistered' in resource.data) &&
             ('faceRegistered' in request.resource.data) &&
             request.resource.data.faceRegistered == resource.data.faceRegistered)
+        ) &&
+        (
+          (!('emailVerifiedByVeruji' in resource.data) &&
+            (!('emailVerifiedByVeruji' in request.resource.data) ||
+              request.resource.data.emailVerifiedByVeruji == false)) ||
+          (('emailVerifiedByVeruji' in resource.data) &&
+            ('emailVerifiedByVeruji' in request.resource.data) &&
+            request.resource.data.emailVerifiedByVeruji == resource.data.emailVerifiedByVeruji)
+        ) &&
+        (
+          (!('trackProgress' in resource.data) &&
+            (!('trackProgress' in request.resource.data) ||
+              (request.resource.data.trackProgress is map && request.resource.data.trackProgress.size() == 0))) ||
+          (('trackProgress' in resource.data) &&
+            ('trackProgress' in request.resource.data) &&
+            request.resource.data.trackProgress == resource.data.trackProgress)
         );
     }
 
@@ -658,22 +682,17 @@ service cloud.firestore {
       }
 
       // User's private quiz/exam attempt history & AI feedback
+      // (SEC-010: read-only for clients; backend Admin SDK writes official attempts in /api/assessment/grade)
       match /attempts/{attemptId} {
-        allow read, delete: if isOwner(userId);
-        allow create: if isOwner(userId) && isValidAttempt(request.resource.data);
-        allow update: if isOwner(userId) &&
-          isValidAttempt(request.resource.data) &&
-          areAttemptImmutableFieldsUnchanged();
+        allow read: if isOwner(userId);
+        allow create, update, delete: if false;
       }
 
       // User's private per-application interview evaluation persistence
+      // (SEC-010: read-only for clients; backend Admin SDK writes official interview outcomes in /api/interview/evaluate)
       match /interviews/{appId} {
-        allow read, delete: if isOwner(userId);
-        allow create: if isOwner(userId) &&
-          isValidInterviewDocument(request.resource.data);
-        allow update: if isOwner(userId) &&
-          isValidInterviewDocument(request.resource.data) &&
-          areInterviewImmutableFieldsUnchanged();
+        allow read: if isOwner(userId);
+        allow create, update, delete: if false;
       }
     }
 
@@ -701,7 +720,7 @@ service cloud.firestore {
     // Default deny-all rule for all other paths (including server-only collections:
     // assessmentSessions, interviewSessions, dailyQuestAssignments, reviewH1Cache,
     // questionReports, otpChallenges, otpVerificationProofs, otpRateLimits,
-    // attemptLimits, questionBank, userQuestionHistory)
+    // attemptLimits, questionBank, userQuestionHistory, biometricEnrollmentSessions)
     match /{document=**} {
       allow read, write: if false;
     }

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_app_check/firebase_app_check.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/foundation.dart';
@@ -66,6 +67,17 @@ class VerujiFirebaseService {
     }
   }
 
+  /// Mengambil Firebase App Check Token untuk header `X-Firebase-AppCheck`.
+  /// Mengembalikan `null` dengan aman apabila provider App Check belum diaktifkan di Console.
+  Future<String?> getAppCheckToken({bool forceRefresh = false}) async {
+    if (!_initialized) return null;
+    try {
+      return await FirebaseAppCheck.instance.getToken(forceRefresh);
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<void> initialize() async {
     if (_initialized) return;
     if (!kIsWeb && !Platform.isAndroid && !Platform.isIOS) return;
@@ -76,6 +88,30 @@ class VerujiFirebaseService {
         );
       }
       _initialized = true;
+
+      // SEC-012 / App Check: Aktivasi provider resmi secara aman (non-fatal jika belum di-enroll di Console).
+      try {
+        const recaptchaSiteKey = String.fromEnvironment(
+          'VERUJI_RECAPTCHA_SITE_KEY',
+          defaultValue: '',
+        );
+        if (kIsWeb) {
+          if (recaptchaSiteKey.isNotEmpty) {
+            await FirebaseAppCheck.instance.activate(
+              webProvider: ReCaptchaEnterpriseProvider(recaptchaSiteKey),
+            );
+          }
+        } else {
+          await FirebaseAppCheck.instance.activate(
+            androidProvider: kReleaseMode
+                ? AndroidProvider.playIntegrity
+                : AndroidProvider.debug,
+            appleProvider: kReleaseMode
+                ? AppleProvider.appAttestWithDeviceCheckFallback
+                : AppleProvider.debug,
+          );
+        }
+      } catch (_) {}
 
       if (kIsWeb) {
         // Pastikan sesi persisten Web (IndexedDB / localStorage) aktif.
@@ -195,20 +231,11 @@ class VerujiFirebaseService {
     }
   }
 
-  /// Memeriksa apakah suatu email sudah terdaftar pada `email_registry/{key}`.
+  /// SEC-009: Lookup `email_registry` tanpa autentikasi dihapus untuk mencegah
+  /// enumerasi email publik. Validasi duplikat/keberadaan akun ditangani langsung
+  /// oleh Firebase Authentication saat registrasi/masuk.
   Future<bool> isEmailRegistered(String email) async {
-    final db = _db;
-    final normalized = email.trim().toLowerCase();
-    if (db == null || !normalized.contains('@')) return false;
-    try {
-      final snap = await db
-          .collection('email_registry')
-          .doc(emailRegistryKey(normalized))
-          .get();
-      return snap.exists;
-    } catch (_) {
-      return false;
-    }
+    return false;
   }
 
   /// Mencatat keberadaan email terdaftar di `email_registry/{key}` agar login
