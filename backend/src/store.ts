@@ -88,6 +88,8 @@ export interface PersistedAssessmentSession {
   lastHeartbeatAtMs?: number;
   lastHeartbeatSeq?: number;
   heartbeatCount?: number;
+  monitoringGapDetected?: boolean;
+  maxHeartbeatGapMs?: number;
   proctoringStatus?: 'PENDING' | 'MONITORED' | 'DEGRADED' | 'UNVERIFIABLE';
   gradedResult?: Record<string, unknown>;
 }
@@ -1273,8 +1275,9 @@ export class VerujiDurableStore {
   }
 
   /**
-   * SEC-007: Evaluasi status proctoring resmi pada saat group-start, group-submit, recovery, atau grading.
-   * Sesi tanpa heartbeat sama sekali atau melewati grace period TIDAK pernah diklasifikasikan sebagai MONITORED.
+   * P0-03 / SEC-007: Evaluasi status proctoring resmi pada saat group-start, group-submit,
+   * recovery, atau grading. Memeriksa keseluruhan siklus hidup sesi — heartbeat telat TIDAK
+   * dapat menghapus celah pengawasan historis (`monitoringGapDetected`).
    */
   evaluateSessionProctoringStatus(
     session: PersistedAssessmentSession,
@@ -1288,6 +1291,9 @@ export class VerujiDurableStore {
     if (session.proctoringStatus === 'UNVERIFIABLE') {
       return 'UNVERIFIABLE';
     }
+    if (session.monitoringGapDetected === true) {
+      return 'DEGRADED';
+    }
     if (nowMs - session.lastHeartbeatAtMs > GRACE_MS) {
       return 'DEGRADED';
     }
@@ -1295,7 +1301,8 @@ export class VerujiDurableStore {
   }
 
   /**
-   * SEC-007: Heartbeat pengawasan kamera berkala dengan sequence monotonik & grace period.
+   * SEC-007: Heartbeat pengawasan kamera berkala dengan sequence monotonik,
+   * deteksi celah historis permanen (`monitoringGapDetected`), & grace period.
    */
   async recordProctoringHeartbeat(
     sessionId: string,
@@ -1309,17 +1316,33 @@ export class VerujiDurableStore {
     accepted: boolean;
     proctoringStatus: 'PENDING' | 'MONITORED' | 'DEGRADED' | 'UNVERIFIABLE';
     heartbeatCount: number;
+    monitoringGapDetected: boolean;
     serverNowMs: number;
   } | null> {
     const nowMs = params.nowMs ?? Date.now();
     const GRACE_MS = 65_000;
-    const nextStatus = (
-      lastAt: number | undefined,
+    const computeNext = (
+      session: PersistedAssessmentSession,
       cameraReady: boolean,
-    ): 'MONITORED' | 'DEGRADED' | 'UNVERIFIABLE' => {
-      if (!cameraReady) return 'UNVERIFIABLE';
-      if (lastAt && nowMs - lastAt > GRACE_MS) return 'DEGRADED';
-      return 'MONITORED';
+    ): {
+      status: 'MONITORED' | 'DEGRADED' | 'UNVERIFIABLE';
+      gapDetected: boolean;
+      maxGapMs: number;
+    } => {
+      const gap = session.lastHeartbeatAtMs
+        ? Math.max(0, nowMs - session.lastHeartbeatAtMs)
+        : 0;
+      const maxGapMs = Math.max(session.maxHeartbeatGapMs ?? 0, gap);
+      const gapDetected =
+        session.monitoringGapDetected === true ||
+        (session.lastHeartbeatAtMs !== undefined && gap > GRACE_MS);
+      if (!cameraReady || session.proctoringStatus === 'UNVERIFIABLE') {
+        return { status: 'UNVERIFIABLE', gapDetected, maxGapMs };
+      }
+      if (gapDetected) {
+        return { status: 'DEGRADED', gapDetected: true, maxGapMs };
+      }
+      return { status: 'MONITORED', gapDetected: false, maxGapMs };
     };
 
     const db = await this.getDb();
@@ -1336,21 +1359,25 @@ export class VerujiDurableStore {
             accepted: false,
             proctoringStatus: session.proctoringStatus ?? 'PENDING',
             heartbeatCount: prevCount,
+            monitoringGapDetected: session.monitoringGapDetected === true,
             serverNowMs: nowMs,
           };
         }
-        const status = nextStatus(session.lastHeartbeatAtMs, params.cameraReady);
+        const next = computeNext(session, params.cameraReady);
         const nextCount = prevCount + 1;
         tx.update(ref, {
           lastHeartbeatAtMs: nowMs,
           lastHeartbeatSeq: params.sequenceNumber,
           heartbeatCount: nextCount,
-          proctoringStatus: status,
+          monitoringGapDetected: next.gapDetected,
+          maxHeartbeatGapMs: next.maxGapMs,
+          proctoringStatus: next.status,
         });
         return {
           accepted: true,
-          proctoringStatus: status,
+          proctoringStatus: next.status,
           heartbeatCount: nextCount,
+          monitoringGapDetected: next.gapDetected,
           serverNowMs: nowMs,
         };
       });
@@ -1365,19 +1392,23 @@ export class VerujiDurableStore {
         accepted: false,
         proctoringStatus: session.proctoringStatus ?? 'PENDING',
         heartbeatCount: prevCount,
+        monitoringGapDetected: session.monitoringGapDetected === true,
         serverNowMs: nowMs,
       };
     }
-    const status = nextStatus(session.lastHeartbeatAtMs, params.cameraReady);
+    const next = computeNext(session, params.cameraReady);
     const nextCount = prevCount + 1;
     session.lastHeartbeatAtMs = nowMs;
     session.lastHeartbeatSeq = params.sequenceNumber;
     session.heartbeatCount = nextCount;
-    session.proctoringStatus = status;
+    session.monitoringGapDetected = next.gapDetected;
+    session.maxHeartbeatGapMs = next.maxGapMs;
+    session.proctoringStatus = next.status;
     return {
       accepted: true,
-      proctoringStatus: status,
+      proctoringStatus: next.status,
       heartbeatCount: nextCount,
+      monitoringGapDetected: next.gapDetected,
       serverNowMs: nowMs,
     };
   }
@@ -1998,17 +2029,18 @@ export class VerujiDurableStore {
   }
 
   /**
-   * SEC-006: Pendaftaran biometrik wajah terotorisasi di server (Admin SDK)
-   * dengan pencarian 27 bucket tetangga 3D (menutup celah batas bucket),
-   * paginasi penuh untuk catatan legacy tanpa bucketKey, proteksi replay sesi,
-   * serta verifikasi & penulisan atomik di dalam transaksi Firestore.
+   * P0-01 / SEC-006: Pendaftaran biometrik wajah terotorisasi di server (Admin SDK):
+   * - WAJIB menyertakan `enrollmentSessionId` sekali pakai yang terikat UID & belum kedaluwarsa.
+   * - Serialisasi konkurensi atomik melalui dokumen lock bucket (`face_bucket_locks/{bucketKey}`)
+   *   pada seluruh 27 bucket tetangga 3D di dalam transaksi Firestore sehingga dua pendaftaran
+   *   simultan yang awalnya tidak melihat duplikat TIDAK mungkin sama-sama berhasil commit!
    */
   async enrollFaceBiometric(
     uid: string,
     candidate: BiometricSignatureInput,
-    options?: {
+    options: {
+      enrollmentSessionId: string;
       threshold?: number;
-      enrollmentSessionId?: string;
       nowMs?: number;
     },
   ): Promise<{
@@ -2017,8 +2049,17 @@ export class VerujiDurableStore {
     persisted: boolean;
     reason?: string;
   }> {
-    const threshold = options?.threshold ?? 0.12;
-    const nowMs = options?.nowMs ?? Date.now();
+    const threshold = options.threshold ?? 0.12;
+    const nowMs = options.nowMs ?? Date.now();
+    const sessionId = (options.enrollmentSessionId ?? '').trim();
+    if (!sessionId) {
+      return {
+        enrolled: false,
+        duplicate: false,
+        persisted: false,
+        reason: 'enrollment_session_required',
+      };
+    }
     const distance = (a: BiometricSignatureInput, b: BiometricSignatureInput): number => {
       const d1 = a.eyeDistToFaceWidth - b.eyeDistToFaceWidth;
       const d2 = a.noseToEyesRatio - b.noseToEyesRatio;
@@ -2029,21 +2070,12 @@ export class VerujiDurableStore {
     };
 
     const bucketKey = computeBiometricBucketKey(candidate);
-    const neighborKeys = computeBiometricNeighborBucketKeys(candidate);
+    const neighborKeys = computeBiometricNeighborBucketKeys(candidate).sort();
     const nowIso = new Date(nowMs).toISOString();
     const db = await this.getDb();
 
     if (db) {
-      // 1. Cari seluruh 27 bucket tetangga (1 query `in` tunggal)
-      const neighborSnap = await db
-        .collection('face_registry')
-        .where('bucketKey', 'in', neighborKeys)
-        .get();
-      const candidateRefs = neighborSnap.docs
-        .filter((d) => d.id !== uid)
-        .map((d) => d.ref);
-
-      // 2. Paginasi penuh untuk catatan legacy tanpa bucketKey (tanpa batas potong 200/300)
+      // 1. Cek catatan legacy tanpa bucketKey secara terpaginasi penuh sebelum transaksi
       let lastDoc: FirebaseFirestore.QueryDocumentSnapshot | undefined;
       while (true) {
         let q = db.collection('face_registry').orderBy('__name__').limit(250);
@@ -2054,7 +2086,7 @@ export class VerujiDurableStore {
           if (doc.id === uid) continue;
           const data = doc.data();
           if (typeof data?.bucketKey === 'string' && data.bucketKey.includes(':')) {
-            continue; // Sudah tercakup query 27 bucket tetangga
+            continue;
           }
           const sig = data?.signature as BiometricSignatureInput | undefined;
           if (sig && distance(candidate, sig) <= threshold) {
@@ -2067,51 +2099,73 @@ export class VerujiDurableStore {
 
       const faceRef = db.collection('face_registry').doc(uid);
       const userRef = db.collection('users').doc(uid);
-      const sessRef = options?.enrollmentSessionId
-        ? db
-            .collection('biometricEnrollmentSessions')
-            .doc(options.enrollmentSessionId)
-        : null;
+      const sessRef = db.collection('biometricEnrollmentSessions').doc(sessionId);
+      const lockRefs = neighborKeys.map((k) =>
+        db.collection('face_bucket_locks').doc(k),
+      );
+      const ownLockRef = db.collection('face_bucket_locks').doc(bucketKey);
 
       return db.runTransaction(async (tx) => {
-        if (sessRef) {
-          const sSnap = await tx.get(sessRef);
-          if (!sSnap.exists) {
-            return {
-              enrolled: false,
-              duplicate: false,
-              persisted: false,
-              reason: 'enrollment_session_invalid',
-            };
-          }
-          const sData = sSnap.data() as {
-            uid: string;
-            expiresAtMs: number;
-            consumed: boolean;
+        const sSnap = await tx.get(sessRef);
+        if (!sSnap.exists) {
+          return {
+            enrolled: false,
+            duplicate: false,
+            persisted: false,
+            reason: 'enrollment_session_invalid',
           };
-          if (sData.uid !== uid || sData.consumed || nowMs > sData.expiresAtMs) {
-            return {
-              enrolled: false,
-              duplicate: false,
-              persisted: false,
-              reason: 'enrollment_session_expired_or_used',
-            };
+        }
+        const sData = sSnap.data() as {
+          uid: string;
+          expiresAtMs: number;
+          consumed: boolean;
+        };
+        if (sData.uid !== uid || sData.consumed || nowMs > sData.expiresAtMs) {
+          return {
+            enrolled: false,
+            duplicate: false,
+            persisted: false,
+            reason: 'enrollment_session_expired_or_used',
+          };
+        }
+
+        // Baca seluruh 27 dokumen lock bucket secara deterministik di dalam transaksi
+        // sehingga 2 transaksi paralel pada bucket sama/tetangga diserialisasi oleh Firestore!
+        const candidateUids = new Set<string>();
+        const ownLockSnap = await tx.get(ownLockRef);
+        const ownLockUids = Array.isArray(ownLockSnap.data()?.uids)
+          ? ([...(ownLockSnap.data()!.uids as string[])] as string[])
+          : [];
+        for (const ref of lockRefs) {
+          const snap = await tx.get(ref);
+          const uids = snap.exists ? snap.data()?.uids : null;
+          if (Array.isArray(uids)) {
+            for (const otherUid of uids) {
+              if (typeof otherUid === 'string' && otherUid !== uid) {
+                candidateUids.add(otherUid);
+              }
+            }
           }
         }
 
-        // Re-verify semua kandidat tetangga di dalam transaksi atomik
-        for (const ref of candidateRefs) {
-          const snap = await tx.get(ref);
-          if (!snap.exists) continue;
-          const sig = snap.data()?.signature as BiometricSignatureInput | undefined;
+        for (const otherUid of candidateUids) {
+          const fSnap = await tx.get(db.collection('face_registry').doc(otherUid));
+          if (!fSnap.exists) continue;
+          const sig = fSnap.data()?.signature as BiometricSignatureInput | undefined;
           if (sig && distance(candidate, sig) <= threshold) {
             return { enrolled: false, duplicate: true, persisted: false };
           }
         }
 
-        if (sessRef) {
-          tx.update(sessRef, { consumed: true, consumedAtMs: nowMs });
+        if (!ownLockUids.includes(uid)) {
+          ownLockUids.push(uid);
         }
+        tx.update(sessRef, { consumed: true, consumedAtMs: nowMs });
+        tx.set(
+          ownLockRef,
+          { bucketKey, uids: ownLockUids, updatedAt: nowIso },
+          { merge: true },
+        );
         tx.set(
           faceRef,
           stripUndefinedForFirestore({
@@ -2134,25 +2188,272 @@ export class VerujiDurableStore {
       });
     }
 
-    if (options?.enrollmentSessionId) {
-      const sData = this.memEnrollmentSessions.get(options.enrollmentSessionId);
-      if (!sData || sData.uid !== uid || sData.consumed || nowMs > sData.expiresAtMs) {
-        return {
-          enrolled: false,
-          duplicate: false,
-          persisted: false,
-          reason: 'enrollment_session_expired_or_used',
-        };
-      }
-      sData.consumed = true;
+    const sData = this.memEnrollmentSessions.get(sessionId);
+    if (!sData || sData.uid !== uid || sData.consumed || nowMs > sData.expiresAtMs) {
+      return {
+        enrolled: false,
+        duplicate: false,
+        persisted: false,
+        reason: 'enrollment_session_expired_or_used',
+      };
     }
     for (const [otherUid, entry] of this.memFaceRegistry.entries()) {
       if (otherUid !== uid && distance(candidate, entry.signature) <= threshold) {
         return { enrolled: false, duplicate: true, persisted: false };
       }
     }
+    sData.consumed = true;
     this.memFaceRegistry.set(uid, { uid, signature: candidate });
     return { enrolled: true, duplicate: false, persisted: false };
+  }
+
+  private readonly memTrackState = new Map<
+    string,
+    {
+      selectedTrack: string | null;
+      isTrackLocked: boolean;
+      trackProgress: Record<
+        string,
+        {
+          bestScores: Record<string, number>;
+          unlockedLevel: number;
+          completedChapterCount: number;
+          progressPercent: number;
+        }
+      >;
+    }
+  >();
+
+  /**
+   * P0-02 / SEC-004: Pemilihan & pergantian bidang karier resmi di server.
+   * Menegakkan aturan produk: pergantian bidang HANYA diizinkan pada progres 0% atau 100%,
+   * dan tidak pernah mentransfer skor antarbidang.
+   */
+  async selectCareerTrack(
+    uid: string,
+    targetTrack: string,
+    lockTrack: boolean = true,
+  ): Promise<{
+    ok: boolean;
+    selectedTrack?: string;
+    isTrackLocked?: boolean;
+    reason?: string;
+    error?: string;
+  }> {
+    const ALLOWED_TRACKS = new Set(['frontend', 'backend', 'mobile', 'uiux']);
+    const normalizedTrack = String(targetTrack || '').trim().toLowerCase();
+    if (!ALLOWED_TRACKS.has(normalizedTrack)) {
+      return {
+        ok: false,
+        reason: 'invalid_track',
+        error: 'Bidang karier tidak valid. Pilih Frontend, Backend, Mobile, atau UI/UX.',
+      };
+    }
+    const nowIso = new Date().toISOString();
+    const db = await this.getDb();
+
+    if (db) {
+      const userRef = db.collection('users').doc(uid);
+      return db.runTransaction(async (tx) => {
+        const snap = await tx.get(userRef);
+        const data = snap.exists ? (snap.data() ?? {}) : {};
+        const currentTrack = (data.selectedTrack as string | undefined) ?? null;
+        const rawProgress = (data.trackProgress ?? {}) as Record<
+          string,
+          { bestScores?: Record<string, number>; unlockedLevel?: number; completedChapterCount?: number }
+        >;
+
+        if (currentTrack && currentTrack !== normalizedTrack) {
+          const curEntry = rawProgress[currentTrack];
+          const curScores = (curEntry?.bestScores ??
+            (data.legacyTrackMigrated !== true && data.bestScores
+              ? (data.bestScores as Record<string, number>)
+              : {})) as Record<string, number>;
+          const completed = Object.values(curScores).filter(
+            (s) => typeof s === 'number' && s >= 85,
+          ).length;
+          if (completed > 0 && completed < 10) {
+            return {
+              ok: false,
+              reason: 'track_switch_forbidden',
+              error: `Pergantian bidang hanya diizinkan pada progres 0% atau 100% (progres bidang saat ini: ${completed * 10}%).`,
+            };
+          }
+        }
+
+        const targetEntry = rawProgress[normalizedTrack];
+        const targetBestScores = targetEntry?.bestScores ?? {};
+        const targetUnlocked = Math.max(1, Math.min(10, Number(targetEntry?.unlockedLevel ?? 1)));
+
+        tx.set(
+          userRef,
+          stripUndefinedForFirestore({
+            selectedTrack: normalizedTrack,
+            isTrackLocked: lockTrack,
+            bestScores: targetBestScores,
+            unlockedLevel: targetUnlocked,
+            legacyTrackMigrated: true,
+            updatedAt: nowIso,
+          }),
+          { merge: true },
+        );
+        return {
+          ok: true,
+          selectedTrack: normalizedTrack,
+          isTrackLocked: lockTrack,
+        };
+      });
+    }
+
+    const mem = this.memTrackState.get(uid) ?? {
+      selectedTrack: null,
+      isTrackLocked: false,
+      trackProgress: {},
+    };
+    if (mem.selectedTrack && mem.selectedTrack !== normalizedTrack) {
+      const cur = mem.trackProgress[mem.selectedTrack];
+      const completed = cur?.completedChapterCount ?? 0;
+      if (completed > 0 && completed < 10) {
+        return {
+          ok: false,
+          reason: 'track_switch_forbidden',
+          error: `Pergantian bidang hanya diizinkan pada progres 0% atau 100% (progres bidang saat ini: ${completed * 10}%).`,
+        };
+      }
+    }
+    mem.selectedTrack = normalizedTrack;
+    mem.isTrackLocked = lockTrack;
+    this.memTrackState.set(uid, mem);
+    return { ok: true, selectedTrack: normalizedTrack, isTrackLocked: lockTrack };
+  }
+
+  /**
+   * Helper untuk pengujian & sinkronisasi in-memory track progress.
+   */
+  setMemoryTrackProgressForTest(
+    uid: string,
+    track: string,
+    completedChapters: number,
+  ): void {
+    const mem = this.memTrackState.get(uid) ?? {
+      selectedTrack: track,
+      isTrackLocked: true,
+      trackProgress: {},
+    };
+    const scores: Record<string, number> = {};
+    for (let i = 1; i <= completedChapters; i++) scores[String(i)] = 90;
+    mem.trackProgress[track] = {
+      bestScores: scores,
+      unlockedLevel: Math.min(10, completedChapters + 1),
+      completedChapterCount: completedChapters,
+      progressPercent: completedChapters * 10,
+    };
+    this.memTrackState.set(uid, mem);
+  }
+
+  private readonly memCompetencyLocks = new Map<
+    string,
+    { sessionId: string; expiresAtMs: number }
+  >();
+
+  /**
+   * P1-02 / SEC-005: Reservasi slot sesi Tes Kompeten secara atomik (Firestore transaction)
+   * sehingga dua permintaan paralel untuk user + lowongan yang sama tidak bisa membuat 2 sesi aktif.
+   */
+  async reserveCompetencySessionSlot(
+    uid: string,
+    jobApplicationId: string,
+    sessionId: string,
+    nowMs: number = Date.now(),
+  ): Promise<{ reserved: boolean; activeSessionId?: string }> {
+    const lockKey = safeDocId(`comp_lock:${uid}:${jobApplicationId || 'default'}`);
+    const LOCK_TTL_MS = 95 * 60 * 1000;
+    const db = await this.getDb();
+    if (db) {
+      const ref = db.collection('activeCompetencyLocks').doc(lockKey);
+      return db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (snap.exists) {
+          const data = snap.data() as { sessionId?: string; expiresAtMs?: number };
+          if (
+            data.sessionId &&
+            data.sessionId !== sessionId &&
+            typeof data.expiresAtMs === 'number' &&
+            nowMs < data.expiresAtMs
+          ) {
+            return { reserved: false, activeSessionId: data.sessionId };
+          }
+        }
+        tx.set(ref, {
+          uid,
+          jobApplicationId: jobApplicationId || 'default',
+          sessionId,
+          reservedAtMs: nowMs,
+          expiresAtMs: nowMs + LOCK_TTL_MS,
+        });
+        return { reserved: true };
+      });
+    }
+
+    const existing = this.memCompetencyLocks.get(lockKey);
+    if (existing && existing.sessionId !== sessionId && nowMs < existing.expiresAtMs) {
+      return { reserved: false, activeSessionId: existing.sessionId };
+    }
+    this.memCompetencyLocks.set(lockKey, {
+      sessionId,
+      expiresAtMs: nowMs + LOCK_TTL_MS,
+    });
+    return { reserved: true };
+  }
+
+  async releaseCompetencySessionSlot(
+    uid: string,
+    jobApplicationId: string,
+    sessionId: string,
+  ): Promise<void> {
+    const lockKey = safeDocId(`comp_lock:${uid}:${jobApplicationId || 'default'}`);
+    const db = await this.getDb();
+    if (db) {
+      const ref = db.collection('activeCompetencyLocks').doc(lockKey);
+      await db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (snap.exists && snap.data()?.sessionId === sessionId) {
+          tx.delete(ref);
+        }
+      });
+      return;
+    }
+    const existing = this.memCompetencyLocks.get(lockKey);
+    if (existing?.sessionId === sessionId) {
+      this.memCompetencyLocks.delete(lockKey);
+    }
+  }
+
+  /**
+   * P1-05 / SEC-009: Pemeliharaan `email_registry` secara eksklusif di server (Admin SDK)
+   * terikat ke email terverifikasi pemilik akun.
+   */
+  async upsertEmailRegistryAdmin(uid: string, email: string): Promise<void> {
+    const db = await this.getDb();
+    const normalized = email.trim().toLowerCase();
+    if (!db || !uid || !normalized.includes('@')) return;
+    const emailKey = Buffer.from(normalized, 'utf8').toString('base64url');
+    const ref = db.collection('email_registry').doc(emailKey);
+    await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (snap.exists && snap.data()?.uid && snap.data()?.uid !== uid) {
+        return; // Jangan pernah mengambil alih entri email milik UID lain!
+      }
+      tx.set(
+        ref,
+        {
+          uid,
+          exists: true,
+          updatedAt: new Date().toISOString(),
+        },
+        { merge: true },
+      );
+    });
   }
 
   // =========================================================================
@@ -2223,6 +2524,15 @@ export class VerujiDurableStore {
     const STAGE_MAX_SEC = [120, 180, 300, 300, 300];
     const STAGE_GRACE_MS = 15_000;
     const applyStage = (session: PersistedInterviewSession) => {
+      // Idempotent retry: jika klien mengulang pengiriman tahap yang barusan tersimpan
+      // akibat gangguan jaringan, kembalikan sukses tanpa menggandakan stage.
+      if (
+        params.stageIndex === session.currentStage - 1 &&
+        session.stages[params.stageIndex] &&
+        session.stages[params.stageIndex].transcript === params.transcript.slice(0, 4000)
+      ) {
+        return { ok: true, session };
+      }
       if (session.status !== 'IN_PROGRESS') {
         return { ok: false, reason: 'interview_not_in_progress' };
       }
@@ -2599,6 +2909,7 @@ export class VerujiDurableStore {
     actualScore: number;
     passed: boolean;
     disqualified: boolean;
+    proctoringVerified?: boolean;
     completedAtUtc: string;
     attemptRecord?: Record<string, unknown>;
   }): Promise<{ persisted: boolean }> {
@@ -2612,6 +2923,7 @@ export class VerujiDurableStore {
       actualScore,
       passed,
       disqualified,
+      proctoringVerified = true,
       completedAtUtc,
       attemptRecord,
     } = params;
@@ -2652,7 +2964,10 @@ export class VerujiDurableStore {
             : null;
         const nextBest =
           prevBest === null ? actualScore : Math.max(prevBest, actualScore);
-        const passedOfficial = !disqualified && passed && actualScore >= 90;
+        // P0-03 / SEC-007: Kelayakan resmi wawancara hanya dibuka bila skor >= 90,
+        // tidak didiskualifikasi, DAN integritas pengawasan kamera valid (`proctoringVerified`).
+        const passedOfficial =
+          !disqualified && proctoringVerified && passed && actualScore >= 90;
         const nextPassed = data.competencyPassed === true || passedOfficial;
         tx.set(
           appRef,
