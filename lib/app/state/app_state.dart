@@ -829,16 +829,15 @@ class AppState extends ChangeNotifier {
     final payload = <String, dynamic>{
       'userName': _userName,
       'userEmail': _userEmail,
-      'selectedTrack': _selectedTrack?.name,
-      'isTrackLocked': _isTrackLocked,
       'reduceMotion': _reduceMotion,
       'dailyQuestCompleted': _dailyQuestCompleted,
       'lastDailyQuestDurationSec': _lastDailyQuestDuration?.inSeconds,
       'deviceVerified': _deviceVerified,
       'uploadedCvName': _uploadedCvName,
       'adaptiveDifficulty': _adaptiveDifficulty.name,
-      // Catatan SEC-010: `bestScores`, `unlockedLevel`, `trackProgress`, `faceRegistered`,
-      // dan `emailVerifiedByVeruji` dilindungi Firestore Rules dan ditulis resmi oleh backend Admin SDK.
+      // Catatan SEC-004 & SEC-010: `selectedTrack`, `isTrackLocked`, `bestScores`,
+      // `unlockedLevel`, `trackProgress`, `faceRegistered`, `emailVerifiedByVeruji`,
+      // dan `legacyTrackMigrated` dilindungi Firestore Rules dan ditulis resmi oleh backend Admin SDK.
       'retrainTopics': _retrainTopics,
       'reportedQuestionIds': _reportedQuestionIds,
       'appealedLevels': _appealedLevels,
@@ -1027,6 +1026,13 @@ class AppState extends ChangeNotifier {
     _loadTrackProgress(track);
     _snapshotCurrentTrackProgress();
     notifyListeners();
+    unawaited(
+      aiRepository.selectCareerTrack(
+        track: track,
+        lockTrack: _isTrackLocked,
+        userId: _firebase.currentUid,
+      ),
+    );
     _syncToFirestore();
     return true;
   }
@@ -1048,6 +1054,15 @@ class AppState extends ChangeNotifier {
     _isTrackLocked = true;
     _snapshotCurrentTrackProgress();
     notifyListeners();
+    if (_selectedTrack != null) {
+      unawaited(
+        aiRepository.selectCareerTrack(
+          track: _selectedTrack!,
+          lockTrack: true,
+          userId: _firebase.currentUid,
+        ),
+      );
+    }
     _syncToFirestore();
   }
 

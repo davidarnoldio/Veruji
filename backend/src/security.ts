@@ -291,13 +291,20 @@ export function computeBiometricNeighborBucketKeys(
 // SEC-017: Deterministic Server-Side Review H-1 Eligibility Window
 // =========================================================================
 
+/**
+ * P2-02 / SEC-017: Aturan kanonik Review H-1 yang selaras 100% dengan
+ * `UtcDailyQuestEngine.isH1ReviewAvailable` di Flutter:
+ * Terbuka tepat pada hari kalender H-1 (`diffDays === 1`) hingga hari-H (`diffDays === 0`)
+ * berdasarkan zona waktu WIB (UTC+7, default `tzOffsetMinutes = 420`).
+ */
 export function evaluateReviewH1Window(
   interviewDateIso: string | null | undefined,
   nowMs: number = Date.now(),
+  tzOffsetMinutes: number = 420,
 ): {
   eligible: boolean;
   reason?: string;
-  hoursUntilInterview?: number;
+  diffCalendarDays?: number;
 } {
   if (!interviewDateIso || !interviewDateIso.trim()) {
     return {
@@ -312,35 +319,46 @@ export function evaluateReviewH1Window(
       reason: 'Format tanggal wawancara pada lamaran tidak valid.',
     };
   }
-  const diffMs = interviewMs - nowMs;
-  const hoursUntil = diffMs / (1000 * 60 * 60);
-  // Review H-1 tersedia mulai 48 jam sebelum wawancara hingga 2 jam setelah jadwal mulai
-  // (mengakomodasi perbedaan zona waktu UTC/WIB/WITA/WIT tanpa membuka terlalu dini).
-  if (hoursUntil > 48) {
+  const offsetMs = tzOffsetMinutes * 60 * 1000;
+  const shiftedInterview = new Date(interviewMs + offsetMs);
+  const shiftedNow = new Date(nowMs + offsetMs);
+  const interviewDayUtcMs = Date.UTC(
+    shiftedInterview.getUTCFullYear(),
+    shiftedInterview.getUTCMonth(),
+    shiftedInterview.getUTCDate(),
+  );
+  const todayUtcMs = Date.UTC(
+    shiftedNow.getUTCFullYear(),
+    shiftedNow.getUTCMonth(),
+    shiftedNow.getUTCDate(),
+  );
+  const diffDays = Math.round((interviewDayUtcMs - todayUtcMs) / (24 * 60 * 60 * 1000));
+
+  if (diffDays > 1) {
     return {
       eligible: false,
       reason:
-        'Review H-1 baru terbuka mulai H-1 (maksimal 48 jam sebelum jadwal wawancara perusahaan Anda).',
-      hoursUntilInterview: Math.round(hoursUntil * 10) / 10,
+        'Review H-1 baru terbuka tepat 1 hari sebelum jadwal wawancara perusahaan Anda (H-1).',
+      diffCalendarDays: diffDays,
     };
   }
-  if (hoursUntil < -2) {
+  if (diffDays < 0) {
     return {
       eligible: false,
       reason: 'Jadwal wawancara perusahaan untuk lamaran ini sudah berlalu.',
-      hoursUntilInterview: Math.round(hoursUntil * 10) / 10,
+      diffCalendarDays: diffDays,
     };
   }
   return {
     eligible: true,
-    hoursUntilInterview: Math.round(hoursUntil * 10) / 10,
+    diffCalendarDays: diffDays,
   };
 }
 
 export function validateBiometricSignature(
   raw: unknown,
 ): { ok: true; signature: BiometricSignatureInput } | { ok: false; error: string } {
-  if (!raw || typeof raw !== 'object') {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { ok: false, error: 'Data biometrik wajah tidak valid.' };
   }
   const obj = raw as Record<string, unknown>;
@@ -351,6 +369,16 @@ export function validateBiometricSignature(
     { key: 'faceAspectRatio', min: 0.45, max: 1.55 },
     { key: 'mouthToNoseRatio', min: 0.06, max: 0.65 },
   ];
+  const allowedKeys = new Set<string>(fields.map((f) => f.key));
+  const incomingKeys = Object.keys(obj);
+  if (incomingKeys.length !== allowedKeys.size) {
+    return { ok: false, error: 'Skema field biometrik wajah tidak sesuai.' };
+  }
+  for (const k of incomingKeys) {
+    if (!allowedKeys.has(k)) {
+      return { ok: false, error: `Field biometrik tidak dikenal: ${k}.` };
+    }
+  }
 
   const parsed: Partial<BiometricSignatureInput> = {};
   for (const f of fields) {
@@ -429,21 +457,24 @@ export function securityHeadersMiddleware(
 }
 
 /**
- * SEC-025: Firebase App Check verification hook.
- * Memverifikasi token `X-Firebase-AppCheck` jika tersedia.
- * Hanya menolak permintaan tanpa token valid apabila `ENFORCE_APP_CHECK=true`.
+ * P2-03: Firebase App Check verification hook yang konsisten di staging & production.
+ * Ketika `ENFORCE_APP_CHECK=true`, token wajib ada dan valid (fail-closed bahkan bila
+ * Firestore belum siap, kecuali explicit local dev bypass `ALLOW_LOCAL_APP_CHECK_BYPASS=true` di non-prod).
  */
 export async function verifyAppCheckIfEnforced(
   req: Request,
   isFirestoreBacked: boolean,
 ): Promise<{ ok: true; verified: boolean } | { ok: false; status: number; error: string }> {
   const enforce = sanitizeEnv(process.env.ENFORCE_APP_CHECK) === 'true';
+  const allowLocalBypass =
+    !isProductionEnv() &&
+    sanitizeEnv(process.env.ALLOW_LOCAL_APP_CHECK_BYPASS) === 'true';
   const token =
     typeof req.headers['x-firebase-appcheck'] === 'string'
       ? req.headers['x-firebase-appcheck'].trim()
       : '';
   if (!token) {
-    if (enforce && isProductionEnv()) {
+    if (enforce && !allowLocalBypass) {
       return {
         ok: false,
         status: 401,
@@ -453,6 +484,13 @@ export async function verifyAppCheckIfEnforced(
     return { ok: true, verified: false };
   }
   if (!isFirestoreBacked) {
+    if (enforce && !allowLocalBypass) {
+      return {
+        ok: false,
+        status: 503,
+        error: 'Layanan verifikasi App Check belum tersedia di server.',
+      };
+    }
     return { ok: true, verified: false };
   }
   try {
@@ -460,7 +498,7 @@ export async function verifyAppCheckIfEnforced(
     await appCheckMod.getAppCheck().verifyToken(token);
     return { ok: true, verified: true };
   } catch {
-    if (enforce) {
+    if (enforce && !allowLocalBypass) {
       return {
         ok: false,
         status: 401,

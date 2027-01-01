@@ -1253,6 +1253,41 @@ class AiAssessmentRepository {
     );
   }
 
+  /// P0-02 / SEC-004: Memilih atau mengganti bidang karier secara resmi di server
+  /// dengan penegakan aturan 0% atau 100% di backend.
+  Future<({bool ok, String? errorMessage})> selectCareerTrack({
+    required CareerTrack track,
+    bool lockTrack = true,
+    String? userId,
+  }) async {
+    if (!isRemoteConfigured) {
+      return (ok: true, errorMessage: null);
+    }
+    try {
+      final res = await _authedPost(
+        Uri.parse('$_baseUrl/api/tracks/select'),
+        jsonEncode({
+          'track': track.name,
+          'lockTrack': lockTrack,
+          if (userId != null) 'userId': userId,
+        }),
+        timeout: const Duration(seconds: 12),
+      );
+      if (res.statusCode == 200) {
+        return (ok: true, errorMessage: null);
+      }
+      final data = res.body.isNotEmpty
+          ? (jsonDecode(res.body) as Map<String, dynamic>)
+          : const <String, dynamic>{};
+      return (
+        ok: false,
+        errorMessage: data['error'] as String? ?? 'Gagal memilih bidang karier di server.',
+      );
+    } catch (_) {
+      return (ok: false, errorMessage: 'Koneksi ke server pemilihan bidang terputus.');
+    }
+  }
+
   /// SEC-006: Meminta sesi pendaftaran biometrik jangka pendek dari server.
   Future<String?> createBiometricEnrollmentSession({String? userId}) async {
     if (!isRemoteConfigured) return null;

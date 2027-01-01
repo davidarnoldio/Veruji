@@ -135,9 +135,13 @@ test('HTTP Integration SEC-006: Biometric enrollment session replay protection &
   });
   assert.equal(invalid.status, 400);
 
-  // Different user with duplicate biometric signature rejected (409)
+  // Different user with valid enrollmentSessionId & duplicate biometric signature rejected (409)
+  const sessResB = await reqJson('POST', '/api/biometrics/enrollment-session', {
+    userId: 'bio-user-b',
+  });
   const dup = await reqJson('POST', '/api/biometrics/enroll', {
     userId: 'bio-user-b',
+    enrollmentSessionId: String(sessResB.json.enrollmentSessionId ?? ''),
     signature: validSig,
   });
   assert.equal(dup.status, 409);

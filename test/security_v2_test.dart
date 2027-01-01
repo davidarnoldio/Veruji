@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:langkah_karier/features/assessment/data/pending_sync_storage.dart';
 import 'package:langkah_karier/features/proctoring/face_profile_storage.dart';
 
 void main() {
@@ -39,6 +40,64 @@ void main() {
         'uid_alice',
       );
       expect(tamperedResult, isNull);
+    });
+  });
+
+  group('P2-01 / SEC-015: PendingSyncStorage AES-256-GCM authenticated encryption', () {
+    const pendingStorage = PendingSyncStorage();
+
+    test('binds ciphertext to (UID, sessionId, purpose) and rejects tampering or cross-session/UID replay', () async {
+      const draftPayload = '{"drafts":[{"questionId":"q1","answer":"Secret exam answer"}]}';
+
+      final enc1 = await pendingStorage.encryptRecord(
+        plaintext: draftPayload,
+        sessionId: 'sess_100',
+        uid: 'uid_alice',
+      );
+      final enc2 = await pendingStorage.encryptRecord(
+        plaintext: draftPayload,
+        sessionId: 'sess_100',
+        uid: 'uid_alice',
+      );
+
+      expect(enc1.contains('Secret exam answer'), isFalse);
+      expect(enc1, isNot(equals(enc2)));
+
+      // Legitimate owner + session decrypts cleanly.
+      final plain = await pendingStorage.decryptRecord(
+        encoded: enc1,
+        sessionId: 'sess_100',
+        uid: 'uid_alice',
+      );
+      expect(plain, equals(draftPayload));
+
+      // Wrong UID rejected.
+      final wrongUid = await pendingStorage.decryptRecord(
+        encoded: enc1,
+        sessionId: 'sess_100',
+        uid: 'uid_bob',
+      );
+      expect(wrongUid, isNull);
+
+      // Wrong sessionId rejected.
+      final wrongSession = await pendingStorage.decryptRecord(
+        encoded: enc1,
+        sessionId: 'sess_999',
+        uid: 'uid_alice',
+      );
+      expect(wrongSession, isNull);
+
+      // Modified ciphertext rejected by GCM MAC.
+      final map = jsonDecode(enc1) as Map<String, dynamic>;
+      final ct = base64Url.decode(map['ct'] as String);
+      ct[0] ^= 0x55;
+      map['ct'] = base64Url.encode(ct);
+      final tampered = await pendingStorage.decryptRecord(
+        encoded: jsonEncode(map),
+        sessionId: 'sess_100',
+        uid: 'uid_alice',
+      );
+      expect(tampered, isNull);
     });
   });
 }

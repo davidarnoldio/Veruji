@@ -196,8 +196,14 @@ test('SEC-006, SEC-007, SEC-008, SEC-013, SEC-018: Biometrics, Heartbeat, 5-Stag
     mouthToNoseRatio: 0.26,
   };
   const store = new VerujiDurableStore({ forceMemoryOnly: true });
-  const e1 = await store.enrollFaceBiometric('uid_1', validSig);
-  const e2 = await store.enrollFaceBiometric('uid_2', validSig);
+  const s1 = await store.createBiometricEnrollmentSession('uid_1');
+  const s2 = await store.createBiometricEnrollmentSession('uid_2');
+  const e1 = await store.enrollFaceBiometric('uid_1', validSig, {
+    enrollmentSessionId: s1.enrollmentSessionId,
+  });
+  const e2 = await store.enrollFaceBiometric('uid_2', validSig, {
+    enrollmentSessionId: s2.enrollmentSessionId,
+  });
   assert.equal(e1.enrolled, true);
   assert.equal(e2.duplicate, true);
   assert.equal(e2.enrolled, false);

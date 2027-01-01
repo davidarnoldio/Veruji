@@ -831,10 +831,36 @@ app.post('/api/auth/complete-email-verification', async (req, res) => {
     return;
   }
   const marked = await durableStore.markEmailVerifiedAdmin(actor.uid);
+  if (marked && email) {
+    await durableStore.upsertEmailRegistryAdmin(actor.uid, email);
+  }
   res.json({ verified: marked });
 });
 
-// SEC-006: Menerbitkan sesi pendaftaran biometrik jangka pendek (5 menit, sekali pakai).
+// P0-02 / SEC-004: Pemilihan & pergantian bidang karier resmi di server (0% atau 100%).
+app.post('/api/tracks/select', async (req, res) => {
+  const actor = await resolveAuthenticatedActor(req, req.body?.userId, {
+    checkRevoked: true,
+  });
+  if (!actor.ok) {
+    res.status(actor.status).json({ error: actor.error });
+    return;
+  }
+  const { track = '', lockTrack = true } = req.body ?? {};
+  const result = await durableStore.selectCareerTrack(
+    actor.uid,
+    String(track),
+    Boolean(lockTrack),
+  );
+  if (!result.ok) {
+    const status = result.reason === 'invalid_track' ? 400 : 409;
+    res.status(status).json({ error: result.error, reason: result.reason });
+    return;
+  }
+  res.json(result);
+});
+
+// P0-01 / SEC-006: Menerbitkan sesi pendaftaran biometrik jangka pendek (5 menit, sekali pakai, rate-limited).
 app.post('/api/biometrics/enrollment-session', async (req, res) => {
   const actor = await resolveAuthenticatedActor(req, req.body?.userId, {
     checkRevoked: true,
@@ -843,11 +869,24 @@ app.post('/api/biometrics/enrollment-session', async (req, res) => {
     res.status(actor.status).json({ error: actor.error });
     return;
   }
+  const rate = await durableStore.checkAndIncrementAttemptRateLimit(
+    `bio_sess:${actor.uid}`,
+    Date.now(),
+    ATTEMPT_WINDOW_MS,
+    15,
+  );
+  if (!rate.allowed) {
+    res.status(429).json({
+      error: 'Terlalu banyak permintaan sesi pendaftaran wajah. Coba lagi nanti.',
+    });
+    return;
+  }
   const sess = await durableStore.createBiometricEnrollmentSession(actor.uid);
   res.json(sess);
 });
 
-// SEC-006: Pendaftaran biometrik wajah resmi di server (Admin SDK) dengan validasi rentang & cek duplikat atomik 27 bucket.
+// P0-01 / SEC-006: Pendaftaran biometrik wajah resmi di server (Admin SDK):
+// WAJIB menyertakan `enrollmentSessionId` + serialisasi lock 27 bucket atomik.
 app.post('/api/biometrics/enroll', async (req, res) => {
   const actor = await resolveAuthenticatedActor(req, req.body?.userId, {
     checkRevoked: true,
@@ -856,16 +895,35 @@ app.post('/api/biometrics/enroll', async (req, res) => {
     res.status(actor.status).json({ error: actor.error });
     return;
   }
+  const rate = await durableStore.checkAndIncrementAttemptRateLimit(
+    `bio_enroll:${actor.uid}`,
+    Date.now(),
+    ATTEMPT_WINDOW_MS,
+    15,
+  );
+  if (!rate.allowed) {
+    res.status(429).json({
+      error: 'Terlalu banyak percobaan pendaftaran wajah. Coba lagi nanti.',
+    });
+    return;
+  }
+  const enrollmentSessionId =
+    typeof req.body?.enrollmentSessionId === 'string'
+      ? req.body.enrollmentSessionId.trim()
+      : '';
+  if (!enrollmentSessionId) {
+    res.status(400).json({
+      enrolled: false,
+      duplicate: false,
+      error: 'enrollmentSessionId wajib disertakan untuk pendaftaran biometrik resmi.',
+    });
+    return;
+  }
   const validated = validateBiometricSignature(req.body?.signature);
   if (!validated.ok) {
     res.status(400).json({ error: validated.error });
     return;
   }
-  const enrollmentSessionId =
-    typeof req.body?.enrollmentSessionId === 'string' &&
-    req.body.enrollmentSessionId.trim()
-      ? req.body.enrollmentSessionId.trim()
-      : undefined;
   const result = await durableStore.enrollFaceBiometric(
     actor.uid,
     validated.signature,
@@ -875,7 +933,8 @@ app.post('/api/biometrics/enroll', async (req, res) => {
     res.status(409).json({
       enrolled: false,
       duplicate: false,
-      error: 'Sesi pendaftaran biometrik tidak valid atau sudah kedaluwarsa. Muat ulang kamera.',
+      reason: result.reason,
+      error: 'Sesi pendaftaran biometrik tidak valid, milik akun lain, atau sudah kedaluwarsa. Muat ulang kamera.',
     });
     return;
   }
@@ -1424,13 +1483,13 @@ app.post('/api/assessment/generate', async (req, res) => {
             ? '- KHUSUS TES KOMPETEN AKHIR: Semua soal WAJIB disusun MURNI berdasarkan analisis kriteria lowongan kerja yang diinputkan pengguna (BUKAN dari modul pembelajaran). Soal tingkat "hard" (Sulit) harus menguji skenario produksi nyata yang menjadi penentu utama kelulusan kompeten.'
             : `- FOKUS KHUSUS BAB/LEVEL ${level}: Jangan membuat soal umum yang biasanya muncul di bab/level lain; fokus spesifik pada materi bab ${level} ini saja.`,
           !isFinalExam && moduleMaterialContext
-            ? `- WAJIB SELARAS DENGAN MATERI BAB ${level} BERIKUT:\n${moduleMaterialContext}`
+            ? `- WAJIB SELARAS DENGAN MATERI BAB ${level} BERIKUT:\n${wrapUntrustedInput('module_material', String(moduleMaterialContext), 4000)}`
             : '',
           retrainTopics.length > 0
-            ? `- Sisipkan sudut pandang/kasus BARU untuk topik latihan ulang: ${retrainTopics.join(', ')}.`
+            ? `- Sisipkan sudut pandang/kasus BARU untuk topik latihan ulang: ${wrapUntrustedInput('retrain_topics', retrainTopics.join(', '), 800)}.`
             : '',
           targetJobRequirements
-            ? `- KRITERIA LOWONGAN KERJA TARGET (ACUAN UTAMA SOAL): ${targetJobRequirements}.`
+            ? `- KRITERIA LOWONGAN KERJA TARGET (ACUAN UTAMA SOAL): ${wrapUntrustedInput('job_requirements', String(targetJobRequirements), 3000)}.`
             : '',
           forbiddenList.length > 0
             ? `- DILARANG KERAS mengulang, memparafrase, atau memakai skenario/pertanyaan yang mirip dengan daftar soal yang SUDAH PERNAH MUNCUL lintas bab berikut (${forbiddenList.length} soal):\n${forbiddenList.slice(-35).map((p, idx) => `${idx + 1}. ${p}`).join('\n')}`
@@ -1443,6 +1502,8 @@ app.post('/api/assessment/generate', async (req, res) => {
           model: MODEL,
           contents: prompt,
           config: {
+            systemInstruction: AI_PROMPT_INJECTION_SYSTEM_GUARD,
+            maxOutputTokens: 4096,
             temperature: 0.9,
             responseMimeType: 'application/json',
             responseJsonSchema: generateResponseSchema,
@@ -1480,13 +1541,34 @@ app.post('/api/assessment/generate', async (req, res) => {
       }
 
       rawQuestions = verifiedQuestions;
-      if (!hasCustomContext) {
+      // P1-03 / SEC-003: Hanya simpan ke shared questionBank jika TIDAK mengandung konteks
+      // personalisasi/pengguna (moduleMaterialContext, retrainTopics, targetJobRequirements).
+      const hasAnyCallerContext =
+        hasCustomContext ||
+        Boolean(String(moduleMaterialContext || '').trim()) ||
+        (Array.isArray(retrainTopics) && retrainTopics.length > 0) ||
+        Boolean(String(targetJobRequirements || '').trim());
+      if (!hasAnyCallerContext) {
         await saveToQuestionBank(bucketKey, rawQuestions);
       }
     }
 
     const sessionId = crypto.randomUUID();
     const normalizedMode = normalizeAssessmentMode(String(mode));
+    if (isFinalExam && actor.verified) {
+      const slot = await durableStore.reserveCompetencySessionSlot(
+        actor.uid,
+        String(jobApplicationId || ''),
+        sessionId,
+      );
+      if (!slot.reserved) {
+        res.status(409).json({
+          error: 'Masih ada sesi Tes Kompeten aktif yang belum selesai.',
+          activeSessionId: slot.activeSessionId,
+        });
+        return;
+      }
+    }
     const storedQuestions: StoredQuestion[] = rawQuestions.map((q, index) => ({
       id: `${sessionId}_q${index + 1}`,
       topic: q.topic,
@@ -2239,24 +2321,35 @@ app.post('/api/assessment/grade', async (req, res) => {
         disqualified: false,
       });
 
+      // P0-03 / SEC-007: Pisahkan skor akademik dari integritas proctoring resmi.
+      // Sesi UNVERIFIABLE (0 heartbeat / kamera tidak tersedia) TIDAK boleh membuka wawancara resmi!
+      const proctoringVerified =
+        officialProctoringStatus === 'MONITORED' ||
+        officialProctoringStatus === 'DEGRADED';
+      const officialEligibilityGranted = breakdown.passed && proctoringVerified;
+
       const resultPayload = {
         sessionId: session.sessionId,
         level: session.level,
         score: Math.round(breakdown.actualFinalScore),
         actualScore: breakdown.actualFinalScore,
         formattedScore: breakdown.formattedFinalScore,
-        passed: breakdown.passed,
+        academicPassed: breakdown.passed,
+        passed: officialEligibilityGranted,
+        proctoringVerified,
+        officialEligibilityGranted,
         disqualified: false,
         isFinalCompetencyExam: true,
         proctoringStatus: officialProctoringStatus,
         heartbeatCount: session.heartbeatCount ?? 0,
+        monitoringGapDetected: session.monitoringGapDetected === true,
         savedPermanently: durableStore.isFirestoreBacked,
         hardGroupPassed:
           breakdown.hard.correctCount ===
           COMPETENCY_CONFIG.groups.hard.questionCount,
         scoreBreakdown: breakdown,
         completedAtUtc: new Date().toISOString(),
-        nextRecommendedDifficulty: breakdown.passed ? 'hard' : 'medium',
+        nextRecommendedDifficulty: officialEligibilityGranted ? 'hard' : 'medium',
         evaluations: evals,
       };
       const commit = await durableStore.completeGrading(
@@ -2265,12 +2358,16 @@ app.post('/api/assessment/grade', async (req, res) => {
         'GRADED',
         resultPayload,
       );
-      if (!commit.committed && commit.reason === 'stale_claim_rejected') {
+      if (!commit.committed) {
         const latest = await durableStore.getSession(session.sessionId);
         if (latest?.gradedResult) {
           res.json(latest.gradedResult);
           return;
         }
+        res.status(409).json({
+          error: 'Klaim penilaian sudah kedaluwarsa atau digantikan oleh proses penilaian resmi lain.',
+        });
+        return;
       }
       await durableStore.writeOfficialAssessmentOutcome({
         uid: actor.uid,
@@ -2278,6 +2375,7 @@ app.post('/api/assessment/grade', async (req, res) => {
         actualScore: breakdown.actualFinalScore,
         passed: breakdown.passed,
         disqualified: false,
+        proctoringVerified,
         completedAtUtc: resultPayload.completedAtUtc,
         attemptRecord: {
           modeLabel: 'Tes Kompeten',
@@ -2287,7 +2385,9 @@ app.post('/api/assessment/grade', async (req, res) => {
           baseScore: breakdown.totalBaseScoreMilli / 1000,
           eligibleBonus: breakdown.totalEligibleBonusMilli / 1000,
           appliedBonus: breakdown.appliedBonusMilli / 1000,
-          passed: breakdown.passed,
+          passed: officialEligibilityGranted,
+          academicPassed: breakdown.passed,
+          proctoringVerified,
           disqualified: false,
           pendingGrading: false,
           jobApplicationId: session.jobApplicationId ?? null,
@@ -2296,6 +2396,11 @@ app.post('/api/assessment/grade', async (req, res) => {
           proctoringStatus: officialProctoringStatus,
         },
       });
+      await durableStore.releaseCompetencySessionSlot(
+        actor.uid,
+        session.jobApplicationId ?? '',
+        session.sessionId,
+      );
       res.json({ ...resultPayload, savedPermanently: commit.persisted });
       return;
     }
@@ -2792,7 +2897,7 @@ app.post('/api/review-h1/generate', async (req, res) => {
         if (!h1Window.eligible) {
           res.status(403).json({
             error: h1Window.reason ?? 'Review H-1 belum tersedia untuk jadwal wawancara ini.',
-            hoursUntilInterview: h1Window.hoursUntilInterview,
+            diffCalendarDays: h1Window.diffCalendarDays,
           });
           return;
         }
@@ -3030,68 +3135,113 @@ app.post('/api/interview/evaluate', async (req, res) => {
       }
     }
 
-    // SEC-008: Apabila interviewSessionId disertakan (atau di production resmi), wajib melalui
-    // state machine 5 tahap di server & ambil transkrip/pertanyaan resmi dari server!
+    // P0-04 / SEC-008: `interviewSessionId` WAJIB untuk setiap evaluasi wawancara resmi.
+    // Validasi kepemilikan, jobApplicationId, dan track SEBELUM mengambil atomic claim!
     const cleanIvSessionId = String(interviewSessionId || '').trim();
-    if (cleanIvSessionId) {
-      const claim = await durableStore.claimInterviewEvaluation(
-        cleanIvSessionId,
-        actor.uid,
+    if (!cleanIvSessionId) {
+      res.status(400).json({
+        error:
+          'interviewSessionId wajib disertakan. Selesaikan 5 tahap wawancara resmi secara berurutan terlebih dahulu.',
+      });
+      return;
+    }
+    const preCheckSession = await durableStore.getInterviewSession(cleanIvSessionId);
+    if (!preCheckSession) {
+      res.status(404).json({ error: 'Sesi wawancara resmi tidak ditemukan.' });
+      return;
+    }
+    if (preCheckSession.userId !== 'anonymous' && preCheckSession.userId !== actor.uid) {
+      res.status(403).json({ error: 'Anda tidak memiliki akses ke sesi wawancara ini.' });
+      return;
+    }
+    if (
+      jobApplicationId &&
+      preCheckSession.jobApplicationId &&
+      preCheckSession.jobApplicationId !== String(jobApplicationId)
+    ) {
+      res.status(403).json({
+        error: 'Sesi wawancara tidak cocok dengan lowongan yang dipilih.',
+      });
+      return;
+    }
+    if (
+      track &&
+      preCheckSession.track &&
+      String(track).trim().toLowerCase() !== preCheckSession.track.toLowerCase() &&
+      !String(track).toLowerCase().includes(preCheckSession.track.toLowerCase())
+    ) {
+      res.status(403).json({
+        error: 'Bidang karier pada evaluasi tidak cocok dengan sesi wawancara resmi.',
+      });
+      return;
+    }
+
+    const claim = await durableStore.claimInterviewEvaluation(
+      cleanIvSessionId,
+      actor.uid,
+    );
+    if (claim.outcome === 'not_found') {
+      res.status(404).json({ error: 'Sesi wawancara resmi tidak ditemukan.' });
+      return;
+    }
+    if (claim.outcome === 'forbidden') {
+      res.status(403).json({ error: 'Anda tidak memiliki akses ke sesi wawancara ini.' });
+      return;
+    }
+    if (claim.outcome === 'incomplete') {
+      res.status(409).json({
+        error:
+          'Seluruh 5 tahap wawancara harus diselesaikan secara berurutan sebelum evaluasi dimulai.',
+      });
+      return;
+    }
+    if (claim.outcome === 'already_processing') {
+      res.status(202).json({
+        processing: true,
+        evaluationStatus: 'PENDING_EVALUATION',
+        message: 'Evaluasi wawancara sedang diproses.',
+      });
+      return;
+    }
+    if (claim.outcome === 'already_evaluated' && claim.session?.evaluation) {
+      res.json({
+        ...claim.session.evaluation,
+        idempotent: true,
+        savedPermanently: durableStore.isFirestoreBacked,
+      });
+      return;
+    }
+    const ivSession = claim.session!;
+    claimedInterviewSessionId = ivSession.interviewSessionId;
+    claimedInterviewClaimId = claim.claimId ?? '';
+    officialQuestion = ivSession.stages
+      .map((s) => `Q${s.stageIndex + 1}: ${s.question}`)
+      .join('\n');
+    officialTranscript = ivSession.stages
+      .map((s) => `Q${s.stageIndex + 1} (${s.officialElapsedSec}s): ${s.transcript}`)
+      .join('\n\n');
+    officialDurationSec = ivSession.stages.reduce(
+      (sum, s) => sum + s.officialElapsedSec,
+      0,
+    );
+
+    // P1-04 / SEC-003: Durable per-user rate limit (hanya dihitung untuk evaluasi baru, bukan idempotent retry).
+    const ivRate = await durableStore.checkAndIncrementAttemptRateLimit(
+      `ai_iv_eval:${actor.uid}`,
+      Date.now(),
+      ATTEMPT_WINDOW_MS,
+      12,
+    );
+    if (!ivRate.allowed) {
+      await durableStore.finalizeInterviewSessionEvaluation(
+        claimedInterviewSessionId,
+        claimedInterviewClaimId,
+        'PENDING_EVALUATION',
       );
-      if (claim.outcome === 'not_found') {
-        res.status(404).json({ error: 'Sesi wawancara resmi tidak ditemukan.' });
-        return;
-      }
-      if (claim.outcome === 'forbidden') {
-        res.status(403).json({ error: 'Anda tidak memiliki akses ke sesi wawancara ini.' });
-        return;
-      }
-      if (claim.outcome === 'incomplete') {
-        res.status(409).json({
-          error:
-            'Seluruh 5 tahap wawancara harus diselesaikan secara berurutan sebelum evaluasi dimulai.',
-        });
-        return;
-      }
-      if (claim.outcome === 'already_processing') {
-        res.status(202).json({
-          processing: true,
-          evaluationStatus: 'PENDING_EVALUATION',
-          message: 'Evaluasi wawancara sedang diproses.',
-        });
-        return;
-      }
-      if (claim.outcome === 'already_evaluated' && claim.session?.evaluation) {
-        res.json({
-          ...claim.session.evaluation,
-          idempotent: true,
-          savedPermanently: durableStore.isFirestoreBacked,
-        });
-        return;
-      }
-      const ivSession = claim.session!;
-      if (
-        jobApplicationId &&
-        ivSession.jobApplicationId &&
-        ivSession.jobApplicationId !== String(jobApplicationId)
-      ) {
-        res.status(403).json({
-          error: 'Sesi wawancara tidak cocok dengan lowongan yang dipilih.',
-        });
-        return;
-      }
-      claimedInterviewSessionId = ivSession.interviewSessionId;
-      claimedInterviewClaimId = claim.claimId ?? '';
-      officialQuestion = ivSession.stages
-        .map((s) => `Q${s.stageIndex + 1}: ${s.question}`)
-        .join('\n');
-      officialTranscript = ivSession.stages
-        .map((s) => `Q${s.stageIndex + 1} (${s.officialElapsedSec}s): ${s.transcript}`)
-        .join('\n\n');
-      officialDurationSec = ivSession.stages.reduce(
-        (sum, s) => sum + s.officialElapsedSec,
-        0,
-      );
+      res.status(429).json({
+        error: 'Batas evaluasi wawancara per jam tercapai. Coba lagi beberapa saat lagi.',
+      });
+      return;
     }
 
     if (!apiKey) {
