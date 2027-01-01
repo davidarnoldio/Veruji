@@ -22,6 +22,7 @@ import {
   getSessionEncryptionKey,
   isOriginAllowed,
   normalizeAndValidateSingleEmail,
+  normalizeCanonicalTrack,
   sanitizeEnv,
   securityHeadersMiddleware,
   validateBase64Upload,
@@ -802,8 +803,8 @@ app.post('/api/auth/otp/verify', async (req, res) => {
   });
 });
 
-// SEC-002: Menyelesaikan verifikasi email secara resmi di server via Firebase Admin SDK
-// menggunakan `verificationProof` sekali pakai yang terikat ke email & tujuan registrasi.
+// SEC-002 & P1-01: Menyelesaikan verifikasi email secara resmi di server via Firebase Admin SDK
+// secara idempoten (aman terhadap retry jika bukti sudah terkonsumsi untuk akun yang sama).
 app.post('/api/auth/complete-email-verification', async (req, res) => {
   const actor = await resolveAuthenticatedActor(req, undefined, {
     checkRevoked: true,
@@ -815,7 +816,17 @@ app.post('/api/auth/complete-email-verification', async (req, res) => {
   }
   const { verificationProof = '' } = req.body ?? {};
   const email = actor.email;
-  if (!email || !String(verificationProof).trim()) {
+  if (!email) {
+    res.status(400).json({ error: 'Email akun tidak ditemukan.' });
+    return;
+  }
+  // Idempotent retry: jika akun sudah ditandai terverifikasi di server/Firebase Auth, kembalikan sukses.
+  if (actor.emailVerified) {
+    await durableStore.upsertEmailRegistryAdmin(actor.uid, email);
+    res.json({ verified: true, idempotent: true });
+    return;
+  }
+  if (!String(verificationProof).trim()) {
     res.status(400).json({ error: 'Bukti verifikasi OTP wajib disertakan.' });
     return;
   }
@@ -831,7 +842,7 @@ app.post('/api/auth/complete-email-verification', async (req, res) => {
     return;
   }
   const marked = await durableStore.markEmailVerifiedAdmin(actor.uid);
-  if (marked && email) {
+  if (marked) {
     await durableStore.upsertEmailRegistryAdmin(actor.uid, email);
   }
   res.json({ verified: marked });
@@ -1339,14 +1350,30 @@ app.post('/api/assessment/generate', async (req, res) => {
       return;
     }
 
-    // SEC-004: Validasi eligibility resmi berbasis bidang karier (`trackProgress[track]`).
+    const canonicalTrack = normalizeCanonicalTrack(track);
+    if (!canonicalTrack) {
+      res.status(400).json({ error: 'Bidang karier tidak valid.' });
+      return;
+    }
+
+    // SEC-004 & P0-02: Validasi eligibility resmi berbasis bidang karier aktif server (`selectedTrack` + `trackProgress[track]`).
     if (actor.verified) {
       const eligibility = await durableStore.fetchUserEligibility(
         actor.uid,
         jobApplicationId ? String(jobApplicationId) : undefined,
-        String(track),
+        canonicalTrack,
       );
       if (eligibility) {
+        if (
+          eligibility.selectedTrack &&
+          eligibility.selectedTrack !== canonicalTrack
+        ) {
+          res.status(403).json({
+            error:
+              'Bidang asesmen tidak cocok dengan bidang karier aktif Anda di server.',
+          });
+          return;
+        }
         if (!isFinalExam && parsedLevel > eligibility.unlockedLevel) {
           res.status(403).json({
             error: `Bab ${parsedLevel} belum terbuka. Selesaikan bab sebelumnya terlebih dahulu.`,
@@ -1885,15 +1912,29 @@ app.post('/api/assessment/session/group-start', async (req, res) => {
   });
 });
 
-// SEC-007: Heartbeat pengawasan kamera berkala dengan sequence monotonik & grace period.
+// P0-03 / SEC-007: Heartbeat pengawasan kamera berkala dengan validasi skema, lifecycle, & grace period konsisten 90 detik.
 app.post('/api/assessment/session/heartbeat', async (req, res) => {
   const actor = await resolveAuthenticatedActor(req, req.body?.userId);
   if (!actor.ok) {
     res.status(actor.status).json({ error: actor.error });
     return;
   }
-  const { sessionId, sequenceNumber = 0, cameraReady = false, faceCount = 0 } =
-    req.body ?? {};
+  const { sessionId, sequenceNumber, cameraReady, faceCount = 0 } = req.body ?? {};
+  const seqNum = Number(sequenceNumber);
+  const fCount = Number(faceCount);
+  if (
+    !Number.isInteger(seqNum) ||
+    seqNum < 1 ||
+    typeof cameraReady !== 'boolean' ||
+    !Number.isInteger(fCount) ||
+    fCount < 0 ||
+    fCount > 20
+  ) {
+    res.status(400).json({
+      error: 'Payload heartbeat proctoring tidak valid.',
+    });
+    return;
+  }
   const existing = await durableStore.getSession(String(sessionId));
   if (!existing) {
     res.status(404).json({ error: 'Sesi tidak ditemukan.' });
@@ -1904,12 +1945,19 @@ app.post('/api/assessment/session/heartbeat', async (req, res) => {
     return;
   }
   const hb = await durableStore.recordProctoringHeartbeat(String(sessionId), {
-    sequenceNumber: Number(sequenceNumber) || 0,
-    cameraReady: Boolean(cameraReady),
-    faceCount: Number(faceCount) || 0,
+    sequenceNumber: seqNum,
+    cameraReady,
+    faceCount: fCount,
   });
   if (!hb) {
     res.status(404).json({ error: 'Sesi tidak ditemukan.' });
+    return;
+  }
+  if (hb.reason === 'session_terminal') {
+    res.status(409).json({
+      ...hb,
+      error: 'Sesi asesmen sudah selesai atau ditutup.',
+    });
     return;
   }
   res.json(hb);
@@ -2322,10 +2370,9 @@ app.post('/api/assessment/grade', async (req, res) => {
       });
 
       // P0-03 / SEC-007: Pisahkan skor akademik dari integritas proctoring resmi.
-      // Sesi UNVERIFIABLE (0 heartbeat / kamera tidak tersedia) TIDAK boleh membuka wawancara resmi!
-      const proctoringVerified =
-        officialProctoringStatus === 'MONITORED' ||
-        officialProctoringStatus === 'DEGRADED';
+      // HANYA sesi dengan status `MONITORED` (tanpa celah pengawasan tak terselesaikan & tidak UNVERIFIABLE)
+      // yang memperoleh `proctoringVerified = true` dan membuka kelayakan wawancara resmi!
+      const proctoringVerified = officialProctoringStatus === 'MONITORED';
       const officialEligibilityGranted = breakdown.passed && proctoringVerified;
 
       const resultPayload = {
@@ -3003,7 +3050,7 @@ app.post('/api/review-h1/generate', async (req, res) => {
       jobApplicationId: String(jobApplicationId),
       companyName: String(companyName),
       position: String(position),
-      interviewDateIso: String(interviewDateIso || ''),
+      interviewDateIso: trustedInterviewDateIso,
       items: parsed.items ?? [],
       finalTips: parsed.finalTips ?? [],
       generatedAtUtc: new Date().toISOString(),
@@ -3011,7 +3058,7 @@ app.post('/api/review-h1/generate', async (req, res) => {
     const saveRes = await durableStore.saveReviewH1(record);
     res.json({ ...record, cached: false, savedPermanently: saveRes.persisted });
   } catch (err) {
-    console.error('[review-h1/generate]', err);
+    console.error('[review-h1/generate]', (err as Error).message);
     res.status(503).json({ error: 'Gagal menyusun materi Review H-1.' });
   }
 });
@@ -3023,11 +3070,24 @@ app.post('/api/interview/followup', async (req, res) => {
       res.status(actor.status).json({ error: actor.error });
       return;
     }
+    const fuRate = await durableStore.checkAndIncrementAttemptRateLimit(
+      `ai_iv_followup:${actor.uid}`,
+      Date.now(),
+      ATTEMPT_WINDOW_MS,
+      20,
+    );
+    if (!fuRate.allowed) {
+      res.status(429).json({
+        error: 'Batas pembuatan pertanyaan lanjutan per jam tercapai.',
+      });
+      return;
+    }
     const {
       track = 'frontend',
       companyName = '',
       position = '',
       jobApplicationId = '',
+      interviewSessionId = '',
       targetJobRequirements = '',
       previousAnswers = [],
     } = req.body ?? {};
@@ -3071,23 +3131,36 @@ app.post('/api/interview/followup', async (req, res) => {
         'Kamu adalah pewawancara teknis TI VERUJI. Buat TEPAT 1 pertanyaan lanjutan adaptif (Pertanyaan 5) dalam bahasa Indonesia.',
         `Bidang: ${track}. Perusahaan: ${companyName || '-'}. Posisi: ${position || '-'}.`,
         targetJobRequirements
-          ? `Persyaratan lowongan: ${targetJobRequirements}`
+          ? `Persyaratan lowongan: ${wrapUntrustedInput('job_requirements', String(targetJobRequirements), 2500)}`
           : '',
-        `Jawaban kandidat pada pertanyaan 1-4:\n${JSON.stringify(previousAnswers)}`,
+        `Jawaban kandidat pada pertanyaan 1-4:\n${wrapUntrustedInput('previous_answers', JSON.stringify(previousAnswers), 8000)}`,
         'WAJIB menggali secara spesifik jawaban kandidat sebelumnya (jangan membuat pertanyaan generik).',
       ]
         .filter(Boolean)
         .join('\n'),
       config: {
+        systemInstruction: AI_PROMPT_INJECTION_SYSTEM_GUARD,
+        maxOutputTokens: 1024,
         responseMimeType: 'application/json',
         responseJsonSchema: schema,
       },
     });
 
-    const parsed = JSON.parse(response.text ?? '{}');
+    const parsed = JSON.parse(response.text ?? '{}') as {
+      question?: string;
+      focusArea?: string;
+    };
+    const cleanIvSid = String(interviewSessionId || '').trim();
+    if (cleanIvSid && typeof parsed.question === 'string' && parsed.question.trim()) {
+      await durableStore.setInterviewFollowUpQuestion(
+        cleanIvSid,
+        actor.uid,
+        parsed.question.trim(),
+      );
+    }
     res.json(parsed);
   } catch (err) {
-    console.error('[interview/followup]', err);
+    console.error('[interview/followup]', (err as Error).message);
     res.status(503).json({ error: 'Gagal membuat pertanyaan lanjutan adaptif.' });
   }
 });
@@ -3164,11 +3237,13 @@ app.post('/api/interview/evaluate', async (req, res) => {
       });
       return;
     }
+    const reqCanonicalTrack = track ? normalizeCanonicalTrack(track) : null;
+    const sessCanonicalTrack = normalizeCanonicalTrack(preCheckSession.track);
     if (
       track &&
-      preCheckSession.track &&
-      String(track).trim().toLowerCase() !== preCheckSession.track.toLowerCase() &&
-      !String(track).toLowerCase().includes(preCheckSession.track.toLowerCase())
+      (!reqCanonicalTrack ||
+        !sessCanonicalTrack ||
+        reqCanonicalTrack !== sessCanonicalTrack)
     ) {
       res.status(403).json({
         error: 'Bidang karier pada evaluasi tidak cocok dengan sesi wawancara resmi.',
@@ -3343,12 +3418,18 @@ app.post('/api/interview/evaluate', async (req, res) => {
     };
 
     if (claimedInterviewSessionId && claimedInterviewClaimId) {
-      await durableStore.finalizeInterviewSessionEvaluation(
+      const fin = await durableStore.finalizeInterviewSessionEvaluation(
         claimedInterviewSessionId,
         claimedInterviewClaimId,
         'EVALUATED',
         payload,
       );
+      if (!fin.committed) {
+        res.status(409).json({
+          error: 'Klaim evaluasi wawancara sudah kedaluwarsa atau digantikan.',
+        });
+        return;
+      }
     }
 
     const writeOutcome = jobApplicationId

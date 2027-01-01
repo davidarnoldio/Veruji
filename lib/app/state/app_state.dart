@@ -113,6 +113,7 @@ class AppState extends ChangeNotifier {
   bool get isAuthenticated => _isAuthenticated;
   bool get isFirebaseSignedIn =>
       _firebase.isReady && _firebase.currentUser != null;
+  String? get currentUserId => _firebase.currentUid;
   String get userName => _userName;
   String get userEmail => _userEmail;
   CareerTrack? get selectedTrack => _selectedTrack;
@@ -875,9 +876,7 @@ class AppState extends ChangeNotifier {
       'activeCompetencySessions': _activeCompetencySessions,
     };
     unawaited(_firebase.saveUserDocument(uid, payload));
-    if (_userEmail.contains('@')) {
-      unawaited(_firebase.registerEmailInRegistry(uid, _userEmail));
-    }
+    // P1-05: `email_registry` dikelola eksklusif oleh backend Admin SDK.
   }
 
   void signIn({required String email, String? name}) {
@@ -1018,20 +1017,35 @@ class AppState extends ChangeNotifier {
   /// atau setelah menyelesaikan 100% (10/10 bab).
   /// Progres tiap bidang bersifat independen: progres bidang sebelumnya tetap tersimpan,
   /// dan bidang baru dimulai dari 0% (atau memulihkan progres sebelumnya bila pernah dipelajari).
+  /// P0-02: Merekonsiliasi hasil resmi backend — jika backend menolak perpindahan (mis. 409),
+  /// status lokal otomatis dikembalikan ke bidang sebelumnya.
   bool selectTrack(CareerTrack track) {
     if (track == _selectedTrack) return false;
     if (!canSwitchTrack) return false;
+    final previousTrack = _selectedTrack;
+    final previousLocked = _isTrackLocked;
     _snapshotCurrentTrackProgress();
     _selectedTrack = track;
     _loadTrackProgress(track);
     _snapshotCurrentTrackProgress();
     notifyListeners();
     unawaited(
-      aiRepository.selectCareerTrack(
+      aiRepository
+          .selectCareerTrack(
         track: track,
         lockTrack: _isTrackLocked,
         userId: _firebase.currentUid,
-      ),
+      )
+          .then((res) {
+        if (!res.ok && _selectedTrack == track) {
+          _selectedTrack = previousTrack;
+          _isTrackLocked = previousLocked;
+          if (previousTrack != null) {
+            _loadTrackProgress(previousTrack);
+          }
+          notifyListeners();
+        }
+      }),
     );
     _syncToFirestore();
     return true;

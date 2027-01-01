@@ -7,8 +7,10 @@ import {
   type StoredQuestion,
 } from './scoring.js';
 import {
+  canonicalEmailRegistryKeys,
   computeBiometricBucketKey,
   computeBiometricNeighborBucketKeys,
+  normalizeCanonicalTrack,
   type BiometricSignatureInput,
 } from './security.js';
 
@@ -110,6 +112,7 @@ export interface PersistedInterviewSession {
   jobApplicationId: string;
   competencySessionId?: string;
   track: string;
+  officialQuestions?: string[];
   startedAtMs: number;
   expiresAtMs: number;
   currentStage: number;
@@ -269,7 +272,13 @@ async function ensureAdminFirestore(): Promise<Firestore | null> {
   const clientEmail = process.env.FIREBASE_CLIENT_EMAIL?.trim();
   const privateKey = process.env.FIREBASE_PRIVATE_KEY?.replace(/\\n/g, '\n').trim();
 
-  if (!rawJson && !adcPath && !(projectId && clientEmail && privateKey)) {
+  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST?.trim();
+  if (
+    !emulatorHost &&
+    !rawJson &&
+    !adcPath &&
+    !(projectId && clientEmail && privateKey)
+  ) {
     initErrorSummary = 'Kredensial Firebase Admin belum dikonfigurasi.';
     return null;
   }
@@ -277,6 +286,13 @@ async function ensureAdminFirestore(): Promise<Firestore | null> {
     const appMod = await import('firebase-admin/app');
     const fsMod = await import('firebase-admin/firestore');
     if (appMod.getApps().length > 0) {
+      firestoreDb = fsMod.getFirestore();
+      return firestoreDb;
+    }
+    if (emulatorHost && process.env.NODE_ENV !== 'production') {
+      appMod.initializeApp({
+        projectId: projectId || process.env.GCLOUD_PROJECT || 'veruji-gdgoc-app',
+      });
       firestoreDb = fsMod.getFirestore();
       return firestoreDb;
     }
@@ -1301,8 +1317,11 @@ export class VerujiDurableStore {
   }
 
   /**
-   * SEC-007: Heartbeat pengawasan kamera berkala dengan sequence monotonik,
-   * deteksi celah historis permanen (`monitoringGapDetected`), & grace period.
+   * P0-03 / SEC-007: Heartbeat pengawasan kamera berkala dengan:
+   * - Satu ambang grace period konsisten (`GRACE_MS = 90_000` ms)
+   * - Validasi lifecycle sesi (tolak heartbeat pada sesi terminal)
+   * - Pengecekan cakupan SEBELUM heartbeat pertama (dari mulai ujian/kelompok)
+   * - Deteksi celah historis permanen (`monitoringGapDetected`) yang tidak dapat dihapus heartbeat telat.
    */
   async recordProctoringHeartbeat(
     sessionId: string,
@@ -1314,13 +1333,15 @@ export class VerujiDurableStore {
     },
   ): Promise<{
     accepted: boolean;
+    reason?: string;
     proctoringStatus: 'PENDING' | 'MONITORED' | 'DEGRADED' | 'UNVERIFIABLE';
     heartbeatCount: number;
     monitoringGapDetected: boolean;
     serverNowMs: number;
   } | null> {
     const nowMs = params.nowMs ?? Date.now();
-    const GRACE_MS = 65_000;
+    const GRACE_MS = 90_000;
+    const TERMINAL_STATES = new Set(['GRADED', 'DISQUALIFIED', 'EXPIRED']);
     const computeNext = (
       session: PersistedAssessmentSession,
       cameraReady: boolean,
@@ -1329,13 +1350,15 @@ export class VerujiDurableStore {
       gapDetected: boolean;
       maxGapMs: number;
     } => {
+      const baselineStartMs =
+        session.startedAtMs ??
+        session.groups?.easy?.startedAtMs ??
+        session.createdAtMs;
       const gap = session.lastHeartbeatAtMs
         ? Math.max(0, nowMs - session.lastHeartbeatAtMs)
-        : 0;
+        : Math.max(0, nowMs - baselineStartMs);
       const maxGapMs = Math.max(session.maxHeartbeatGapMs ?? 0, gap);
-      const gapDetected =
-        session.monitoringGapDetected === true ||
-        (session.lastHeartbeatAtMs !== undefined && gap > GRACE_MS);
+      const gapDetected = session.monitoringGapDetected === true || gap > GRACE_MS;
       if (!cameraReady || session.proctoringStatus === 'UNVERIFIABLE') {
         return { status: 'UNVERIFIABLE', gapDetected, maxGapMs };
       }
@@ -1354,9 +1377,20 @@ export class VerujiDurableStore {
         const session = snap.data() as PersistedAssessmentSession;
         const prevSeq = session.lastHeartbeatSeq ?? 0;
         const prevCount = session.heartbeatCount ?? 0;
+        if (TERMINAL_STATES.has(session.status)) {
+          return {
+            accepted: false,
+            reason: 'session_terminal',
+            proctoringStatus: session.proctoringStatus ?? 'UNVERIFIABLE',
+            heartbeatCount: prevCount,
+            monitoringGapDetected: session.monitoringGapDetected === true,
+            serverNowMs: nowMs,
+          };
+        }
         if (params.sequenceNumber <= prevSeq) {
           return {
             accepted: false,
+            reason: 'stale_sequence',
             proctoringStatus: session.proctoringStatus ?? 'PENDING',
             heartbeatCount: prevCount,
             monitoringGapDetected: session.monitoringGapDetected === true,
@@ -1387,9 +1421,20 @@ export class VerujiDurableStore {
     if (!session) return null;
     const prevSeq = session.lastHeartbeatSeq ?? 0;
     const prevCount = session.heartbeatCount ?? 0;
+    if (TERMINAL_STATES.has(session.status)) {
+      return {
+        accepted: false,
+        reason: 'session_terminal',
+        proctoringStatus: session.proctoringStatus ?? 'UNVERIFIABLE',
+        heartbeatCount: prevCount,
+        monitoringGapDetected: session.monitoringGapDetected === true,
+        serverNowMs: nowMs,
+      };
+    }
     if (params.sequenceNumber <= prevSeq) {
       return {
         accepted: false,
+        reason: 'stale_sequence',
         proctoringStatus: session.proctoringStatus ?? 'PENDING',
         heartbeatCount: prevCount,
         monitoringGapDetected: session.monitoringGapDetected === true,
@@ -2075,7 +2120,18 @@ export class VerujiDurableStore {
     const db = await this.getDb();
 
     if (db) {
-      // 1. Cek catatan legacy tanpa bucketKey secara terpaginasi penuh sebelum transaksi
+      // 1. P0-01: Ambil seluruh kandidat V2 + V3 pada 27 bucket tetangga via `face_registry`
+      //    agar catatan V2 yang memiliki `bucketKey` tetapi belum terdaftar di `face_bucket_locks`
+      //    TIDAK pernah luput dari deteksi duplikat!
+      const v2NeighborSnap = await db
+        .collection('face_registry')
+        .where('bucketKey', 'in', neighborKeys)
+        .get();
+      const preTxNeighborUids = new Set<string>(
+        v2NeighborSnap.docs.filter((d) => d.id !== uid).map((d) => d.id),
+      );
+
+      // 2. Cek catatan legacy tanpa bucketKey secara terpaginasi penuh sebelum transaksi
       let lastDoc: FirebaseFirestore.QueryDocumentSnapshot | undefined;
       while (true) {
         let q = db.collection('face_registry').orderBy('__name__').limit(250);
@@ -2130,8 +2186,9 @@ export class VerujiDurableStore {
         }
 
         // Baca seluruh 27 dokumen lock bucket secara deterministik di dalam transaksi
-        // sehingga 2 transaksi paralel pada bucket sama/tetangga diserialisasi oleh Firestore!
-        const candidateUids = new Set<string>();
+        // dan gabungkan dengan kandidat V2 dari query `face_registry` agar 100% duplikat
+        // (legacy, V2, V3, maupun paralel) terdeteksi atomik!
+        const candidateUids = new Set<string>(preTxNeighborUids);
         const ownLockSnap = await tx.get(ownLockRef);
         const ownLockUids = Array.isArray(ownLockSnap.data()?.uids)
           ? ([...(ownLockSnap.data()!.uids as string[])] as string[])
@@ -2157,6 +2214,7 @@ export class VerujiDurableStore {
           }
         }
 
+        // Backfill idempoten keanggotaan lock bucket untuk akun ini
         if (!ownLockUids.includes(uid)) {
           ownLockUids.push(uid);
         }
@@ -2258,17 +2316,46 @@ export class VerujiDurableStore {
         const snap = await tx.get(userRef);
         const data = snap.exists ? (snap.data() ?? {}) : {};
         const currentTrack = (data.selectedTrack as string | undefined) ?? null;
-        const rawProgress = (data.trackProgress ?? {}) as Record<
-          string,
-          { bestScores?: Record<string, number>; unlockedLevel?: number; completedChapterCount?: number }
-        >;
+        const rawProgress = {
+          ...((data.trackProgress ?? {}) as Record<
+            string,
+            {
+              bestScores?: Record<string, number>;
+              unlockedLevel?: number;
+              completedChapterCount?: number;
+              progressPercent?: number;
+            }
+          >),
+        };
+
+        // P0-02: Migrasi aman & atomik dari legacy `bestScores` ke `trackProgress[currentTrack]`
+        // SEBELUM perpindahan bidang, tanpa pernah menimpa `trackProgress` yang sudah ada.
+        if (
+          currentTrack &&
+          !rawProgress[currentTrack] &&
+          data.legacyTrackMigrated !== true &&
+          data.bestScores &&
+          typeof data.bestScores === 'object' &&
+          Object.keys(data.bestScores as Record<string, unknown>).length > 0
+        ) {
+          const legacyScores = data.bestScores as Record<string, number>;
+          const legacyComp = Object.values(legacyScores).filter(
+            (s) => typeof s === 'number' && s >= 85,
+          ).length;
+          rawProgress[currentTrack] = {
+            bestScores: legacyScores,
+            unlockedLevel: Math.max(
+              1,
+              Math.min(10, Number(data.unlockedLevel ?? legacyComp + 1)),
+            ),
+            completedChapterCount: legacyComp,
+            progressPercent: Math.round((legacyComp / 10) * 100),
+          };
+        }
 
         if (currentTrack && currentTrack !== normalizedTrack) {
           const curEntry = rawProgress[currentTrack];
-          const curScores = (curEntry?.bestScores ??
-            (data.legacyTrackMigrated !== true && data.bestScores
-              ? (data.bestScores as Record<string, number>)
-              : {})) as Record<string, number>;
+          const curScores = (curEntry?.bestScores ?? {}) as Record<string, number>;
           const completed = Object.values(curScores).filter(
             (s) => typeof s === 'number' && s >= 85,
           ).length;
@@ -2281,6 +2368,8 @@ export class VerujiDurableStore {
           }
         }
 
+        // P0-02: Klien TIDAK BOLEH membuka kunci (`isTrackLocked = false`) bidang yang sudah terkunci.
+        const nextLocked = data.isTrackLocked === true || lockTrack;
         const targetEntry = rawProgress[normalizedTrack];
         const targetBestScores = targetEntry?.bestScores ?? {};
         const targetUnlocked = Math.max(1, Math.min(10, Number(targetEntry?.unlockedLevel ?? 1)));
@@ -2289,7 +2378,8 @@ export class VerujiDurableStore {
           userRef,
           stripUndefinedForFirestore({
             selectedTrack: normalizedTrack,
-            isTrackLocked: lockTrack,
+            isTrackLocked: nextLocked,
+            trackProgress: rawProgress,
             bestScores: targetBestScores,
             unlockedLevel: targetUnlocked,
             legacyTrackMigrated: true,
@@ -2300,7 +2390,7 @@ export class VerujiDurableStore {
         return {
           ok: true,
           selectedTrack: normalizedTrack,
-          isTrackLocked: lockTrack,
+          isTrackLocked: nextLocked,
         };
       });
     }
@@ -2431,14 +2521,14 @@ export class VerujiDurableStore {
 
   /**
    * P1-05 / SEC-009: Pemeliharaan `email_registry` secara eksklusif di server (Admin SDK)
-   * terikat ke email terverifikasi pemilik akun.
+   * menggunakan kunci kanonik Base64URL tanpa padding, terikat ke email terverifikasi pemilik akun.
    */
   async upsertEmailRegistryAdmin(uid: string, email: string): Promise<void> {
     const db = await this.getDb();
     const normalized = email.trim().toLowerCase();
     if (!db || !uid || !normalized.includes('@')) return;
-    const emailKey = Buffer.from(normalized, 'utf8').toString('base64url');
-    const ref = db.collection('email_registry').doc(emailKey);
+    const { canonical } = canonicalEmailRegistryKeys(normalized);
+    const ref = db.collection('email_registry').doc(canonical);
     await db.runTransaction(async (tx) => {
       const snap = await tx.get(ref);
       if (snap.exists && snap.data()?.uid && snap.data()?.uid !== uid) {
@@ -2457,7 +2547,7 @@ export class VerujiDurableStore {
   }
 
   // =========================================================================
-  // SEC-008: Server-Managed 5-Stage Interview Session
+  // P0-04 / SEC-008: Server-Managed 5-Stage Interview Session
   // =========================================================================
 
   async startInterviewSession(params: {
@@ -2468,12 +2558,28 @@ export class VerujiDurableStore {
     nowMs?: number;
   }): Promise<PersistedInterviewSession> {
     const nowMs = params.nowMs ?? Date.now();
+    const canonicalTrack = normalizeCanonicalTrack(params.track) ?? 'frontend';
+    const roleLabelMap: Record<string, string> = {
+      frontend: 'Frontend Developer',
+      backend: 'Backend Developer',
+      mobile: 'Mobile Developer',
+      uiux: 'UI/UX Designer',
+    };
+    const roleLabel = roleLabelMap[canonicalTrack] ?? 'Software Engineer';
+    const officialQuestions = [
+      `Perkenalkan diri Anda, latar belakang, pengalaman relevan, dan motivasi Anda melamar posisi ${roleLabel}.`,
+      'Ceritakan pengalaman nyata saat Anda menghadapi konflik atau tenggat ketat dalam tim. Bagaimana Anda mengambil keputusan dan menjaga tanggung jawab hingga tuntas?',
+      `Jelaskan arsitektur atau keputusan teknis terpenting yang pernah Anda buat di bidang ${roleLabel}, termasuk trade-off dan hasil akhirnya.`,
+      `Bayangkan terjadi insiden produksi atau penurunan performa kritis pada sistem ${roleLabel} Anda. Jelaskan langkah diagnosis, mitigasi, dan pencegahan permanen yang Anda lakukan.`,
+      `Berdasarkan jawaban Anda sebelumnya pada bidang ${roleLabel}, apa satu hal teknis atau kolaboratif yang akan Anda tingkatkan jika mengulang proyek tersebut dari awal?`,
+    ];
     const session: PersistedInterviewSession = {
       interviewSessionId: crypto.randomUUID(),
       userId: params.userId,
       jobApplicationId: params.jobApplicationId,
       competencySessionId: params.competencySessionId,
-      track: params.track,
+      track: canonicalTrack,
+      officialQuestions,
       startedAtMs: nowMs,
       expiresAtMs: nowMs + 20 * 60 * 1000, // Maksimal 20 menit
       currentStage: 0,
@@ -2490,6 +2596,43 @@ export class VerujiDurableStore {
         .set(clean);
     }
     return clean;
+  }
+
+  /**
+   * P0-04: Menyimpan pertanyaan adaptive follow-up (Tahap 5) yang dihasilkan server
+   * ke `officialQuestions[4]` sebelum dapat dijawab klien.
+   */
+  async setInterviewFollowUpQuestion(
+    interviewSessionId: string,
+    uid: string,
+    followUpQuestion: string,
+  ): Promise<boolean> {
+    const cleaned = followUpQuestion.trim().slice(0, 1000);
+    if (!cleaned) return false;
+    const db = await this.getDb();
+    if (db) {
+      const ref = db.collection('interviewSessions').doc(interviewSessionId);
+      return db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists) return false;
+        const session = snap.data() as PersistedInterviewSession;
+        if (session.userId !== 'anonymous' && session.userId !== uid) return false;
+        if (session.status !== 'IN_PROGRESS' || session.stages.length > 4) return false;
+        const qs = [...(session.officialQuestions ?? ['', '', '', '', ''])];
+        qs[4] = cleaned;
+        tx.update(ref, { officialQuestions: qs });
+        return true;
+      });
+    }
+    const session = this.memInterviewSessions.get(interviewSessionId);
+    if (!session || (session.userId !== 'anonymous' && session.userId !== uid)) {
+      return false;
+    }
+    if (session.status !== 'IN_PROGRESS' || session.stages.length > 4) return false;
+    const qs = [...(session.officialQuestions ?? ['', '', '', '', ''])];
+    qs[4] = cleaned;
+    session.officialQuestions = qs;
+    return true;
   }
 
   async getInterviewSession(
@@ -2561,10 +2704,15 @@ export class VerujiDurableStore {
           Math.round((nowMs - prevEnd) / 1000),
         ),
       );
+      // P0-04: Gunakan pertanyaan resmi server (`officialQuestions[stageIndex]`) jika tersedia
+      // agar klien tidak dapat mengganti pertanyaan evaluasi resmi secara sepihak.
+      const authoritativeQuestion =
+        session.officialQuestions?.[params.stageIndex]?.trim() ||
+        params.question.slice(0, 1000);
       session.stages.push({
         stageIndex: params.stageIndex,
         stageId: `${session.interviewSessionId}_s${params.stageIndex + 1}`,
-        question: params.question.slice(0, 1000),
+        question: authoritativeQuestion,
         transcript: params.transcript.slice(0, 4000),
         startedAtMs: prevEnd,
         submittedAtMs: nowMs,
@@ -2676,16 +2824,16 @@ export class VerujiDurableStore {
     claimId: string,
     status: 'EVALUATED' | 'PENDING_EVALUATION',
     evaluation?: Record<string, unknown>,
-  ): Promise<void> {
+  ): Promise<{ committed: boolean }> {
     const db = await this.getDb();
     if (db) {
       const ref = db.collection('interviewSessions').doc(interviewSessionId);
-      await db.runTransaction(async (tx) => {
+      return db.runTransaction(async (tx) => {
         const snap = await tx.get(ref);
-        if (!snap.exists) return;
+        if (!snap.exists) return { committed: false };
         const session = snap.data() as PersistedInterviewSession;
         if (session.evaluationClaimId && session.evaluationClaimId !== claimId) {
-          return;
+          return { committed: false };
         }
         tx.set(
           ref,
@@ -2695,14 +2843,16 @@ export class VerujiDurableStore {
           }),
           { merge: true },
         );
+        return { committed: true };
       });
-      return;
     }
     const session = this.memInterviewSessions.get(interviewSessionId);
-    if (session && (!session.evaluationClaimId || session.evaluationClaimId === claimId)) {
-      session.status = status;
-      if (evaluation) session.evaluation = evaluation;
+    if (!session || (session.evaluationClaimId && session.evaluationClaimId !== claimId)) {
+      return { committed: false };
     }
+    session.status = status;
+    if (evaluation) session.evaluation = evaluation;
+    return { committed: true };
   }
 
   /**
@@ -2758,18 +2908,39 @@ export class VerujiDurableStore {
     deletedCollections.push('users');
     deletedDocCount += 1;
 
-    await db.collection('face_registry').doc(uid).delete();
-    deletedCollections.push('face_registry');
-    deletedDocCount += 1;
+    // P0-01: Bersihkan keanggotaan UID di `face_bucket_locks` sebelum menghapus `face_registry/{uid}`
+    const faceRef = db.collection('face_registry').doc(uid);
+    const faceSnap = await faceRef.get();
+    if (faceSnap.exists) {
+      const bKey = faceSnap.data()?.bucketKey as string | undefined;
+      if (bKey) {
+        const lockRef = db.collection('face_bucket_locks').doc(bKey);
+        await db.runTransaction(async (tx) => {
+          const lSnap = await tx.get(lockRef);
+          if (!lSnap.exists) return;
+          const uids = Array.isArray(lSnap.data()?.uids)
+            ? (lSnap.data()!.uids as string[]).filter((u) => u !== uid)
+            : [];
+          tx.set(lockRef, { uids, updatedAt: new Date().toISOString() }, { merge: true });
+        });
+      }
+      await faceRef.delete();
+      deletedCollections.push('face_registry');
+      deletedDocCount += 1;
+    }
 
     if (email && email.includes('@')) {
-      const emailKey = Buffer.from(email.trim().toLowerCase(), 'utf8').toString('base64url');
-      const emailRef = db.collection('email_registry').doc(emailKey);
-      const emailSnap = await emailRef.get();
-      if (emailSnap.exists && emailSnap.data()?.uid === uid) {
-        await emailRef.delete();
-        deletedCollections.push('email_registry');
-        deletedDocCount += 1;
+      const { canonical, legacyPadded } = canonicalEmailRegistryKeys(email);
+      for (const emailKey of new Set([canonical, legacyPadded])) {
+        const emailRef = db.collection('email_registry').doc(emailKey);
+        const emailSnap = await emailRef.get();
+        if (emailSnap.exists && emailSnap.data()?.uid === uid) {
+          await emailRef.delete();
+          if (!deletedCollections.includes('email_registry')) {
+            deletedCollections.push('email_registry');
+          }
+          deletedDocCount += 1;
+        }
       }
     }
     // Bersihkan juga seluruh entri email_registry lain milik uid (jika pernah ganti email)

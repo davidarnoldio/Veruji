@@ -331,8 +331,10 @@ class _AssessmentScreenState extends State<AssessmentScreen>
             );
             if (!mounted) return;
             // Pulihkan pending draft & pending incident yang tersimpan lokal sebelum force close.
-            final persistedPending =
-                await _pendingSyncStorage.loadForSession(existingId);
+            final persistedPending = await _pendingSyncStorage.loadForSession(
+              existingId,
+              uid: widget.appState.currentUserId,
+            );
             for (final d in persistedPending.drafts) {
               if (d.questionIndex >= 0 &&
                   d.questionIndex < recoveredQuestions.length) {
@@ -473,6 +475,7 @@ class _AssessmentScreenState extends State<AssessmentScreen>
       sessionId: sessionId,
       drafts: drafts,
       incidents: _pendingIncidents,
+      uid: widget.appState.currentUserId,
     );
   }
 
@@ -1175,7 +1178,10 @@ class _AssessmentScreenState extends State<AssessmentScreen>
           : 'Tes Belajar Bab ${widget.levelNode.level}',
     );
     if (session.sessionId != null) {
-      await _pendingSyncStorage.clearForSession(session.sessionId!);
+      await _pendingSyncStorage.clearForSession(
+        session.sessionId!,
+        uid: widget.appState.currentUserId,
+      );
     }
 
     if (!mounted) return;

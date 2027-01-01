@@ -540,7 +540,7 @@ service cloud.firestore {
       allow update: if isOwner(userId) &&
         isValidUser(request.resource.data) &&
         areUserProtectedFieldsUnchanged();
-      allow delete: if isOwner(userId);
+      allow delete: if false;
 
       // User's private job application tracker entries
       match /applications/{appId} {
