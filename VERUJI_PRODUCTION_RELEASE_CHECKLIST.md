@@ -1,24 +1,20 @@
-# VERUJI — Production Release Checklist (V3)
+# VERUJI — Production Release Checklist (V3.1)
 
-> **IMPORTANT:** Do NOT execute production commands below without explicit owner approval and completed staging verification.
+> **IMPORTANT:** Do NOT execute production commands below without explicit owner approval and green CI Emulator Gate.
 
-## 1. Pre-Release Staging & Emulator Gates (Executable Locally / CI)
-1. **Backend Build & Test:**
+## 1. Automated CI & Local Pre-Release Gates
+1. **GitHub Actions Security & Firestore Emulator Gate (`.github/workflows/security-emulator-gate.yml`):**
+   - Automatically runs on `security/**` pushes and PRs to `master` using Temurin Java 25 + Node 22:
+     ```bash
+     npx -y firebase-tools@latest emulators:exec --only firestore --project veruji-gdgoc-app \
+       "npx --prefix backend tsx --test backend/src/firestore_emulator.test.ts"
+     ```
+   - Verifies real Firestore Security Rules (including `users/{userId}` `allow delete: if false`, `selectedTrack`, `attempts`, `interviews`, `face_registry`, `email_registry`, server-only collections), V2 legacy biometric detection, Firestore-backed concurrent biometric & competency locks, and legacy track migration.
+2. **Backend & Flutter Suites:**
    ```bash
    cd backend && npm ci && npm run build && npm test && npm audit --omit=dev
-   ```
-2. **Flutter Analysis, Tests, & Web Release Build:**
-   ```bash
    flutter pub get && flutter analyze && flutter test && flutter build web --release
    ```
-3. **Firestore Security Rules Dry-Run & Emulator Tests (Requires Java + Firebase CLI):**
-   ```bash
-   firebase emulators:exec --only auth,firestore "npm --prefix backend test"
-   ```
-   Verify positive & negative tests for owner, non-owner, unauthenticated, unverified, `selectedTrack` write denial, `attempts`/`interviews` write denial, and `email_registry` write denial.
-4. **Firestore-Backed Concurrency Verification (Staging / Emulator):**
-   - Run parallel duplicate biometric enrollment (`POST /api/biometrics/enroll`) against Firestore to confirm `face_bucket_locks` serializes and permits at most 1 winner.
-   - Run parallel competency session generation (`POST /api/assessment/generate`) to confirm `activeCompetencyLocks` permits at most 1 active session.
 
 ## 2. Environment Variables Required (Vercel — Names Only, Never Commit Values)
 - `GEMINI_API_KEY`

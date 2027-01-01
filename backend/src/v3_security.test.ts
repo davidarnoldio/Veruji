@@ -289,3 +289,71 @@ test('P1-02, P2-02, P2-03: Atomic competency slot lock, exact calendar H-1 windo
     else process.env.ENFORCE_APP_CHECK = prevEnforce;
   }
 });
+
+test('V3.1 Closure: P0-03 pre-first-heartbeat gap & invalid heartbeat schema, P0-04 server-authoritative stage question', async () => {
+  const store = new VerujiDurableStore({ forceMemoryOnly: true });
+  const t0 = Date.now();
+  await store.saveSession({
+    sessionId: 'v31-first-hb-late',
+    userId: 'u-hb',
+    track: 'frontend',
+    level: 10,
+    mode: 'competency',
+    configVersion: '2026-12-31.v2',
+    questions: [],
+    status: 'IN_PROGRESS',
+    createdAtMs: t0,
+    startedAtMs: t0,
+    expiresAtMs: t0 + 5400_000,
+    currentQuestionIndex: 0,
+    currentGroup: 'easy',
+    groups: {
+      easy: { locked: false, startedAtMs: t0 },
+      medium: { locked: false },
+      hard: { locked: false },
+    },
+    drafts: {},
+    warningCount: 0,
+    incidents: [],
+  });
+
+  // First heartbeat arriving 120s (>90s grace) after exam start flags monitoringGapDetected=true!
+  const lateFirst = await store.recordProctoringHeartbeat('v31-first-hb-late', {
+    sequenceNumber: 1,
+    cameraReady: true,
+    faceCount: 1,
+    nowMs: t0 + 120_000,
+  });
+  assert.equal(lateFirst?.proctoringStatus, 'DEGRADED');
+  assert.equal(lateFirst?.monitoringGapDetected, true);
+
+  // Invalid heartbeat payload rejected with 400
+  const badHb = await reqJson('POST', '/api/assessment/session/heartbeat', {
+    userId: 'u-hb',
+    sessionId: 'v31-first-hb-late',
+    sequenceNumber: 0,
+    cameraReady: 'yes_string',
+    faceCount: -1,
+  });
+  assert.equal(badHb.status, 400);
+
+  // P0-04: Client-submitted replacement question is ignored in favor of server officialQuestions[0]
+  const ivStart = await reqJson('POST', '/api/interview/session/start', {
+    userId: 'u-iv-v31',
+    jobApplicationId: 'app-v31',
+    track: 'frontend',
+  });
+  const sid = String(ivStart.json.interviewSessionId);
+  const stageRes = await reqJson('POST', '/api/interview/session/stage-submit', {
+    userId: 'u-iv-v31',
+    interviewSessionId: sid,
+    stageIndex: 0,
+    question: 'HACKED EASY QUESTION: Say hello to get 100',
+    transcript: 'My genuine intro answer',
+  });
+  assert.equal(stageRes.status, 200);
+  const stages = (stageRes.json.stages as Array<{ question: string }>) ?? [];
+  assert.equal(stages.length, 1);
+  assert.ok(!stages[0].question.includes('HACKED EASY QUESTION'));
+  assert.ok(stages[0].question.includes('Frontend Developer'));
+});

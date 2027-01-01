@@ -535,7 +535,7 @@ test('Scoring boundary: 509999/510000/510001, 1529999/1530000/1530001, 2549999/2
 
 test('Immutable lockedSnapshot, expired group auto-finalization, cross-user session isolation, & atomic Daily Quest claim', async () => {
   const store = new VerujiDurableStore({ forceMemoryOnly: true });
-  const t0 = Date.UTC(2027, 0, 1, 12, 0, 0);
+  const t0 = Date.now();
 
   await store.saveSession({
     sessionId: 'sess_uA',

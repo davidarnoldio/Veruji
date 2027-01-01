@@ -166,6 +166,44 @@ export type IdentityState =
   | 'revoked'
   | 'disabled';
 
+export type CanonicalCareerTrack = 'frontend' | 'backend' | 'mobile' | 'uiux';
+
+/**
+ * P0-02 & P0-04: Normalisasi bidang karier kanonik yang ketat (tanpa substring matching).
+ */
+export function normalizeCanonicalTrack(raw: unknown): CanonicalCareerTrack | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.trim().toLowerCase();
+  if (cleaned === 'frontend' || cleaned === 'frontend developer' || cleaned === 'front-end') {
+    return 'frontend';
+  }
+  if (cleaned === 'backend' || cleaned === 'backend developer' || cleaned === 'back-end') {
+    return 'backend';
+  }
+  if (cleaned === 'mobile' || cleaned === 'mobile developer' || cleaned === 'mobile app developer') {
+    return 'mobile';
+  }
+  if (cleaned === 'uiux' || cleaned === 'ui/ux' || cleaned === 'ui/ux designer' || cleaned === 'ui-ux') {
+    return 'uiux';
+  }
+  return null;
+}
+
+/**
+ * P1-05: Format kunci kanonik email_registry (unpadded Base64URL) + kunci legacy padded
+ * untuk rekonsiliasi & pembersihan akun tanpa konflik representasi.
+ */
+export function canonicalEmailRegistryKeys(email: string): {
+  canonical: string;
+  legacyPadded: string;
+} {
+  const normalized = email.trim().toLowerCase();
+  const canonical = Buffer.from(normalized, 'utf8').toString('base64url');
+  const padLen = (4 - (canonical.length % 4)) % 4;
+  const legacyPadded = padLen === 0 ? canonical : `${canonical}${'='.repeat(padLen)}`;
+  return { canonical, legacyPadded };
+}
+
 // =========================================================================
 // SEC-003 / AI Security: Runtime Validation for Gemini Grading Responses
 // =========================================================================

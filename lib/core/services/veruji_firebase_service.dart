@@ -238,25 +238,10 @@ class VerujiFirebaseService {
     return false;
   }
 
-  /// Mencatat keberadaan email terdaftar di `email_registry/{key}` agar login
-  /// dapat membedakan "akun tidak ditemukan" dengan "kata sandi salah".
+  /// P1-05 / SEC-009: `email_registry` kini dikelola eksklusif oleh backend Admin SDK
+  /// (`upsertEmailRegistryAdmin` & `deleteAllUserDataAdmin`) untuk mencegah manipulasi klien.
   Future<void> registerEmailInRegistry(String uid, String email) async {
-    final db = _db;
-    final normalized = email.trim().toLowerCase();
-    if (db == null || uid.isEmpty || !normalized.contains('@')) return;
-    try {
-      await db
-          .collection('email_registry')
-          .doc(emailRegistryKey(normalized))
-          .set(
-        {
-          'uid': uid,
-          'exists': true,
-          'updatedAt': FieldValue.serverTimestamp(),
-        },
-        SetOptions(merge: true),
-      );
-    } catch (_) {}
+    return;
   }
 
   /// Menyimpan tanda tangan rasio wajah (tanpa foto/PII) di `face_registry/{uid}`
