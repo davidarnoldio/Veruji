@@ -95,6 +95,8 @@ class _OtpVerificationScreenState extends State<OtpVerificationScreen> {
     final result = await widget.otpService.verifyOtp(
       challengeId: _challenge.challengeId,
       code: code,
+      target: _challenge.target,
+      purpose: widget.isRegistration ? 'register' : 'forgot_password',
     );
 
     if (!mounted) return;
@@ -109,6 +111,11 @@ class _OtpVerificationScreenState extends State<OtpVerificationScreen> {
         _shakeRevision += 1;
       });
       return;
+    }
+
+    if (result.verificationProof != null &&
+        result.verificationProof!.isNotEmpty) {
+      widget.appState.setPendingEmailVerificationProof(result.verificationProof);
     }
 
     setState(() => _isVerified = true);

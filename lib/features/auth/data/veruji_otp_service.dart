@@ -45,6 +45,7 @@ class OtpVerifyResult {
   const OtpVerifyResult({
     required this.verified,
     required this.remainingAttempts,
+    this.verificationProof,
     this.errorMessage,
     this.isExpired = false,
     this.isLockedOut = false,
@@ -52,6 +53,7 @@ class OtpVerifyResult {
 
   final bool verified;
   final int remainingAttempts;
+  final String? verificationProof;
   final String? errorMessage;
   final bool isExpired;
   final bool isLockedOut;
@@ -176,10 +178,13 @@ class VerujiOtpService {
     }
   }
 
-  /// Memverifikasi kode OTP 6 digit (cek kedaluwarsa 5 menit & maksimal 5 percobaan).
+  /// Memverifikasi kode OTP 6 digit (cek kedaluwarsa 5 menit, maksimal 5 percobaan,
+  /// serta kecocokan target email & purpose di server).
   Future<OtpVerifyResult> verifyOtp({
     required String challengeId,
     required String code,
+    String? target,
+    String? purpose,
   }) async {
     final cleaned = code.replaceAll(RegExp(r'\D'), '');
     if (cleaned.length != 6) {
@@ -206,6 +211,10 @@ class VerujiOtpService {
             body: jsonEncode({
               'challengeId': challengeId,
               'code': cleaned,
+              if (target != null && target.trim().isNotEmpty)
+                'target': target.trim().toLowerCase(),
+              if (purpose != null && purpose.trim().isNotEmpty)
+                'purpose': purpose.trim(),
             }),
           )
           .timeout(const Duration(seconds: 15));
@@ -214,6 +223,7 @@ class VerujiOtpService {
       return OtpVerifyResult(
         verified: body['verified'] == true,
         remainingAttempts: (body['remainingAttempts'] as num?)?.toInt() ?? 0,
+        verificationProof: body['verificationProof'] as String?,
         errorMessage: body['error'] as String?,
         isExpired: body['expired'] == true,
         isLockedOut: body['lockedOut'] == true,
