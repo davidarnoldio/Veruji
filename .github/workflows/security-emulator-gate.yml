@@ -1,0 +1,42 @@
+name: VERUJI Security & Firestore Emulator Gate
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches:
+      - 'security/**'
+
+jobs:
+  backend-security-and-emulator:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: backend/package-lock.json
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci
+
+      - name: Build & run unit/HTTP security tests
+        working-directory: backend
+        run: npm run build && npm test
+
+      - name: Audit production dependencies
+        working-directory: backend
+        run: npm audit --omit=dev
+
+      - name: Run Firestore Rules & Firestore-backed Concurrency Tests (Emulator)
+        run: |
+          npx -y firebase-tools@latest emulators:exec --only firestore --project veruji-gdgoc-app \
+            "npx --prefix backend tsx --test backend/src/firestore_emulator.test.ts"
