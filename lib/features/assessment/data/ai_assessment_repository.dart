@@ -83,6 +83,7 @@ enum DraftSaveStatus {
   staleRevisionIgnored,
   revisionConflict,
   groupLocked,
+  deadlinePassed,
   sessionNotFound,
   networkError,
 }
@@ -509,6 +510,9 @@ class AiAssessmentRepository {
         );
       }
       if (res.statusCode == 409) {
+        if (reason == 'deadline_passed') {
+          return const DraftSaveOutcome(status: DraftSaveStatus.deadlinePassed);
+        }
         return DraftSaveOutcome(
           status: reason == 'group_locked'
               ? DraftSaveStatus.groupLocked
@@ -1139,6 +1143,8 @@ class AiAssessmentRepository {
             practiceRecommendation: data['practiceRecommendation'] as String?,
             cameraFocusMeasured: hasCamera,
             isMeasurementIncomplete: false,
+            evaluationStatus:
+                (data['evaluationStatus'] as String?) ?? 'EVALUATED',
             jobApplicationId: jobApplicationId,
             completedAtUtc: data['completedAtUtc'] is String
                 ? DateTime.tryParse(data['completedAtUtc'] as String)?.toUtc()
@@ -1160,10 +1166,11 @@ class AiAssessmentRepository {
       cameraFocusScore: cameraFocusPercent ?? 0,
       cameraFocusMeasured: cameraFocusPercent != null,
       isMeasurementIncomplete: true,
+      evaluationStatus: 'PENDING_EVALUATION',
       jobApplicationId: jobApplicationId,
       completedAtUtc: DateTime.now().toUtc(),
       feedback:
-          'Transkrip jawaban kamu sudah tersimpan, namun layanan evaluasi AI sedang tidak tersedia. Indikator skor belum tersedia hingga penilaian ulang dilakukan.',
+          'Transkrip jawaban kamu sudah tersimpan, namun evaluasi AI sedang tertunda. Ketuk coba evaluasi kembali tanpa mengulang wawancara.',
     );
   }
 

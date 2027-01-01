@@ -309,12 +309,14 @@ class InterviewEvaluation {
     this.practiceRecommendation,
     this.cameraFocusMeasured = true,
     this.isMeasurementIncomplete = false,
+    String? evaluationStatus,
     this.jobApplicationId,
     this.trackId,
     this.sessionId,
     this.competencySessionId,
     this.completedAtUtc,
-  });
+  }) : evaluationStatus = evaluationStatus ??
+            (isMeasurementIncomplete ? 'PENDING_EVALUATION' : 'EVALUATED');
 
   final String question;
   final String transcript;
@@ -329,11 +331,15 @@ class InterviewEvaluation {
   final String? practiceRecommendation;
   final bool cameraFocusMeasured;
   final bool isMeasurementIncomplete;
+  final String evaluationStatus;
   final String? jobApplicationId;
   final String? trackId;
   final String? sessionId;
   final String? competencySessionId;
   final DateTime? completedAtUtc;
+
+  bool get isOfficiallyEvaluated =>
+      !isMeasurementIncomplete && evaluationStatus == 'EVALUATED';
 
   Map<String, dynamic> toJson() => {
         if (jobApplicationId != null) 'jobApplicationId': jobApplicationId,
@@ -354,10 +360,12 @@ class InterviewEvaluation {
         'practiceRecommendation': practiceRecommendation,
         'cameraFocusMeasured': cameraFocusMeasured,
         'isMeasurementIncomplete': isMeasurementIncomplete,
+        'evaluationStatus': evaluationStatus,
         'completedAtUtc': completedAtUtc?.toIso8601String(),
       };
 
   factory InterviewEvaluation.fromJson(Map<String, dynamic> json) {
+    final incomplete = json['isMeasurementIncomplete'] == true;
     return InterviewEvaluation(
       question: (json['question'] as String?) ?? '',
       transcript: (json['transcript'] as String?) ?? '',
@@ -379,7 +387,9 @@ class InterviewEvaluation {
       betterAnswerExample: json['betterAnswerExample'] as String?,
       practiceRecommendation: json['practiceRecommendation'] as String?,
       cameraFocusMeasured: json['cameraFocusMeasured'] != false,
-      isMeasurementIncomplete: json['isMeasurementIncomplete'] == true,
+      isMeasurementIncomplete: incomplete,
+      evaluationStatus: (json['evaluationStatus'] as String?) ??
+          (incomplete ? 'PENDING_EVALUATION' : 'EVALUATED'),
       jobApplicationId: json['jobApplicationId'] as String?,
       trackId: json['trackId'] as String?,
       sessionId: json['sessionId'] as String?,

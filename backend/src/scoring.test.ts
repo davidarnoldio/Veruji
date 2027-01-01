@@ -549,12 +549,17 @@ test('Immutable lockedSnapshot, expired group auto-finalization, cross-user sess
 
   // Start easy, save draft Q1, biarkan Q2 kosong, lalu lewat deadline -> auto-finalize!
   await store.startGroup('sess_uA', 'easy', t0);
-  await store.saveDraft('sess_uA', {
-    questionId: 'sess_q1',
-    answer: 'Jawaban resmi Q1',
-    revision: 1,
-    updatedAtMs: t0 + 10_000,
-  });
+  await store.saveDraft(
+    'sess_uA',
+    {
+      questionId: 'sess_q1',
+      answer: 'Jawaban resmi Q1',
+      revision: 1,
+      updatedAtMs: t0 + 10_000,
+    },
+    0,
+    t0 + 10_000,
+  );
 
   const finalized = await store.finalizeExpiredGroups('sess_uA', t0 + 700_000);
   assert.ok(finalized);
@@ -644,4 +649,72 @@ test('Durable OTP single-use verification, lockout, rate limit, & user seen ques
   await store.appendUserSeenPrompts('uid_1:frontend:competency:app_1', ['Soal A', 'Soal B']);
   const seen = await store.getUserSeenPrompts('uid_1:frontend:competency:app_1');
   assert.deepEqual(seen, ['Soal A', 'Soal B']);
+});
+
+test('Deadline validation: saveDraft & submitGroup reject post-deadline answers and keep only valid pre-deadline drafts', async () => {
+  const store = new VerujiDurableStore({ forceMemoryOnly: true });
+  const t0 = Date.UTC(2027, 0, 1, 14, 0, 0);
+  await store.saveSession({
+    sessionId: 'sess_deadline',
+    userId: 'uid_dl',
+    track: 'backend',
+    level: 6,
+    mode: 'competency',
+    configVersion: COMPETENCY_CONFIG.version,
+    jobApplicationId: 'app_dl',
+    questions: makeValid8Questions(),
+    status: 'READY',
+    createdAtMs: t0,
+    expiresAtMs: t0 + 3 * 3600_000,
+    currentQuestionIndex: 0,
+    currentGroup: 'easy',
+    groups: {
+      easy: { locked: false },
+      medium: { locked: false },
+      hard: { locked: false },
+    },
+    drafts: {},
+    warningCount: 0,
+    incidents: [],
+  });
+
+  // Start easy group -> deadline = t0 + 600_000 ms
+  await store.startGroup('sess_deadline', 'easy', t0);
+
+  // Draft Q1 diterima SEBELUM deadline -> sah!
+  const beforeDl = await store.saveDraft(
+    'sess_deadline',
+    { questionId: 'sess_q1', answer: 'Draft sah sebelum deadline', revision: 1, updatedAtMs: t0 + 100_000 },
+    0,
+    t0 + 100_000,
+  );
+  assert.equal(beforeDl.saved, true);
+
+  // Draft Q2 diterima SETELAH deadline (t0 + 600_001 ms) -> WAJIB ditolak!
+  const afterDl = await store.saveDraft(
+    'sess_deadline',
+    { questionId: 'sess_q2', answer: 'Draft telat setelah deadline', revision: 1, updatedAtMs: t0 + 600_001 },
+    1,
+    t0 + 600_001,
+  );
+  assert.equal(afterDl.saved, false);
+  assert.equal(afterDl.reason, 'deadline_passed');
+
+  // submitGroup setelah deadline dengan payload jawaban telat -> WAJIB abaikan payload telat!
+  // Q1 pakai draft sah sebelum deadline, Q2 tetap kosong ""!
+  const lockedEasy = await store.submitGroup(
+    'sess_deadline',
+    'easy',
+    [
+      { questionId: 'sess_q1', answer: 'Coba ubah Q1 setelah deadline', revision: 99 },
+      { questionId: 'sess_q2', answer: 'Coba sisipkan Q2 setelah deadline', revision: 99 },
+    ],
+    t0 + 605_000,
+  );
+  assert.ok(lockedEasy);
+  assert.equal(lockedEasy.locked, true);
+  assert.equal(lockedEasy.timedOut, true);
+  assert.equal(lockedEasy.officialElapsedMs, 600_000);
+  assert.equal(lockedEasy.lockedSnapshot?.['sess_q1']?.answer, 'Draft sah sebelum deadline');
+  assert.equal(lockedEasy.lockedSnapshot?.['sess_q2']?.answer, '');
 });

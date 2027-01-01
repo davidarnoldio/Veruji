@@ -328,15 +328,11 @@ export class VerujiDurableStore {
   }
 
   /**
-   * Di lingkungan produksi, Firestore wajib aktif kecuali secara eksplisit
-   * diizinkan melalui `ALLOW_MEMORY_STORE_IN_PROD=true` (untuk staging/demo).
+   * Di lingkungan produksi, Firestore WAJIB aktif untuk seluruh proses resmi.
+   * Tidak ada fallback memory storage di production.
    */
   get isDurableWriteBlockedInProduction(): boolean {
-    return (
-      this.isProductionEnvironment &&
-      !this.isFirestoreBacked &&
-      process.env.ALLOW_MEMORY_STORE_IN_PROD !== 'true'
-    );
+    return this.isProductionEnvironment && !this.isFirestoreBacked;
   }
 
   get statusSummary(): {
@@ -442,6 +438,7 @@ export class VerujiDurableStore {
 
   /**
    * Penyimpanan draft jawaban secara atomik (Firestore Transaction + targeted field update):
+   * - Validasi deadline server: tolak draft jika `nowMs > deadlineAtMs` (`deadline_passed`)
    * - Revision lebih kecil -> abaikan (stale_revision_ignored)
    * - Revision sama & isi sama -> idempotent_retry (sukses)
    * - Revision sama & isi berbeda -> revision_conflict (tolak, jangan timpa diam-diam!)
@@ -451,8 +448,12 @@ export class VerujiDurableStore {
     sessionId: string,
     draft: AnswerDraftRecord,
     currentQuestionIndex?: number,
+    nowMs: number = Date.now(),
   ): Promise<{ saved: boolean; persisted: boolean; conflict?: boolean; reason?: string }> {
-    const cleanDraft = stripUndefinedForFirestore(draft);
+    const cleanDraft = stripUndefinedForFirestore({
+      ...draft,
+      updatedAtMs: nowMs,
+    });
     const db = await this.getDb();
     if (db) {
       const ref = db.collection('assessmentSessions').doc(sessionId);
@@ -462,8 +463,12 @@ export class VerujiDurableStore {
         const session = snap.data() as PersistedAssessmentSession;
         const q = session.questions.find((item) => item.id === cleanDraft.questionId);
         if (!q) return { saved: false, reason: 'question_not_found' };
-        if (session.groups[q.difficulty]?.locked) {
+        const grp = session.groups[q.difficulty];
+        if (grp?.locked) {
           return { saved: false, reason: 'group_locked' };
+        }
+        if (grp?.deadlineAtMs && nowMs > grp.deadlineAtMs) {
+          return { saved: false, reason: 'deadline_passed' };
         }
         const existing = session.drafts?.[cleanDraft.questionId];
         if (existing) {
@@ -505,8 +510,12 @@ export class VerujiDurableStore {
     if (!session) return { saved: false, persisted: false, reason: 'session_not_found' };
     const q = session.questions.find((item) => item.id === cleanDraft.questionId);
     if (!q) return { saved: false, persisted: false, reason: 'question_not_found' };
-    if (session.groups[q.difficulty]?.locked) {
+    const grp = session.groups[q.difficulty];
+    if (grp?.locked) {
       return { saved: false, persisted: false, reason: 'group_locked' };
+    }
+    if (grp?.deadlineAtMs && nowMs > grp.deadlineAtMs) {
+      return { saved: false, persisted: false, reason: 'deadline_passed' };
     }
     const existing = session.drafts[cleanDraft.questionId];
     if (existing) {
@@ -775,13 +784,25 @@ export class VerujiDurableStore {
 
       for (const q of groupQuestions) {
         const existingDraft = session.drafts?.[q.id];
+        const validPreDeadlineDraft =
+          existingDraft && existingDraft.updatedAtMs <= deadlineMs
+            ? existingDraft
+            : undefined;
         const incoming = incomingById.get(q.id);
-        // Jika melewati deadline, hanya terima draft yang sudah diterima server sebelum/saat deadline
-        // atau jawaban masuk bila memang belum ada draft server.
+
+        // ATURAN KETAT DEADLINE:
+        // - Jika sudah melewati deadline (`isTimedOut`), TOLAK seluruh jawaban baru dari request!
+        //   Gunakan HANYA draft sah yang diterima server sebelum/saat deadline.
+        //   Jika tidak ada draft sah, pertahankan jawaban kosong "".
         let chosenAnswer = '';
         let chosenRev = 0;
-        if (existingDraft && incoming) {
-          if (incoming.revision >= existingDraft.revision && !isTimedOut) {
+        if (isTimedOut) {
+          if (validPreDeadlineDraft) {
+            chosenAnswer = validPreDeadlineDraft.answer;
+            chosenRev = validPreDeadlineDraft.revision;
+          }
+        } else if (existingDraft && incoming) {
+          if (incoming.revision >= existingDraft.revision) {
             chosenAnswer = incoming.answer;
             chosenRev = incoming.revision;
           } else {
@@ -1494,6 +1515,176 @@ export class VerujiDurableStore {
         ? (appData!.dailyQuestCompletedDatesUtc as string[])
         : [],
     };
+  }
+
+  /**
+   * Penulisan resmi hasil Tes Belajar / Tes Kompeten oleh backend (Admin SDK)
+   * sehingga klien tidak perlu memodifikasi field terlindungi (`bestScores`,
+   * `competencyPassed`, `latestCompetencyScore`, `unlockedLevel`) secara langsung.
+   */
+  async writeOfficialAssessmentOutcome(params: {
+    uid: string;
+    session: PersistedAssessmentSession;
+    actualScore: number;
+    passed: boolean;
+    disqualified: boolean;
+    completedAtUtc: string;
+  }): Promise<{ persisted: boolean }> {
+    const db = await this.getDb();
+    if (!db || !params.uid || params.uid === 'anonymous') {
+      return { persisted: false };
+    }
+    const { uid, session, actualScore, passed, disqualified, completedAtUtc } = params;
+    if (session.mode === 'competency') {
+      if (!session.jobApplicationId) return { persisted: true };
+      const appRef = db
+        .collection('users')
+        .doc(uid)
+        .collection('applications')
+        .doc(session.jobApplicationId);
+      await db.runTransaction(async (tx) => {
+        const snap = await tx.get(appRef);
+        if (!snap.exists) return;
+        const data = snap.data() ?? {};
+        const prevBest =
+          typeof data.latestCompetencyScore === 'number'
+            ? data.latestCompetencyScore
+            : null;
+        const nextBest =
+          prevBest === null ? actualScore : Math.max(prevBest, actualScore);
+        const passedOfficial = !disqualified && passed && actualScore >= 90;
+        const nextPassed = data.competencyPassed === true || passedOfficial;
+        tx.set(
+          appRef,
+          stripUndefinedForFirestore({
+            competencyPassed: nextPassed,
+            latestCompetencyScore: nextBest,
+            competencyCompletedAtUtc: passedOfficial
+              ? (data.competencyCompletedAtUtc ?? completedAtUtc)
+              : data.competencyCompletedAtUtc,
+            updatedAt: completedAtUtc,
+          }),
+          { merge: true },
+        );
+      });
+      return { persisted: true };
+    }
+
+    // Tes Belajar: perbarui bestScores & unlockedLevel secara resmi di users/{uid}
+    const userRef = db.collection('users').doc(uid);
+    await db.runTransaction(async (tx) => {
+      const snap = await tx.get(userRef);
+      const data = snap.exists ? (snap.data() ?? {}) : {};
+      const bestScores: Record<string, number> = {
+        ...((data.bestScores as Record<string, number>) ?? {}),
+      };
+      const lvlKey = String(session.level);
+      const prevScore = Number(bestScores[lvlKey] ?? 0);
+      const roundedScore = Math.round(actualScore);
+      if (roundedScore > prevScore) {
+        bestScores[lvlKey] = roundedScore;
+      }
+      const prevUnlocked = Number(data.unlockedLevel ?? 1);
+      const nextUnlocked =
+        !disqualified && passed && session.level >= prevUnlocked && prevUnlocked < 10
+          ? Math.min(10, session.level + 1)
+          : prevUnlocked;
+      tx.set(
+        userRef,
+        stripUndefinedForFirestore({
+          bestScores,
+          unlockedLevel: nextUnlocked,
+          updatedAt: completedAtUtc,
+        }),
+        { merge: true },
+      );
+    });
+    return { persisted: true };
+  }
+
+  /**
+   * Penulisan resmi evaluasi wawancara oleh backend (Admin SDK).
+   * Hanya menandai `interviewCompleted = true` & menghitung `firstDailyQuestAvailableAtUtc`
+   * apabila `evaluationStatus === 'EVALUATED'`.
+   */
+  async writeOfficialInterviewOutcome(params: {
+    uid: string;
+    jobApplicationId: string;
+    evaluation: Record<string, unknown>;
+    evaluationStatus: 'EVALUATED' | 'PENDING_EVALUATION';
+    completedAtUtc: string;
+  }): Promise<{ persisted: boolean; firstDailyQuestAvailableAtUtc?: string }> {
+    const db = await this.getDb();
+    if (!db || !params.uid || params.uid === 'anonymous' || !params.jobApplicationId) {
+      return { persisted: false };
+    }
+    const { uid, jobApplicationId, evaluation, evaluationStatus, completedAtUtc } = params;
+    const ivRef = db
+      .collection('users')
+      .doc(uid)
+      .collection('interviews')
+      .doc(jobApplicationId);
+    await ivRef.set(
+      stripUndefinedForFirestore({
+        ...evaluation,
+        jobApplicationId,
+        evaluationStatus,
+        completedAtUtc,
+        updatedAt: completedAtUtc,
+      }),
+      { merge: true },
+    );
+
+    if (evaluationStatus !== 'EVALUATED') {
+      return { persisted: true };
+    }
+
+    const appRef = db
+      .collection('users')
+      .doc(uid)
+      .collection('applications')
+      .doc(jobApplicationId);
+    let computedFirstAvail: string | undefined;
+    await db.runTransaction(async (tx) => {
+      const snap = await tx.get(appRef);
+      if (!snap.exists) return;
+      const data = snap.data() ?? {};
+      const existingFirst = data.firstDailyQuestAvailableAtUtc as string | undefined;
+      if (existingFirst) {
+        computedFirstAvail = existingFirst;
+      } else if (data.competencyPassed === true) {
+        const compTime =
+          typeof data.competencyCompletedAtUtc === 'string'
+            ? Date.parse(data.competencyCompletedAtUtc)
+            : 0;
+        const ivTime = Date.parse(completedAtUtc);
+        const latestMs = Math.max(compTime || 0, ivTime || Date.now());
+        const latestDate = new Date(latestMs);
+        const nextUtcMidnight = new Date(
+          Date.UTC(
+            latestDate.getUTCFullYear(),
+            latestDate.getUTCMonth(),
+            latestDate.getUTCDate() + 1,
+            0,
+            0,
+            0,
+            0,
+          ),
+        );
+        computedFirstAvail = nextUtcMidnight.toISOString();
+      }
+      tx.set(
+        appRef,
+        stripUndefinedForFirestore({
+          interviewCompleted: true,
+          interviewCompletedAtUtc: data.interviewCompletedAtUtc ?? completedAtUtc,
+          firstDailyQuestAvailableAtUtc: computedFirstAvail,
+          updatedAt: completedAtUtc,
+        }),
+        { merge: true },
+      );
+    });
+    return { persisted: true, firstDailyQuestAvailableAtUtc: computedFirstAvail };
   }
 }
 

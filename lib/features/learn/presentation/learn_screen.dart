@@ -4,6 +4,9 @@ import 'package:langkah_karier/app/state/app_state.dart';
 import 'package:langkah_karier/app/state/proposal_models.dart';
 import 'package:langkah_karier/app/theme/app_colors.dart';
 import 'package:langkah_karier/core/widgets/editorial_stagger.dart';
+import 'package:langkah_karier/features/assessment/data/ai_assessment_repository.dart';
+import 'package:langkah_karier/features/assessment/domain/question.dart';
+import 'package:langkah_karier/features/assessment/presentation/assessment_result_screen.dart';
 import 'package:langkah_karier/features/cv_analysis/presentation/cv_analysis_screen.dart';
 import 'package:langkah_karier/features/cv_analysis/presentation/track_confirmation_screen.dart';
 import 'package:langkah_karier/features/learn/presentation/chapter_test_screen.dart';
@@ -306,19 +309,25 @@ class LearnScreen extends StatelessWidget {
                         vertical: 6,
                       ),
                       decoration: BoxDecoration(
-                        color: attempt.passed
-                            ? AppColors.softGreen
-                            : AppColors.dangerSoft,
+                        color: attempt.pendingGrading
+                            ? AppColors.surfaceSubtle
+                            : (attempt.passed
+                                ? AppColors.softGreen
+                                : AppColors.dangerSoft),
                         borderRadius: BorderRadius.circular(999),
                       ),
                       child: Text(
-                        'Skor ${attempt.score}',
+                        attempt.pendingGrading
+                            ? 'Pending'
+                            : 'Skor ${attempt.score}',
                         style: TextStyle(
                           fontSize: 13,
                           fontWeight: FontWeight.w700,
-                          color: attempt.passed
-                              ? AppColors.primaryInk
-                              : AppColors.onDangerContainer,
+                          color: attempt.pendingGrading
+                              ? AppColors.textPrimary
+                              : (attempt.passed
+                                  ? AppColors.primaryInk
+                                  : AppColors.onDangerContainer),
                         ),
                       ),
                     ),
@@ -326,11 +335,22 @@ class LearnScreen extends StatelessWidget {
                 ),
                 const SizedBox(height: 6),
                 Text(
-                  attempt.passed
-                      ? 'Lulus · ${attempt.items.length} soal dievaluasi'
-                      : 'Belum lulus · Pelajari saran perbaikan AI di bawah',
+                  attempt.pendingGrading
+                      ? 'Penilaian tertunda. Kamu dapat mencoba kembali tanpa mengulang tes.'
+                      : (attempt.passed
+                          ? 'Lulus · ${attempt.items.length} soal dievaluasi'
+                          : 'Belum lulus · Pelajari saran perbaikan AI di bawah'),
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
+                if (attempt.pendingGrading &&
+                    attempt.sessionId != null &&
+                    attempt.sessionId!.isNotEmpty) ...[
+                  const SizedBox(height: 14),
+                  _HistoryRetryGradingButton(
+                    appState: appState,
+                    attempt: attempt,
+                  ),
+                ],
                 const SizedBox(height: 18),
                 if (attempt.items.isEmpty)
                   const Text(
@@ -350,6 +370,147 @@ class LearnScreen extends StatelessWidget {
           },
         );
       },
+    );
+  }
+}
+
+class _HistoryRetryGradingButton extends StatefulWidget {
+  const _HistoryRetryGradingButton({
+    required this.appState,
+    required this.attempt,
+  });
+
+  final AppState appState;
+  final AssessmentAttemptHistory attempt;
+
+  @override
+  State<_HistoryRetryGradingButton> createState() =>
+      _HistoryRetryGradingButtonState();
+}
+
+class _HistoryRetryGradingButtonState extends State<_HistoryRetryGradingButton> {
+  bool _retrying = false;
+
+  Future<void> _retry() async {
+    if (_retrying) return;
+    final sessionId = widget.attempt.sessionId;
+    if (sessionId == null || sessionId.isEmpty) return;
+
+    setState(() => _retrying = true);
+    final recovery = await widget.appState.aiRepository.recoverSessionDetailed(
+      sessionId,
+      userId: widget.appState.userEmail,
+    );
+    final rawQs = (recovery.data?['questions'] as List<dynamic>? ?? const []);
+    final questions = rawQs.isNotEmpty
+        ? rawQs.map((item) {
+            final map = item as Map<String, dynamic>;
+            final diffRaw = (map['difficulty'] as String?) ?? 'medium';
+            final diff = QuestionDifficulty.values
+                    .where((d) => d.name == diffRaw)
+                    .firstOrNull ??
+                QuestionDifficulty.medium;
+            return AssessmentQuestion(
+              id: (map['id'] as String?) ?? 'q',
+              topic: (map['topic'] as String?) ?? 'Umum',
+              type: (map['type'] as String?) == 'syntaxCompletion'
+                  ? QuestionType.syntaxCompletion
+                  : QuestionType.essay,
+              difficulty: diff,
+              prompt: (map['prompt'] as String?) ?? '',
+              hint: (map['hint'] as String?) ?? '',
+              expectedKeywords: const <String>[],
+            );
+          }).toList(growable: false)
+        : widget.attempt.items
+            .asMap()
+            .entries
+            .map(
+              (e) => AssessmentQuestion(
+                id: '${sessionId}_q${e.key + 1}',
+                topic: e.value.topic,
+                type: QuestionType.essay,
+                difficulty: QuestionDifficulty.medium,
+                prompt: e.value.prompt,
+                hint: '',
+                expectedKeywords: const <String>[],
+              ),
+            )
+            .toList(growable: false);
+
+    final records = questions
+        .asMap()
+        .entries
+        .map(
+          (e) => QuestionAnswerRecord(
+            question: e.value,
+            answer: e.key < widget.attempt.items.length
+                ? widget.attempt.items[e.key].userAnswer
+                : '',
+            elapsed: Duration.zero,
+            isCorrect: false,
+            isSlow: false,
+            timedOut: false,
+          ),
+        )
+        .toList(growable: false);
+
+    final isCompetency = widget.attempt.jobApplicationId != null ||
+        widget.attempt.modeLabel.toLowerCase().contains('kompeten');
+    final retried = await widget.appState.aiRepository.gradeSession(
+      session: GeneratedAssessmentSession(
+        sessionId: sessionId,
+        questions: questions,
+        isFromAiBackend: true,
+      ),
+      records: records,
+      level: widget.attempt.level,
+      isFinalCompetencyExam: isCompetency,
+      jobApplicationId: widget.attempt.jobApplicationId,
+      companyName: widget.attempt.companyName,
+      position: widget.attempt.position,
+      requirementsSnapshot: widget.attempt.requirementsSnapshot,
+    );
+
+    if (!mounted) return;
+    setState(() => _retrying = false);
+    if (retried.pendingGrading) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            retried.pendingMessage ??
+                'Penilaian masih tertunda. Coba lagi sebentar lagi.',
+          ),
+        ),
+      );
+      return;
+    }
+
+    await widget.appState.recordAssessmentResult(retried);
+    if (!mounted) return;
+    Navigator.of(context).pop();
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => AssessmentResultScreen(
+          appState: widget.appState,
+          result: retried,
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: double.infinity,
+      child: FilledButton(
+        onPressed: _retrying ? null : _retry,
+        child: Text(
+          _retrying
+              ? 'Penilaian sedang berlangsung...'
+              : 'Coba Penilaian Kembali',
+        ),
+      ),
     );
   }
 }
@@ -404,7 +565,7 @@ class _AttemptHistoryCard extends StatelessWidget {
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        '${_formatDate(attempt.completedAt)} · ${attempt.passed ? 'Lulus' : 'Belum lulus'}',
+                        '${_formatDate(attempt.completedAt)} · ${attempt.pendingGrading ? 'Menunggu Penilaian' : (attempt.passed ? 'Lulus' : 'Belum lulus')}',
                         style: Theme.of(context).textTheme.bodySmall,
                       ),
                     ],

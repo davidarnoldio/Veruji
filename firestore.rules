@@ -13,7 +13,7 @@ rules_version = '2';
 //   - userEmail: string (empty or valid email, 0..254 chars)
 //   - selectedTrack: string | null ('frontend' | 'backend' | 'mobile' | 'uiux')
 //   - isTrackLocked: bool
-//   - unlockedLevel: int (1..10)
+//   - unlockedLevel: int (1..10; on client create must be 1)
 //   - reduceMotion: bool
 //   - dailyQuestCompleted: bool
 //   - lastDailyQuestDurationSec: int | null (0..86400)
@@ -21,7 +21,7 @@ rules_version = '2';
 //   - deviceVerified: bool
 //   - uploadedCvName: string | null (0..255 chars)
 //   - adaptiveDifficulty: string ('easy' | 'medium' | 'hard')
-//   - bestScores: map (max 20 entries, level -> score)
+//   - bestScores: map (max 20 entries, level -> score; server-managed: empty on client create, immutable by client on update)
 //   - trackProgress: map (optional, max 10 entries, per-track independent progress)
 //   - activeCompetencySessions: map | null (optional, max 20 entries, jobAppId -> sessionId)
 //   - retrainTopics: list (max 100 items)
@@ -46,12 +46,12 @@ rules_version = '2';
 //   - isFromAiRecommendation: bool (optional)
 //   - interviewDate: timestamp | ISO-8601 string | null (optional)
 //   - jobAnalysis: map | null (optional, max 15 keys)
-//   - competencyPassed: bool (optional)
-//   - latestCompetencyScore: number | null (optional, 0..100)
+//   - competencyPassed: bool (optional; server-managed: false on client create, immutable by client on update)
+//   - latestCompetencyScore: number | null (optional, 0..100; server-managed: null on client create, immutable by client on update)
 //   - competencyCompletedAtUtc: timestamp | ISO-8601 string | null (optional)
-//   - interviewCompleted: bool (optional)
+//   - interviewCompleted: bool (optional; server-managed: false on client create, immutable by client on update)
 //   - interviewCompletedAtUtc: timestamp | ISO-8601 string | null (optional)
-//   - firstDailyQuestAvailableAtUtc: timestamp | ISO-8601 string | null (optional)
+//   - firstDailyQuestAvailableAtUtc: timestamp | ISO-8601 string | null (optional; server-managed: null on client create, immutable by client on update)
 //   - dailyQuestCompletedDatesUtc: list (optional, max 400 items)
 //   - dailyQuestWeakTopics: list (optional, max 50 items)
 //   - dailyQuestImprovedTopics: list (optional, max 50 items)
@@ -105,6 +105,7 @@ rules_version = '2';
 //   - practiceRecommendation: string | null (optional, 0..3000 chars)
 //   - cameraFocusMeasured: bool (optional)
 //   - isMeasurementIncomplete: bool (optional)
+//   - evaluationStatus: string (optional, 'EVALUATED' | 'PENDING_EVALUATION')
 //   - completedAtUtc: timestamp | ISO-8601 string | null (optional)
 //   - updatedAt: timestamp | ISO-8601 string (optional)
 //
@@ -196,6 +197,15 @@ service cloud.firestore {
     function isValidApplicationStatus(status) {
       return status is string &&
         status in ['waiting', 'interview', 'rejected', 'accepted'];
+    }
+
+    function isValidInterviewEvaluationStatus(status) {
+      return status is string &&
+        status in ['EVALUATED', 'PENDING_EVALUATION'];
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
     }
 
     function isValidList(listVal, maxSize) {
@@ -358,6 +368,20 @@ service cloud.firestore {
         (!('updatedAt' in data) || isValidTimestampOrDateString(data.updatedAt));
     }
 
+    function isValidUserCreate(data) {
+      return (!('bestScores' in data) || (data.bestScores is map && data.bestScores.size() == 0)) &&
+        (!('unlockedLevel' in data) || data.unlockedLevel == 1);
+    }
+
+    function areUserProtectedFieldsUnchanged() {
+      return (!('bestScores' in resource.data) &&
+          (!('bestScores' in request.resource.data) ||
+            request.resource.data.bestScores.size() == 0)) ||
+        (('bestScores' in resource.data) &&
+          ('bestScores' in request.resource.data) &&
+          request.resource.data.bestScores == resource.data.bestScores);
+    }
+
     function isValidApplication(data) {
       return hasRequiredFields([
           'companyName',
@@ -418,9 +442,22 @@ service cloud.firestore {
         (!('updatedAt' in data) || isValidTimestampOrDateString(data.updatedAt));
     }
 
+    function isValidApplicationCreate(data) {
+      return (!('competencyPassed' in data) || data.competencyPassed == false) &&
+        (!('latestCompetencyScore' in data) || data.latestCompetencyScore == null) &&
+        (!('interviewCompleted' in data) || data.interviewCompleted == false) &&
+        (!('firstDailyQuestAvailableAtUtc' in data) || data.firstDailyQuestAvailableAtUtc == null);
+    }
+
     function areApplicationImmutableFieldsUnchanged() {
       return (!('createdAt' in resource.data) || request.resource.data.createdAt == resource.data.createdAt) &&
-        (!('id' in resource.data) || request.resource.data.id == resource.data.id);
+        (!('id' in resource.data) || request.resource.data.id == resource.data.id) &&
+        areImmutableFieldsUnchanged([
+          'competencyPassed',
+          'latestCompetencyScore',
+          'interviewCompleted',
+          'firstDailyQuestAvailableAtUtc'
+        ]);
     }
 
     function isValidAttempt(data) {
@@ -521,6 +558,7 @@ service cloud.firestore {
           'practiceRecommendation',
           'cameraFocusMeasured',
           'isMeasurementIncomplete',
+          'evaluationStatus',
           'completedAtUtc',
           'updatedAt'
         ]) &&
@@ -546,6 +584,7 @@ service cloud.firestore {
           (data.practiceRecommendation is string && data.practiceRecommendation.size() <= 3000)) &&
         (!('cameraFocusMeasured' in data) || data.cameraFocusMeasured is bool) &&
         (!('isMeasurementIncomplete' in data) || data.isMeasurementIncomplete is bool) &&
+        (!('evaluationStatus' in data) || isValidInterviewEvaluationStatus(data.evaluationStatus)) &&
         (!('completedAtUtc' in data) || data.completedAtUtc == null ||
           isValidTimestampOrDateString(data.completedAtUtc)) &&
         (!('updatedAt' in data) || isValidTimestampOrDateString(data.updatedAt));
@@ -586,14 +625,20 @@ service cloud.firestore {
     // User profile & progress state (strictly owner-only due to PII & biometric profile)
     match /users/{userId} {
       allow read: if isOwner(userId);
-      allow create: if isOwner(userId) && isValidUser(request.resource.data);
-      allow update: if isOwner(userId) && isValidUser(request.resource.data);
+      allow create: if isOwner(userId) &&
+        isValidUser(request.resource.data) &&
+        isValidUserCreate(request.resource.data);
+      allow update: if isOwner(userId) &&
+        isValidUser(request.resource.data) &&
+        areUserProtectedFieldsUnchanged();
       allow delete: if isOwner(userId);
 
       // User's private job application tracker entries
       match /applications/{appId} {
         allow read: if isOwner(userId);
-        allow create: if isOwner(userId) && isValidApplication(request.resource.data);
+        allow create: if isOwner(userId) &&
+          isValidApplication(request.resource.data) &&
+          isValidApplicationCreate(request.resource.data);
         allow update: if isOwner(userId) &&
           isValidApplication(request.resource.data) &&
           areApplicationImmutableFieldsUnchanged();

@@ -817,7 +817,7 @@ class AppState extends ChangeNotifier {
       'deviceVerified': _deviceVerified,
       'uploadedCvName': _uploadedCvName,
       'adaptiveDifficulty': _adaptiveDifficulty.name,
-      'bestScores': _bestScores.map((k, v) => MapEntry('$k', v)),
+      // Catatan: `bestScores` dilindungi Firestore Rules dan ditulis resmi oleh backend Admin SDK.
       'trackProgress': _trackProgressMap.map((k, v) => MapEntry(k.name, v.toJson())),
       'retrainTopics': _retrainTopics,
       'reportedQuestionIds': _reportedQuestionIds,
@@ -1027,49 +1027,62 @@ class AppState extends ChangeNotifier {
     _syncToFirestore();
   }
 
-  void completeDailyQuest(
+  Future<bool> completeDailyQuest(
     Duration elapsed, {
     String? applicationId,
     DateTime? serverNowUtc,
-  }) {
+  }) async {
     final nowUtc = (serverNowUtc ?? effectiveServerUtcNow).toUtc();
     final todayKey = UtcDailyQuestEngine.formatUtcDateKey(nowUtc);
     _dailyQuestCompleted = true;
     _lastDailyQuestDuration = elapsed;
 
+    JobApplication? updatedToPersist;
     final targetIndex = applicationId != null
         ? _applications.indexWhere((a) => a.id == applicationId)
         : (_applications.isNotEmpty ? 0 : -1);
     if (targetIndex != -1) {
       final app = _applications[targetIndex];
       final dates = List<String>.from(app.dailyQuestCompletedDatesUtc);
-      if (!dates.contains(todayKey)) {
-        dates.add(todayKey);
+      if (dates.contains(todayKey)) {
+        // Idempotent: progress & streak hanya diperbarui satu kali per tanggal UTC.
+        return true;
       }
+      dates.add(todayKey);
       final updated = app.copyWith(
         dailyQuestCompletedDatesUtc: dates,
         lastDailyQuestDurationSec: elapsed.inSeconds,
       );
       _applications[targetIndex] = updated;
-      _persistApplication(updated);
+      updatedToPersist = updated;
     }
 
     notifyListeners();
+    var ok = true;
+    if (updatedToPersist != null) {
+      ok = await _persistApplication(updatedToPersist);
+    }
     _syncToFirestore();
+    return ok;
   }
 
-  void saveInterviewEvaluation(
+  /// Menyimpan evaluasi wawancara per lowongan.
+  /// ATURAN KRITIS: Jangan pernah menetapkan `interviewCompleted = true` atau menghitung
+  /// jadwal Daily Quest apabila evaluasi AI gagal / `isMeasurementIncomplete == true` /
+  /// `evaluationStatus != 'EVALUATED'` (tetap simpan transkrip permanen untuk retry).
+  Future<bool> saveInterviewEvaluation(
     InterviewEvaluation evaluation, {
     String? applicationId,
     DateTime? serverNowUtc,
-  }) {
+  }) async {
     _latestInterview = evaluation;
     final nowUtc =
         (evaluation.completedAtUtc ?? serverNowUtc ?? effectiveServerUtcNow)
             .toUtc();
     final targetId = applicationId ?? evaluation.jobApplicationId;
+    InterviewEvaluation? scopedEvalToSave;
     if (targetId != null && targetId.trim().isNotEmpty) {
-      final scopedEval = InterviewEvaluation(
+      scopedEvalToSave = InterviewEvaluation(
         question: evaluation.question,
         transcript: evaluation.transcript,
         contentScore: evaluation.contentScore,
@@ -1083,6 +1096,7 @@ class AppState extends ChangeNotifier {
         practiceRecommendation: evaluation.practiceRecommendation,
         cameraFocusMeasured: evaluation.cameraFocusMeasured,
         isMeasurementIncomplete: evaluation.isMeasurementIncomplete,
+        evaluationStatus: evaluation.evaluationStatus,
         jobApplicationId: targetId,
         trackId: evaluation.trackId ?? _selectedTrack?.name,
         sessionId: evaluation.sessionId ??
@@ -1090,77 +1104,87 @@ class AppState extends ChangeNotifier {
         competencySessionId: evaluation.competencySessionId,
         completedAtUtc: nowUtc,
       );
-      _interviewsByAppId[targetId] = scopedEval;
-      final uid = _firebase.currentUid;
-      if (uid != null) {
-        unawaited(
-          _firebase.saveInterviewEvaluation(uid, targetId, scopedEval.toJson()),
+      _interviewsByAppId[targetId] = scopedEvalToSave;
+    }
+
+    // Hanya tandai wawancara selesai & hitung jadwal Daily Quest jika evaluasi RESMI berhasil!
+    if (evaluation.isOfficiallyEvaluated) {
+      final index = targetId != null
+          ? _applications.indexWhere((a) => a.id == targetId)
+          : _applications.indexWhere((a) => a.competencyPassed);
+      if (index != -1) {
+        final app = _applications[index];
+        final firstAvailable = app.firstDailyQuestAvailableAtUtc ??
+            (app.competencyPassed
+                ? UtcDailyQuestEngine.computeFirstAvailableAtUtc(
+                    app.competencyCompletedAtUtc != null &&
+                            app.competencyCompletedAtUtc!.isAfter(nowUtc)
+                        ? app.competencyCompletedAtUtc!
+                        : nowUtc,
+                  )
+                : null);
+        final updated = app.copyWith(
+          interviewCompleted: true,
+          interviewCompletedAtUtc: app.interviewCompletedAtUtc ?? nowUtc,
+          firstDailyQuestAvailableAtUtc: firstAvailable,
         );
+        _applications[index] = updated;
       }
     }
-    final index = targetId != null
-        ? _applications.indexWhere((a) => a.id == targetId)
-        : _applications.indexWhere((a) => a.competencyPassed);
-    if (index != -1) {
-      final app = _applications[index];
-      // Jangan geser firstDailyQuestAvailableAtUtc bila sudah pernah ditetapkan.
-      final firstAvailable = app.firstDailyQuestAvailableAtUtc ??
-          (app.competencyPassed
-              ? UtcDailyQuestEngine.computeFirstAvailableAtUtc(
-                  app.competencyCompletedAtUtc != null &&
-                          app.competencyCompletedAtUtc!.isAfter(nowUtc)
-                      ? app.competencyCompletedAtUtc!
-                      : nowUtc,
-                )
-              : null);
-      final updated = app.copyWith(
-        interviewCompleted: true,
-        interviewCompletedAtUtc: app.interviewCompletedAtUtc ?? nowUtc,
-        firstDailyQuestAvailableAtUtc: firstAvailable,
-      );
-      _applications[index] = updated;
-      _persistApplication(updated);
-    }
+
     notifyListeners();
+    var saved = true;
+    final uid = _firebase.currentUid;
+    if (uid != null && targetId != null && scopedEvalToSave != null) {
+      saved = await _firebase.saveInterviewEvaluation(
+        uid,
+        targetId,
+        scopedEvalToSave.toJson(),
+      );
+    }
     _syncToFirestore();
+    return saved;
   }
 
-  void _persistApplication(JobApplication application) {
+  /// Menyimpan field yang boleh diedit klien ke `users/{uid}/applications/{appId}`.
+  /// Field resmi (`competencyPassed`, `latestCompetencyScore`, `interviewCompleted`,
+  /// `firstDailyQuestAvailableAtUtc`) dilindungi Firestore Rules dan ditulis oleh backend Admin SDK;
+  /// pada `create` baru, dikirim dengan nilai awal aman (`false` / `null`).
+  Future<bool> _persistApplication(
+    JobApplication application, {
+    bool isNew = false,
+  }) async {
     final uid = _firebase.currentUid;
-    if (uid == null) return;
-    unawaited(
-      _firebase.saveApplication(uid, application.id, {
-        'id': application.id,
-        'companyName': application.companyName,
-        'position': application.position,
-        'track': application.track.name,
-        'status': application.status.name,
-        'requirementsSummary': application.requirementsSummary,
-        'appliedAtLabel': application.appliedAtLabel,
-        'isFromAiRecommendation': application.isFromAiRecommendation,
-        'interviewDate': application.interviewDate?.toIso8601String(),
-        'jobAnalysis': application.jobAnalysis?.toJson(),
-        'competencyPassed': application.competencyPassed,
-        'latestCompetencyScore': application.latestCompetencyScore,
-        'competencyCompletedAtUtc':
-            application.competencyCompletedAtUtc?.toIso8601String(),
-        'interviewCompleted': application.interviewCompleted,
-        'interviewCompletedAtUtc':
-            application.interviewCompletedAtUtc?.toIso8601String(),
-        'firstDailyQuestAvailableAtUtc':
-            application.firstDailyQuestAvailableAtUtc?.toIso8601String(),
-        'dailyQuestCompletedDatesUtc': application.dailyQuestCompletedDatesUtc,
-        'dailyQuestWeakTopics': application.dailyQuestWeakTopics,
-        'dailyQuestImprovedTopics': application.dailyQuestImprovedTopics,
-        'lastDailyQuestDurationSec': application.lastDailyQuestDurationSec,
-        'skippedH1Review': application.skippedH1Review,
-      }),
-    );
+    if (uid == null) return true;
+    final payload = <String, dynamic>{
+      'id': application.id,
+      'companyName': application.companyName,
+      'position': application.position,
+      'track': application.track.name,
+      'status': application.status.name,
+      'requirementsSummary': application.requirementsSummary,
+      'appliedAtLabel': application.appliedAtLabel,
+      'isFromAiRecommendation': application.isFromAiRecommendation,
+      'interviewDate': application.interviewDate?.toIso8601String(),
+      'jobAnalysis': application.jobAnalysis?.toJson(),
+      'dailyQuestCompletedDatesUtc': application.dailyQuestCompletedDatesUtc,
+      'dailyQuestWeakTopics': application.dailyQuestWeakTopics,
+      'dailyQuestImprovedTopics': application.dailyQuestImprovedTopics,
+      'lastDailyQuestDurationSec': application.lastDailyQuestDurationSec,
+      'skippedH1Review': application.skippedH1Review,
+    };
+    if (isNew) {
+      payload['competencyPassed'] = false;
+      payload['latestCompetencyScore'] = null;
+      payload['interviewCompleted'] = false;
+      payload['firstDailyQuestAvailableAtUtc'] = null;
+    }
+    return _firebase.saveApplication(uid, application.id, payload);
   }
 
   void addApplication(JobApplication application) {
     _applications.insert(0, application);
-    _persistApplication(application);
+    unawaited(_persistApplication(application, isNew: true));
     notifyListeners();
   }
 
@@ -1271,10 +1295,10 @@ class AppState extends ChangeNotifier {
     return _appealedLevels.contains('${trackName}_lv$level');
   }
 
-  void recordAssessmentResult(
+  Future<bool> recordAssessmentResult(
     AssessmentResult result, {
     String? modeLabel,
-  }) {
+  }) async {
     // Jika penilaian AI gagal (Pending Grading), simpan riwayat secara PERMANEN
     // ke Firestore (jika login) & memori TANPA mengubah skor terbaik atau membuka fitur berikutnya.
     if (result.pendingGrading) {
@@ -1315,12 +1339,12 @@ class AppState extends ChangeNotifier {
       } else {
         _attemptHistory.insert(0, entry);
       }
+      notifyListeners();
       final uid = _firebase.currentUid;
       if (uid != null) {
-        unawaited(_firebase.saveAttempt(uid, attemptId, entry.toJson()));
+        return _firebase.saveAttempt(uid, attemptId, entry.toJson());
       }
-      notifyListeners();
-      return;
+      return true;
     }
 
     if (result.isFinalCompetencyExam) {
@@ -1441,6 +1465,8 @@ class AppState extends ChangeNotifier {
             (a) => a.sessionId == result.sessionId && a.pendingGrading,
           )
         : -1;
+    bool savedAttempt = true;
+    final uid = _firebase.currentUid;
     if (existingPendingIdx != -1) {
       final updatedAttempt = _attemptHistory[existingPendingIdx].copyWith(
         score: entry.score,
@@ -1454,10 +1480,14 @@ class AppState extends ChangeNotifier {
         items: entry.items,
       );
       _attemptHistory[existingPendingIdx] = updatedAttempt;
-      final uid = _firebase.currentUid;
+      aiRepository.seedSeenPrompts(items.map((i) => i.prompt));
+      setActiveCompetencySession(result.jobApplicationId, null);
+      notifyListeners();
       if (uid != null) {
-        unawaited(
-          _firebase.saveAttempt(uid, updatedAttempt.id, updatedAttempt.toJson()),
+        savedAttempt = await _firebase.saveAttempt(
+          uid,
+          updatedAttempt.id,
+          updatedAttempt.toJson(),
         );
       }
     } else {
@@ -1465,16 +1495,15 @@ class AppState extends ChangeNotifier {
       if (_attemptHistory.length > 30) {
         _attemptHistory.removeRange(30, _attemptHistory.length);
       }
-      final uid = _firebase.currentUid;
+      aiRepository.seedSeenPrompts(items.map((i) => i.prompt));
+      setActiveCompetencySession(result.jobApplicationId, null);
+      notifyListeners();
       if (uid != null) {
-        unawaited(_firebase.saveAttempt(uid, attemptId, entry.toJson()));
+        savedAttempt = await _firebase.saveAttempt(uid, attemptId, entry.toJson());
       }
     }
-    aiRepository.seedSeenPrompts(items.map((i) => i.prompt));
-    setActiveCompetencySession(result.jobApplicationId, null);
-
-    notifyListeners();
     _syncToFirestore();
+    return savedAttempt;
   }
 
   /// Menghapus akun Firebase Auth, dokumen Firestore, dan biometrik lokal secara permanen.

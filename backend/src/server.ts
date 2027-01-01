@@ -338,19 +338,28 @@ const OTP_SIGNING_SECRET =
 
 /**
  * Memverifikasi identitas resmi pengguna dari header `Authorization: Bearer <Firebase ID Token>`.
+ * - Di production (`isProductionEnvironment`), TIDAK mengizinkan fallback autentikasi maupun memory storage.
  * - Saat Firebase Admin aktif (Firestore-backed), token valid WAJIB ada dan `uid` hasil verifikasi
  *   menjadi identitas resmi satu-satunya (tidak pernah mempercayai `userId` dari body).
- * - Pada mode pengujian/dev lokal tanpa Firebase Admin, fallback aman ke `fallbackUserId`.
+ * - Pada mode pengujian/dev lokal non-production tanpa Firebase Admin, fallback aman ke `fallbackUserId`.
  */
 async function resolveAuthenticatedActor(
   req: express.Request,
   fallbackUserId?: string,
 ): Promise<{ ok: true; uid: string; verified: boolean } | { ok: false; status: number; error: string }> {
+  if (durableStore.isDurableWriteBlockedInProduction) {
+    return {
+      ok: false,
+      status: 503,
+      error:
+        'Layanan penyimpanan & autentikasi permanen server belum tersedia di lingkungan produksi.',
+    };
+  }
   const verified = await verifyFirebaseBearerToken(req.headers.authorization);
   if (verified) {
     return { ok: true, uid: verified.uid, verified: true };
   }
-  if (durableStore.isFirestoreBacked) {
+  if (durableStore.isFirestoreBacked || durableStore.isProductionEnvironment) {
     return {
       ok: false,
       status: 401,
@@ -1354,7 +1363,12 @@ app.post('/api/assessment/session/draft', async (req, res) => {
     typeof currentQuestionIndex === 'number' ? currentQuestionIndex : undefined,
   );
   if (!outcome.saved) {
-    const status = outcome.conflict || outcome.reason === 'group_locked' ? 409 : 404;
+    const status =
+      outcome.conflict ||
+      outcome.reason === 'group_locked' ||
+      outcome.reason === 'deadline_passed'
+        ? 409
+        : 404;
     res.status(status).json({
       saved: false,
       savedPermanently: false,
@@ -1528,6 +1542,28 @@ app.post('/api/assessment/grade', async (req, res) => {
       (await durableStore.finalizeExpiredGroups(session.sessionId, Date.now())) ??
       session;
 
+    const isFinalExamPreCheck = isCompetencyMode(session.mode);
+    const isPreDisqualified = Boolean(disqualified) || session.warningCount >= 3;
+    // Pastikan SELURUH kelompok (Mudah, Sedang, Sulit) sudah terkunci sebelum grading Tes Kompeten dimulai!
+    if (isFinalExamPreCheck && !isPreDisqualified) {
+      const allLocked =
+        session.groups.easy?.locked === true &&
+        session.groups.medium?.locked === true &&
+        session.groups.hard?.locked === true;
+      if (!allLocked) {
+        res.status(409).json({
+          error:
+            'Seluruh kelompok (Mudah, Sedang, dan Sulit) harus dikumpulkan dan dikunci sebelum penilaian dimulai.',
+          groups: {
+            easy: session.groups.easy?.locked === true,
+            medium: session.groups.medium?.locked === true,
+            hard: session.groups.hard?.locked === true,
+          },
+        });
+        return;
+      }
+    }
+
     // Atomic claim: mencegah 2 request grading paralel memanggil Gemini ganda atau menggandakan hasil.
     const claim = await durableStore.claimGrading(session.sessionId);
     if (claim.outcome === 'already_graded' && claim.session?.gradedResult) {
@@ -1662,6 +1698,14 @@ app.post('/api/assessment/grade', async (req, res) => {
         'DISQUALIFIED',
         resultPayload,
       );
+      await durableStore.writeOfficialAssessmentOutcome({
+        uid: actor.uid,
+        session,
+        actualScore: 0,
+        passed: false,
+        disqualified: true,
+        completedAtUtc: resultPayload.completedAtUtc,
+      });
       res.json(resultPayload);
       return;
     }
@@ -1811,6 +1855,14 @@ app.post('/api/assessment/grade', async (req, res) => {
           return;
         }
       }
+      await durableStore.writeOfficialAssessmentOutcome({
+        uid: actor.uid,
+        session,
+        actualScore: breakdown.actualFinalScore,
+        passed: breakdown.passed,
+        disqualified: false,
+        completedAtUtc: resultPayload.completedAtUtc,
+      });
       res.json({ ...resultPayload, savedPermanently: commit.persisted });
       return;
     }
@@ -1857,6 +1909,14 @@ app.post('/api/assessment/grade', async (req, res) => {
       'GRADED',
       learningPayload,
     );
+    await durableStore.writeOfficialAssessmentOutcome({
+      uid: actor.uid,
+      session,
+      actualScore: totalScore,
+      passed,
+      disqualified: false,
+      completedAtUtc: learningPayload.completedAtUtc,
+    });
     res.json({ ...learningPayload, savedPermanently: commit.persisted });
   } catch (err) {
     console.error('[grade]', err);
@@ -2080,7 +2140,17 @@ app.post('/api/daily-quest/evaluate', async (req, res) => {
       ? await durableStore.getDailyQuestAssignment(String(assignmentId))
       : null;
 
-    if (assignment && assignment.userId !== 'anonymous' && assignment.userId !== actor.uid) {
+    // Pastikan assignment resmi ditemukan sebelum evaluasi dimulai!
+    if (!assignment) {
+      res.status(404).json({
+        evaluationStatus: 'PENDING_EVALUATION',
+        savedPermanently: false,
+        error: 'Assignment Daily Quest resmi tidak ditemukan.',
+      });
+      return;
+    }
+
+    if (assignment.userId !== 'anonymous' && assignment.userId !== actor.uid) {
       res.status(403).json({ error: 'Anda tidak memiliki akses ke Daily Quest ini.' });
       return;
     }
@@ -2398,22 +2468,22 @@ app.post('/api/interview/followup', async (req, res) => {
 });
 
 app.post('/api/interview/evaluate', async (req, res) => {
+  const nowUtcIso = new Date().toISOString();
+  const {
+    track,
+    question = '',
+    transcript = '',
+    jobApplicationId = '',
+    cameraFocusPercent = null,
+    totalDurationSeconds = 0,
+  } = req.body ?? {};
+  const actor = await resolveAuthenticatedActor(req, req.body?.userId);
+  if (!actor.ok) {
+    res.status(actor.status).json({ error: actor.error });
+    return;
+  }
+
   try {
-    const actor = await resolveAuthenticatedActor(req, req.body?.userId);
-    if (!actor.ok) {
-      res.status(actor.status).json({ error: actor.error });
-      return;
-    }
-
-    const {
-      track,
-      question,
-      transcript,
-      jobApplicationId = '',
-      cameraFocusPercent = null,
-      totalDurationSeconds = 0,
-    } = req.body ?? {};
-
     if (actor.verified && jobApplicationId) {
       const eligibility = await durableStore.fetchUserEligibility(
         actor.uid,
@@ -2434,7 +2504,31 @@ app.post('/api/interview/evaluate', async (req, res) => {
     }
 
     if (!apiKey) {
-      res.status(503).json({ error: 'GEMINI_API_KEY belum dikonfigurasi di server.' });
+      const pendingSave = jobApplicationId
+        ? await durableStore.writeOfficialInterviewOutcome({
+            uid: actor.uid,
+            jobApplicationId: String(jobApplicationId),
+            evaluation: {
+              question: String(question),
+              transcript: String(transcript),
+              contentScore: 0,
+              fluencyScore: 0,
+              confidenceScore: 0,
+              cameraFocusScore: typeof cameraFocusPercent === 'number' ? cameraFocusPercent : 0,
+              cameraFocusMeasured: typeof cameraFocusPercent === 'number',
+              isMeasurementIncomplete: true,
+              feedback:
+                'Transkrip wawancara tersimpan. Evaluasi AI tertunda karena layanan belum siap.',
+            },
+            evaluationStatus: 'PENDING_EVALUATION',
+            completedAtUtc: nowUtcIso,
+          })
+        : { persisted: false };
+      res.status(503).json({
+        evaluationStatus: 'PENDING_EVALUATION',
+        savedPermanently: pendingSave.persisted,
+        error: 'GEMINI_API_KEY belum dikonfigurasi di server.',
+      });
       return;
     }
 
@@ -2487,14 +2581,58 @@ app.post('/api/interview/evaluate', async (req, res) => {
     });
 
     const parsed = JSON.parse(response.text ?? '{}');
-    res.json({
+    const payload = {
       ...parsed,
+      question: String(question),
+      transcript: String(transcript),
       cameraFocusMeasured: hasCamera,
-      completedAtUtc: new Date().toISOString(),
+      isMeasurementIncomplete: false,
+      evaluationStatus: 'EVALUATED' as const,
+      completedAtUtc: nowUtcIso,
+    };
+
+    const writeOutcome = jobApplicationId
+      ? await durableStore.writeOfficialInterviewOutcome({
+          uid: actor.uid,
+          jobApplicationId: String(jobApplicationId),
+          evaluation: payload,
+          evaluationStatus: 'EVALUATED',
+          completedAtUtc: nowUtcIso,
+        })
+      : { persisted: false, firstDailyQuestAvailableAtUtc: undefined };
+
+    res.json({
+      ...payload,
+      savedPermanently: writeOutcome.persisted,
+      firstDailyQuestAvailableAtUtc: writeOutcome.firstDailyQuestAvailableAtUtc ?? null,
     });
   } catch (err) {
     console.error('[interview]', err);
-    res.status(503).json({ error: 'Gagal menilai wawancara verbal.' });
+    const pendingSave = jobApplicationId
+      ? await durableStore.writeOfficialInterviewOutcome({
+          uid: actor.uid,
+          jobApplicationId: String(jobApplicationId),
+          evaluation: {
+            question: String(question),
+            transcript: String(transcript),
+            contentScore: 0,
+            fluencyScore: 0,
+            confidenceScore: 0,
+            cameraFocusScore: typeof cameraFocusPercent === 'number' ? cameraFocusPercent : 0,
+            cameraFocusMeasured: typeof cameraFocusPercent === 'number',
+            isMeasurementIncomplete: true,
+            feedback:
+              'Transkrip wawancara tersimpan. Evaluasi AI sedang tertunda dan dapat dicoba kembali tanpa mengulang wawancara.',
+          },
+          evaluationStatus: 'PENDING_EVALUATION',
+          completedAtUtc: nowUtcIso,
+        })
+      : { persisted: false };
+    res.status(503).json({
+      evaluationStatus: 'PENDING_EVALUATION',
+      savedPermanently: pendingSave.persisted,
+      error: 'Gagal menilai wawancara verbal. Transkrip tetap tersimpan untuk dicoba kembali.',
+    });
   }
 });
 

@@ -851,5 +851,96 @@ void main() {
       expect(state.dailyQuestWeakTopicsFor('app_iso'), isEmpty);
       expect(state.getLatestInterviewForApplication('app_iso'), isNull);
     });
+
+    test('Wawancara PENDING_EVALUATION tidak membuka interviewCompleted/Daily Quest; retry EVALUATED baru membuka jadwal Daily Quest', () async {
+      final state = AppState();
+      state.selectTrack(CareerTrack.backend);
+      state.addApplication(
+        JobApplication(
+          id: 'app_iv_pending',
+          companyName: 'PT Wawancara',
+          position: 'Backend Engineer',
+          track: CareerTrack.backend,
+          appliedAtLabel: 'Hari ini',
+          status: ApplicationStatus.waiting,
+          requirementsSummary: 'Go, PostgreSQL',
+          competencyPassed: true,
+          latestCompetencyScore: 94.0,
+          competencyCompletedAtUtc: DateTime.utc(2027, 1, 1, 10, 0),
+        ),
+      );
+
+      // 1. Evaluasi gagal -> PENDING_EVALUATION -> interviewCompleted HARUS tetap false & Daily Quest terkunci!
+      await state.saveInterviewEvaluation(
+        const InterviewEvaluation(
+          question: 'Q1-Q5',
+          transcript: 'Transkrip lengkap 5 jawaban',
+          contentScore: 0,
+          fluencyScore: 0,
+          confidenceScore: 0,
+          cameraFocusScore: 85,
+          feedback: 'Evaluasi AI tertunda.',
+          isMeasurementIncomplete: true,
+          evaluationStatus: 'PENDING_EVALUATION',
+          jobApplicationId: 'app_iv_pending',
+        ),
+        applicationId: 'app_iv_pending',
+        serverNowUtc: DateTime.utc(2027, 1, 1, 12, 0),
+      );
+
+      final appAfterFail = state.applicationById('app_iv_pending')!;
+      expect(appAfterFail.interviewCompleted, isFalse);
+      expect(appAfterFail.firstDailyQuestAvailableAtUtc, isNull);
+      // Transkrip tetap tersimpan untuk retry tanpa mengulang wawancara
+      expect(
+        state.getLatestInterviewForApplication('app_iv_pending')?.transcript,
+        'Transkrip lengkap 5 jawaban',
+      );
+      expect(
+        state.getLatestInterviewForApplication('app_iv_pending')?.isOfficiallyEvaluated,
+        isFalse,
+      );
+
+      // 2. Retry evaluasi berhasil -> EVALUATED -> interviewCompleted jadi true & Daily Quest terbuka 00.00 UTC besok!
+      await state.saveInterviewEvaluation(
+        const InterviewEvaluation(
+          question: 'Q1-Q5',
+          transcript: 'Transkrip lengkap 5 jawaban',
+          contentScore: 88,
+          fluencyScore: 86,
+          confidenceScore: 85,
+          cameraFocusScore: 85,
+          feedback: 'Jawaban terstruktur dengan baik.',
+          isMeasurementIncomplete: false,
+          evaluationStatus: 'EVALUATED',
+          jobApplicationId: 'app_iv_pending',
+        ),
+        applicationId: 'app_iv_pending',
+        serverNowUtc: DateTime.utc(2027, 1, 1, 13, 0),
+      );
+
+      final appAfterSuccess = state.applicationById('app_iv_pending')!;
+      expect(appAfterSuccess.interviewCompleted, isTrue);
+      expect(
+        appAfterSuccess.firstDailyQuestAvailableAtUtc,
+        DateTime.utc(2027, 1, 2, 0, 0),
+      );
+
+      // 3. completeDailyQuest idempoten: panggilan kedua di tanggal UTC sama tidak menggandakan entri!
+      await state.completeDailyQuest(
+        const Duration(minutes: 5),
+        applicationId: 'app_iv_pending',
+        serverNowUtc: DateTime.utc(2027, 1, 2, 1, 0),
+      );
+      await state.completeDailyQuest(
+        const Duration(minutes: 7),
+        applicationId: 'app_iv_pending',
+        serverNowUtc: DateTime.utc(2027, 1, 2, 2, 0),
+      );
+      expect(
+        state.applicationById('app_iv_pending')!.dailyQuestCompletedDatesUtc,
+        equals(const ['2027-01-02']),
+      );
+    });
   });
 }

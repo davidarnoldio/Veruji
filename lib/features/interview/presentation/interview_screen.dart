@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:langkah_karier/app/state/app_state.dart';
+import 'package:langkah_karier/app/state/proposal_models.dart';
 import 'package:langkah_karier/app/theme/app_colors.dart';
 import 'package:langkah_karier/app/theme/app_typography.dart';
 import 'package:langkah_karier/core/utils/duration_formatter.dart';
@@ -630,11 +631,49 @@ class _InterviewScreenState extends State<InterviewScreen> {
     if (!mounted) return;
     setState(() => _isEvaluating = false);
     final serverUtc = await widget.appState.syncServerUtcTime();
-    widget.appState.saveInterviewEvaluation(
+    await widget.appState.saveInterviewEvaluation(
       evaluation,
       applicationId: widget.jobApplicationId,
       serverNowUtc: serverUtc,
     );
+  }
+
+  Future<void> _retryPendingEvaluation(
+    CareerTrack track,
+    InterviewEvaluation pending,
+  ) async {
+    if (_isEvaluating) return;
+    setState(() => _isEvaluating = true);
+    final retried = await widget.appState.aiRepository.evaluateInterview(
+      track: track,
+      question: pending.question,
+      transcript: pending.transcript,
+      cameraFocusPercent:
+          pending.cameraFocusMeasured ? pending.cameraFocusScore : null,
+      totalDurationSeconds: _completedAnswers.fold<int>(
+        0,
+        (sum, entry) => sum + entry.duration.inSeconds,
+      ),
+      jobApplicationId: widget.jobApplicationId,
+    );
+    if (!mounted) return;
+    setState(() => _isEvaluating = false);
+    final serverUtc = await widget.appState.syncServerUtcTime();
+    await widget.appState.saveInterviewEvaluation(
+      retried,
+      applicationId: widget.jobApplicationId,
+      serverNowUtc: serverUtc,
+    );
+    if (!mounted) return;
+    if (!retried.isOfficiallyEvaluated) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Evaluasi AI masih tertunda. Transkrip kamu tetap aman — coba lagi sebentar lagi.',
+          ),
+        ),
+      );
+    }
   }
 
   @override
@@ -687,14 +726,17 @@ class _InterviewScreenState extends State<InterviewScreen> {
 
         if (_questions.isEmpty) _prepareOrderedCategoryQuestions();
         final currentQuestion = _questions[_currentIndex];
-        final latest = widget.appState.latestInterview;
+        final latest = widget.appState
+                .getLatestInterviewForApplication(widget.jobApplicationId) ??
+            widget.appState.latestInterview;
         final telemetry = _proctoringController.telemetry;
         final isLive = _proctoringController.isCameraReady;
-        final targetApp = widget.appState.applications.isNotEmpty
-            ? widget.appState.applications.first
-            : null;
+        final targetApp =
+            widget.appState.applicationById(widget.jobApplicationId);
         final isLastQuestion = _currentIndex == _questions.length - 1;
         final allFiveDone = _completedAnswers.length >= _totalQuestions;
+        final hasPendingEvaluation =
+            latest != null && !latest.isOfficiallyEvaluated;
 
         return SafeArea(
           child: ListView(
@@ -994,7 +1036,46 @@ class _InterviewScreenState extends State<InterviewScreen> {
                 ),
                 const SizedBox(height: 12),
                 const InterviewEvaluationSkeleton(),
-              ] else if (latest != null && allFiveDone) ...[
+              ] else if (hasPendingEvaluation) ...[
+                const SizedBox(height: 24),
+                Container(
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                    color: AppColors.surface,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: AppColors.danger),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Evaluasi Wawancara Tertunda (PENDING_EVALUATION)',
+                        style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                              color: AppColors.danger,
+                              fontWeight: FontWeight.w700,
+                            ),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        latest.feedback,
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                      const SizedBox(height: 12),
+                      SizedBox(
+                        width: double.infinity,
+                        child: FilledButton(
+                          onPressed: _isEvaluating
+                              ? null
+                              : () => _retryPendingEvaluation(track, latest),
+                          child: const Text(
+                            'Coba Evaluasi Kembali (Tanpa Ulang Wawancara)',
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ] else if (latest != null && allFiveDone && latest.isOfficiallyEvaluated) ...[
                 const SizedBox(height: 24),
                 Row(
                   children: [

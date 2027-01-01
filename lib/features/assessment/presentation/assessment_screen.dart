@@ -7,6 +7,7 @@ import 'package:langkah_karier/app/theme/app_typography.dart';
 import 'package:langkah_karier/core/utils/duration_formatter.dart';
 import 'package:langkah_karier/core/widgets/veruji_skeletons.dart';
 import 'package:langkah_karier/features/assessment/data/ai_assessment_repository.dart';
+import 'package:langkah_karier/features/assessment/data/pending_sync_storage.dart';
 import 'package:langkah_karier/features/assessment/domain/competency_scoring.dart';
 import 'package:langkah_karier/features/assessment/domain/question.dart';
 import 'package:langkah_karier/features/assessment/presentation/assessment_result_screen.dart';
@@ -88,13 +89,8 @@ class _AssessmentScreenState extends State<AssessmentScreen>
     String answer,
     int revision,
   })? _pendingDraftSnapshot;
-  final List<({String sessionId, String incidentId, String reason, int durationMs})>
-      _pendingIncidents = <({
-    String sessionId,
-    String incidentId,
-    String reason,
-    int durationMs,
-  })>[];
+  final PendingSyncStorage _pendingSyncStorage = const PendingSyncStorage();
+  final List<PendingIncidentItem> _pendingIncidents = <PendingIncidentItem>[];
   double? _initialScreenWidth;
   double? _initialScreenHeight;
 
@@ -332,6 +328,22 @@ class _AssessmentScreenState extends State<AssessmentScreen>
               ),
             );
             if (!mounted) return;
+            // Pulihkan pending draft & pending incident yang tersimpan lokal sebelum force close.
+            final persistedPending =
+                await _pendingSyncStorage.loadForSession(existingId);
+            for (final d in persistedPending.drafts) {
+              if (d.questionIndex >= 0 &&
+                  d.questionIndex < recoveredQuestions.length) {
+                _draftAnswers[d.questionIndex] = d.answer;
+                if (d.revision > _draftRevision) _draftRevision = d.revision;
+              }
+            }
+            for (final inc in persistedPending.incidents) {
+              if (!_pendingIncidents.any((e) => e.incidentId == inc.incidentId)) {
+                _pendingIncidents.add(inc);
+              }
+            }
+            if (!mounted) return;
             setState(() {
               _session = GeneratedAssessmentSession(
                 sessionId: existingId,
@@ -343,6 +355,18 @@ class _AssessmentScreenState extends State<AssessmentScreen>
               _isLoadingQuestions = false;
               _loadErrorMessage = null;
             });
+            for (final d in persistedPending.drafts) {
+              unawaited(
+                _flushDraftSnapshot((
+                  sessionId: d.sessionId,
+                  questionId: d.questionId,
+                  questionIndex: d.questionIndex,
+                  answer: d.answer,
+                  revision: d.revision,
+                )),
+              );
+            }
+            unawaited(_flushPendingIncidents());
             _startQuestionTimer();
             return;
           }
@@ -429,6 +453,27 @@ class _AssessmentScreenState extends State<AssessmentScreen>
     });
   }
 
+  Future<void> _persistPendingQueues() async {
+    final sessionId = _session?.sessionId;
+    if (sessionId == null || sessionId.isEmpty) return;
+    final drafts = <PendingDraftItem>[
+      if (_pendingDraftSnapshot != null)
+        PendingDraftItem(
+          sessionId: _pendingDraftSnapshot!.sessionId,
+          questionId: _pendingDraftSnapshot!.questionId,
+          questionIndex: _pendingDraftSnapshot!.questionIndex,
+          answer: _pendingDraftSnapshot!.answer,
+          revision: _pendingDraftSnapshot!.revision,
+          updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+        ),
+    ];
+    await _pendingSyncStorage.saveForSession(
+      sessionId: sessionId,
+      drafts: drafts,
+      incidents: _pendingIncidents,
+    );
+  }
+
   Future<void> _flushDraftSnapshot(
     ({
       String sessionId,
@@ -438,6 +483,7 @@ class _AssessmentScreenState extends State<AssessmentScreen>
       int revision,
     }) snapshot,
   ) async {
+    await _persistPendingQueues();
     final outcome = await widget.appState.aiRepository.saveAnswerDraft(
       sessionId: snapshot.sessionId,
       questionId: snapshot.questionId,
@@ -452,19 +498,31 @@ class _AssessmentScreenState extends State<AssessmentScreen>
       if (_pendingDraftSnapshot?.revision == snapshot.revision) {
         _pendingDraftSnapshot = null;
       }
+      await _persistPendingQueues();
+      if (!mounted) return;
       setState(() {
         _autosaveStatus = outcome.savedPermanently
             ? 'Tersimpan permanen'
             : 'Tersinkron ke server';
       });
-    } else if (outcome.status == DraftSaveStatus.groupLocked) {
+    } else if (outcome.status == DraftSaveStatus.groupLocked ||
+        outcome.status == DraftSaveStatus.deadlinePassed) {
       if (_pendingDraftSnapshot?.revision == snapshot.revision) {
         _pendingDraftSnapshot = null;
       }
+      await _persistPendingQueues();
+      if (!mounted) return;
       setState(() {
         _isGroupLockedLocally = true;
-        _autosaveStatus = 'Kelompok sudah dikunci';
+        _autosaveStatus = outcome.status == DraftSaveStatus.deadlinePassed
+            ? 'Batas waktu kelompok telah berakhir'
+            : 'Kelompok sudah dikunci';
       });
+      if (outcome.status == DraftSaveStatus.deadlinePassed &&
+          !_isSubmittingGroup &&
+          !_isFinished) {
+        unawaited(_handleGroupTimedOut());
+      }
     } else {
       setState(() {
         _autosaveStatus =
@@ -494,6 +552,7 @@ class _AssessmentScreenState extends State<AssessmentScreen>
       );
       if (ack != null) {
         _pendingIncidents.removeWhere((e) => e.incidentId == inc.incidentId);
+        await _persistPendingQueues();
         if (mounted && ack.warningCount > _violationCount) {
           setState(() => _violationCount = ack.warningCount);
         }
@@ -955,12 +1014,15 @@ class _AssessmentScreenState extends State<AssessmentScreen>
         }
         serverDisqualified = ack.disqualified;
       } else {
-        _pendingIncidents.add((
-          sessionId: sessionId,
-          incidentId: incId,
-          reason: reason,
-          durationMs: actualDurationMs,
-        ));
+        _pendingIncidents.add(
+          PendingIncidentItem(
+            sessionId: sessionId,
+            incidentId: incId,
+            reason: reason,
+            durationMs: actualDurationMs,
+          ),
+        );
+        await _persistPendingQueues();
       }
     }
 
@@ -1069,12 +1131,15 @@ class _AssessmentScreenState extends State<AssessmentScreen>
       requirementsSnapshot: _requirementsSnapshot,
     );
 
-    widget.appState.recordAssessmentResult(
+    await widget.appState.recordAssessmentResult(
       result,
       modeLabel: widget.isFinalCompetencyExam
           ? 'Tes Kompeten (${widget.companyName ?? "8 Soal"})'
           : 'Tes Belajar Bab ${widget.levelNode.level}',
     );
+    if (session.sessionId != null) {
+      await _pendingSyncStorage.clearForSession(session.sessionId!);
+    }
 
     if (!mounted) return;
     await Navigator.of(context).pushReplacement(

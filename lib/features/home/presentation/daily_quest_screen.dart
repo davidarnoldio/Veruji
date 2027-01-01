@@ -155,14 +155,18 @@ class _DailyQuestScreenState extends State<DailyQuestScreen> {
     );
 
     if (!mounted) return;
-    // ATURAN KRITIS: Jika evaluasi AI gagal / belum berstatus EVALUATED,
-    // JANGAN memanggil completeDailyQuest(), JANGAN tingkatkan streak/progres!
-    // Pertahankan seluruh jawaban di controller agar pengguna bisa retry dengan aman.
-    if (evalData == null || evalData['evaluationStatus'] != 'EVALUATED') {
+    // ATURAN KRITIS: Jangan memanggil completeDailyQuest() sebelum
+    // evaluationStatus == 'EVALUATED' DAN savedPermanently == true (saat login Firebase).
+    final isEvaluated =
+        evalData != null && evalData['evaluationStatus'] == 'EVALUATED';
+    final isSavedPermanently = !widget.appState.isFirebaseSignedIn ||
+        (evalData != null && evalData['savedPermanently'] == true);
+    if (!isEvaluated || !isSavedPermanently) {
       setState(() {
         _isEvaluating = false;
-        _evalErrorMessage =
-            'Evaluasi belum berhasil. Jawaban kamu tetap tersedia untuk dicoba kembali.';
+        _evalErrorMessage = !isEvaluated
+            ? 'Evaluasi belum berhasil. Jawaban kamu tetap tersedia untuk dicoba kembali.'
+            : 'Hasil evaluasi belum terkonfirmasi tersimpan permanen di server. Jawaban tetap tersedia — ketuk coba kembali.';
       });
       return;
     }
@@ -197,11 +201,20 @@ class _DailyQuestScreenState extends State<DailyQuestScreen> {
             await widget.appState.syncServerUtcTime())
         : (_serverUtcNow ?? await widget.appState.syncServerUtcTime());
     if (!mounted) return;
-    widget.appState.completeDailyQuest(
+    final persisted = await widget.appState.completeDailyQuest(
       _elapsed,
       applicationId: widget.applicationId,
       serverNowUtc: assignmentUtc,
     );
+    if (!mounted) return;
+    if (!persisted) {
+      setState(() {
+        _isEvaluating = false;
+        _evalErrorMessage =
+            'Gagal menyimpan progres Daily Quest ke cloud. Jawaban kamu tetap tersedia — coba lagi.';
+      });
+      return;
+    }
 
     final feedback = evalData['feedback'] as String?;
     final correctCount = (evalData['correctCount'] as num?)?.toInt();
