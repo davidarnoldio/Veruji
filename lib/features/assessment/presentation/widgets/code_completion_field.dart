@@ -9,11 +9,15 @@ class CodeCompletionField extends StatelessWidget {
     required this.codeBefore,
     required this.codeAfter,
     required this.controller,
+    this.onChanged,
+    this.enabled = true,
   });
 
   final String codeBefore;
   final String codeAfter;
   final TextEditingController controller;
+  final ValueChanged<String>? onChanged;
+  final bool enabled;
 
   @override
   Widget build(BuildContext context) {
@@ -33,6 +37,8 @@ class CodeCompletionField extends StatelessWidget {
           const SizedBox(height: 8),
           TextField(
             controller: controller,
+            enabled: enabled,
+            onChanged: onChanged,
             style: AppTypography.code(color: AppColors.blue),
             autocorrect: false,
             enableSuggestions: false,

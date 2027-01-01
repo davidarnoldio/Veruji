@@ -204,6 +204,8 @@ class JobApplication {
     this.interviewCompletedAtUtc,
     this.firstDailyQuestAvailableAtUtc,
     this.dailyQuestCompletedDatesUtc = const <String>[],
+    this.dailyQuestWeakTopics = const <String>[],
+    this.dailyQuestImprovedTopics = const <String>[],
     this.lastDailyQuestDurationSec,
     this.skippedH1Review = false,
   });
@@ -231,6 +233,8 @@ class JobApplication {
   final DateTime? interviewCompletedAtUtc;
   final DateTime? firstDailyQuestAvailableAtUtc;
   final List<String> dailyQuestCompletedDatesUtc;
+  final List<String> dailyQuestWeakTopics;
+  final List<String> dailyQuestImprovedTopics;
   final int? lastDailyQuestDurationSec;
   final bool skippedH1Review;
 
@@ -250,6 +254,8 @@ class JobApplication {
     DateTime? interviewCompletedAtUtc,
     DateTime? firstDailyQuestAvailableAtUtc,
     List<String>? dailyQuestCompletedDatesUtc,
+    List<String>? dailyQuestWeakTopics,
+    List<String>? dailyQuestImprovedTopics,
     int? lastDailyQuestDurationSec,
     bool? skippedH1Review,
   }) {
@@ -277,6 +283,9 @@ class JobApplication {
           firstDailyQuestAvailableAtUtc ?? this.firstDailyQuestAvailableAtUtc,
       dailyQuestCompletedDatesUtc:
           dailyQuestCompletedDatesUtc ?? this.dailyQuestCompletedDatesUtc,
+      dailyQuestWeakTopics: dailyQuestWeakTopics ?? this.dailyQuestWeakTopics,
+      dailyQuestImprovedTopics:
+          dailyQuestImprovedTopics ?? this.dailyQuestImprovedTopics,
       lastDailyQuestDurationSec:
           lastDailyQuestDurationSec ?? this.lastDailyQuestDurationSec,
       skippedH1Review: skippedH1Review ?? this.skippedH1Review,
@@ -301,6 +310,9 @@ class InterviewEvaluation {
     this.cameraFocusMeasured = true,
     this.isMeasurementIncomplete = false,
     this.jobApplicationId,
+    this.trackId,
+    this.sessionId,
+    this.competencySessionId,
     this.completedAtUtc,
   });
 
@@ -318,7 +330,65 @@ class InterviewEvaluation {
   final bool cameraFocusMeasured;
   final bool isMeasurementIncomplete;
   final String? jobApplicationId;
+  final String? trackId;
+  final String? sessionId;
+  final String? competencySessionId;
   final DateTime? completedAtUtc;
+
+  Map<String, dynamic> toJson() => {
+        if (jobApplicationId != null) 'jobApplicationId': jobApplicationId,
+        if (trackId != null) 'trackId': trackId,
+        if (sessionId != null) 'sessionId': sessionId,
+        if (competencySessionId != null)
+          'competencySessionId': competencySessionId,
+        'question': question,
+        'transcript': transcript,
+        'contentScore': contentScore.clamp(0, 100),
+        'fluencyScore': fluencyScore.clamp(0, 100),
+        'confidenceScore': confidenceScore.clamp(0, 100),
+        'cameraFocusScore': cameraFocusScore.clamp(0, 100),
+        'feedback': feedback,
+        'strengths': strengths.take(20).toList(),
+        'weaknesses': weaknesses.take(20).toList(),
+        'betterAnswerExample': betterAnswerExample,
+        'practiceRecommendation': practiceRecommendation,
+        'cameraFocusMeasured': cameraFocusMeasured,
+        'isMeasurementIncomplete': isMeasurementIncomplete,
+        'completedAtUtc': completedAtUtc?.toIso8601String(),
+      };
+
+  factory InterviewEvaluation.fromJson(Map<String, dynamic> json) {
+    return InterviewEvaluation(
+      question: (json['question'] as String?) ?? '',
+      transcript: (json['transcript'] as String?) ?? '',
+      contentScore: ((json['contentScore'] as num?)?.toInt() ?? 0).clamp(0, 100),
+      fluencyScore: ((json['fluencyScore'] as num?)?.toInt() ?? 0).clamp(0, 100),
+      confidenceScore:
+          ((json['confidenceScore'] as num?)?.toInt() ?? 0).clamp(0, 100),
+      cameraFocusScore:
+          ((json['cameraFocusScore'] as num?)?.toInt() ?? 0).clamp(0, 100),
+      feedback: (json['feedback'] as String?) ?? '',
+      strengths: (json['strengths'] as List?)
+              ?.map((e) => e.toString())
+              .toList() ??
+          const <String>[],
+      weaknesses: (json['weaknesses'] as List?)
+              ?.map((e) => e.toString())
+              .toList() ??
+          const <String>[],
+      betterAnswerExample: json['betterAnswerExample'] as String?,
+      practiceRecommendation: json['practiceRecommendation'] as String?,
+      cameraFocusMeasured: json['cameraFocusMeasured'] != false,
+      isMeasurementIncomplete: json['isMeasurementIncomplete'] == true,
+      jobApplicationId: json['jobApplicationId'] as String?,
+      trackId: json['trackId'] as String?,
+      sessionId: json['sessionId'] as String?,
+      competencySessionId: json['competencySessionId'] as String?,
+      completedAtUtc: json['completedAtUtc'] is String
+          ? DateTime.tryParse(json['completedAtUtc'] as String)?.toUtc()
+          : null,
+    );
+  }
 
   int get averageScore {
     if (isMeasurementIncomplete) return 0;

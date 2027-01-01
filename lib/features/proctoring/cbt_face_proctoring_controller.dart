@@ -32,6 +32,7 @@ class ProctoringEpisodeTracker {
   final int maxViolations;
 
   DateTime? _episodeStartedAt;
+  final Stopwatch _monotonicWatch = Stopwatch();
   bool _firedForCurrentEpisode = false;
   int _violationCount = 0;
 
@@ -39,21 +40,34 @@ class ProctoringEpisodeTracker {
   bool get isDisqualified => _violationCount >= maxViolations;
   bool get hasFiredCurrentEpisode => _firedForCurrentEpisode;
 
-  /// Evaluasi satu sampel telemetri pada waktu aktual [now].
+  /// Evaluasi satu sampel telemetri pada waktu aktual [now] (atau monotonic Stopwatch saat real-time).
   /// Mengembalikan `true` tepat satu kali saat kejadian melewati > [thresholdMs].
   ({bool triggered, int elapsedMs}) recordSample({
     required bool hasAnomaly,
-    required DateTime now,
+    DateTime? now,
     int? customThresholdMs,
   }) {
     if (!hasAnomaly) {
       _episodeStartedAt = null;
+      _monotonicWatch
+        ..stop()
+        ..reset();
       _firedForCurrentEpisode = false;
       return (triggered: false, elapsedMs: 0);
     }
 
-    _episodeStartedAt ??= now;
-    final elapsedMs = now.difference(_episodeStartedAt!).inMilliseconds;
+    final int elapsedMs;
+    if (now != null) {
+      _episodeStartedAt ??= now;
+      elapsedMs = now.difference(_episodeStartedAt!).inMilliseconds;
+    } else {
+      if (!_monotonicWatch.isRunning) {
+        _monotonicWatch
+          ..reset()
+          ..start();
+      }
+      elapsedMs = _monotonicWatch.elapsedMilliseconds;
+    }
     final limit = customThresholdMs ?? thresholdMs;
 
     // Wajib strictly greater than (>), bukan >=.
@@ -68,6 +82,9 @@ class ProctoringEpisodeTracker {
 
   void resetEpisode() {
     _episodeStartedAt = null;
+    _monotonicWatch
+      ..stop()
+      ..reset();
     _firedForCurrentEpisode = false;
   }
 }
@@ -172,10 +189,13 @@ class CbtFaceProctoringController extends ChangeNotifier {
   DateTime _lastProcessedAt = DateTime.fromMillisecondsSinceEpoch(0);
   final ProctoringEpisodeTracker _episodeTracker = ProctoringEpisodeTracker();
 
+  int _lastTriggeredDurationMs = 0;
+
   CameraController? get cameraController => _cameraController;
   CbtCameraStatus get status => _status;
   String? get statusMessage => _statusMessage;
   CbtFaceTelemetry get telemetry => _telemetry;
+  int get lastTriggeredDurationMs => _lastTriggeredDurationMs;
   bool get isCameraReady =>
       _status == CbtCameraStatus.ready &&
       (kIsWeb ||
@@ -760,12 +780,12 @@ class CbtFaceProctoringController extends ChangeNotifier {
 
     final sample = _episodeTracker.recordSample(
       hasAnomaly: anomalyReason != null,
-      now: now,
       customThresholdMs: thresholdMs,
     );
     final elapsedMs = sample.elapsedMs;
 
     if (enableViolationTrigger && sample.triggered && anomalyReason != null) {
+      _lastTriggeredDurationMs = elapsedMs;
       if (cameraObstructed && onCameraObstructedTriggered != null) {
         onCameraObstructedTriggered!.call();
       } else {

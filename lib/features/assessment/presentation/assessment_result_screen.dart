@@ -178,50 +178,9 @@ class AssessmentResultScreen extends StatelessWidget {
                     ),
                   )
                 else if (result.pendingGrading && result.sessionId != null)
-                  SizedBox(
-                    width: double.infinity,
-                    child: FilledButton(
-                      onPressed: () async {
-                        final retried =
-                            await appState.aiRepository.gradeSession(
-                          session: GeneratedAssessmentSession(
-                            sessionId: result.sessionId,
-                            questions: result.records
-                                .map((r) => r.question)
-                                .toList(growable: false),
-                            isFromAiBackend: true,
-                          ),
-                          records: result.records,
-                          level: result.level,
-                          isFinalCompetencyExam: result.isFinalCompetencyExam,
-                          jobApplicationId: result.jobApplicationId,
-                          companyName: result.companyName,
-                          position: result.position,
-                          requirementsSnapshot: result.requirementsSnapshot,
-                        );
-                        if (!context.mounted) return;
-                        if (retried.pendingGrading) {
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(
-                              content: Text(
-                                'Layanan penilaian AI masih belum tersedia. Jawaban Anda tetap aman — coba lagi sebentar lagi.',
-                              ),
-                            ),
-                          );
-                          return;
-                        }
-                        appState.recordAssessmentResult(retried);
-                        Navigator.of(context).pushReplacement(
-                          MaterialPageRoute<void>(
-                            builder: (_) => AssessmentResultScreen(
-                              appState: appState,
-                              result: retried,
-                            ),
-                          ),
-                        );
-                      },
-                      child: const Text('Coba Penilaian Kembali'),
-                    ),
+                  _RetryGradingButton(
+                    appState: appState,
+                    result: result,
                   )
                 else if (result.isFinalCompetencyExam && !result.pendingGrading)
                   SizedBox(
@@ -330,6 +289,78 @@ class AssessmentResultScreen extends StatelessWidget {
           ),
         );
       },
+    );
+  }
+}
+
+class _RetryGradingButton extends StatefulWidget {
+  const _RetryGradingButton({
+    required this.appState,
+    required this.result,
+  });
+
+  final AppState appState;
+  final AssessmentResult result;
+
+  @override
+  State<_RetryGradingButton> createState() => _RetryGradingButtonState();
+}
+
+class _RetryGradingButtonState extends State<_RetryGradingButton> {
+  bool _retrying = false;
+
+  Future<void> _retry() async {
+    if (_retrying) return;
+    setState(() => _retrying = true);
+    final result = widget.result;
+    final retried = await widget.appState.aiRepository.gradeSession(
+      session: GeneratedAssessmentSession(
+        sessionId: result.sessionId,
+        questions: result.records.map((r) => r.question).toList(growable: false),
+        isFromAiBackend: true,
+      ),
+      records: result.records,
+      level: result.level,
+      isFinalCompetencyExam: result.isFinalCompetencyExam,
+      jobApplicationId: result.jobApplicationId,
+      companyName: result.companyName,
+      position: result.position,
+      requirementsSnapshot: result.requirementsSnapshot,
+    );
+    if (!mounted) return;
+    setState(() => _retrying = false);
+    if (retried.pendingGrading) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            retried.pendingMessage ??
+                'Penilaian masih tertunda. Coba lagi sebentar lagi tanpa mengulang tes.',
+          ),
+        ),
+      );
+      return;
+    }
+    widget.appState.recordAssessmentResult(retried);
+    Navigator.of(context).pushReplacement(
+      MaterialPageRoute<void>(
+        builder: (_) => AssessmentResultScreen(
+          appState: widget.appState,
+          result: retried,
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: double.infinity,
+      child: FilledButton(
+        onPressed: _retrying ? null : _retry,
+        child: Text(
+          _retrying ? 'Penilaian sedang berlangsung...' : 'Coba Penilaian Kembali',
+        ),
+      ),
     );
   }
 }

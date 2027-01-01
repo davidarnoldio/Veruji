@@ -732,5 +732,124 @@ void main() {
       expect(jan1Status.isCompletedToday, isFalse);
       expect(jan1Status.missedUtcDays, 0);
     });
+
+    test('Adaptive Daily Quest topics, InterviewEvaluation serialization, deterministic retry attemptId, & signOut cache isolation', () {
+      final state = AppState();
+      state.selectTrack(CareerTrack.backend);
+      state.addApplication(
+        const JobApplication(
+          id: 'app_iso',
+          companyName: 'PT Isolasi',
+          position: 'Backend Engineer',
+          track: CareerTrack.backend,
+          appliedAtLabel: 'Hari ini',
+          status: ApplicationStatus.waiting,
+          requirementsSummary: 'Node.js, PostgreSQL, Redis',
+        ),
+      );
+
+      // 1. Adaptive weak/improved topics: topik yang sudah dikuasai otomatis keluar dari weakTopics!
+      state.saveDailyQuestWeakTopics(
+        'app_iso',
+        const ['SQL Indexing', 'Redis Caching'],
+      );
+      expect(
+        state.dailyQuestWeakTopicsFor('app_iso'),
+        containsAll(const ['SQL Indexing', 'Redis Caching']),
+      );
+      state.saveDailyQuestWeakTopics(
+        'app_iso',
+        const ['Rate Limiting'],
+        improvedTopics: const ['SQL Indexing'],
+      );
+      expect(
+        state.dailyQuestWeakTopicsFor('app_iso'),
+        isNot(contains('SQL Indexing')),
+      );
+      expect(
+        state.dailyQuestWeakTopicsFor('app_iso'),
+        containsAll(const ['Redis Caching', 'Rate Limiting']),
+      );
+      expect(
+        state.dailyQuestImprovedTopicsFor('app_iso'),
+        contains('SQL Indexing'),
+      );
+
+      // 2. InterviewEvaluation round-trip serialization
+      final origEval = InterviewEvaluation(
+        question: 'Q1-Q5',
+        transcript: 'Transkrip lengkap',
+        contentScore: 90,
+        fluencyScore: 88,
+        confidenceScore: 86,
+        cameraFocusScore: 92,
+        feedback: 'Sangat baik',
+        strengths: const ['Struktur jelas'],
+        weaknesses: const ['Perdalam caching'],
+        jobApplicationId: 'app_iso',
+        trackId: 'backend',
+        sessionId: 'iv_1',
+        competencySessionId: 'sess_comp_1',
+        completedAtUtc: DateTime.utc(2027, 1, 1, 10, 0),
+      );
+      final restored = InterviewEvaluation.fromJson(origEval.toJson());
+      expect(restored.jobApplicationId, 'app_iso');
+      expect(restored.trackId, 'backend');
+      expect(restored.sessionId, 'iv_1');
+      expect(restored.competencySessionId, 'sess_comp_1');
+      expect(restored.contentScore, 90);
+      expect(restored.strengths, contains('Struktur jelas'));
+
+      // 3. Pending grading -> retry sukses -> TEPAT 1 attempt (tidak duplikat!)
+      state.recordAssessmentResult(
+        const AssessmentResult(
+          sessionId: 'sess_retry_1',
+          level: 6,
+          score: 0,
+          actualScore: 0.0,
+          passed: false,
+          terminatedByViolation: false,
+          records: <QuestionAnswerRecord>[],
+          nextRecommendedDifficulty: QuestionDifficulty.medium,
+          isFinalCompetencyExam: true,
+          pendingGrading: true,
+          jobApplicationId: 'app_iso',
+          companyName: 'PT Isolasi',
+        ),
+      );
+      expect(state.attemptHistory.length, 1);
+      expect(state.attemptHistory.first.pendingGrading, isTrue);
+
+      state.recordAssessmentResult(
+        const AssessmentResult(
+          sessionId: 'sess_retry_1',
+          level: 6,
+          score: 92,
+          actualScore: 91.875,
+          passed: true,
+          terminatedByViolation: false,
+          records: <QuestionAnswerRecord>[],
+          nextRecommendedDifficulty: QuestionDifficulty.hard,
+          isFinalCompetencyExam: true,
+          pendingGrading: false,
+          jobApplicationId: 'app_iso',
+          companyName: 'PT Isolasi',
+        ),
+      );
+      expect(state.attemptHistory.length, 1);
+      expect(state.attemptHistory.first.pendingGrading, isFalse);
+      expect(state.attemptHistory.first.passed, isTrue);
+
+      // 4. Sign out membersihkan seluruh cache per-user (session aktif, weak topics, interviews)
+      state.setActiveCompetencySession('app_iso', 'sess_active_99');
+      state.saveInterviewEvaluation(origEval, applicationId: 'app_iso');
+      expect(state.activeSessionIdForJob('app_iso'), 'sess_active_99');
+      expect(state.getLatestInterviewForApplication('app_iso'), isNotNull);
+
+      state.signOut();
+      expect(state.activeSessionIdForJob('app_iso'), isNull);
+      expect(state.dailyQuestWeakTopicsFor('app_iso'), isEmpty);
+      expect(state.getLatestInterviewForApplication('app_iso'), isNull);
+    });
   });
 }

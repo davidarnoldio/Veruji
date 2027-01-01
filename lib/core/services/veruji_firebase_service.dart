@@ -55,6 +55,17 @@ class VerujiFirebaseService {
   Stream<User?> get authStateChanges =>
       _auth?.authStateChanges() ?? const Stream<User?>.empty();
 
+  /// Mengambil Firebase ID Token aktual untuk header `Authorization: Bearer <token>`.
+  Future<String?> getIdToken({bool forceRefresh = false}) async {
+    final user = currentUser;
+    if (user == null) return null;
+    try {
+      return await user.getIdToken(forceRefresh);
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<void> initialize() async {
     if (_initialized) return;
     if (!kIsWeb && !Platform.isAndroid && !Platform.isIOS) return;
@@ -515,13 +526,14 @@ class VerujiFirebaseService {
   }
 
   /// Menyimpan satu entri riwayat pengerjaan tes di `users/{uid}/attempts/{attemptId}`.
-  Future<void> saveAttempt(
+  /// Mengembalikan `true` hanya apabila penulisan Firestore berhasil dikonfirmasi.
+  Future<bool> saveAttempt(
     String uid,
     String attemptId,
     Map<String, dynamic> data,
   ) async {
     final db = _db;
-    if (db == null) return;
+    if (db == null) return false;
     try {
       await db
           .collection('users')
@@ -535,7 +547,55 @@ class VerujiFirebaseService {
         },
         SetOptions(merge: true),
       );
-    } catch (_) {}
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Memuat seluruh evaluasi wawancara per lowongan dari `users/{uid}/interviews`.
+  Future<List<Map<String, dynamic>>> fetchInterviews(String uid) async {
+    final db = _db;
+    if (db == null) return const [];
+    try {
+      final query = await db
+          .collection('users')
+          .doc(uid)
+          .collection('interviews')
+          .get();
+      return query.docs
+          .map((d) => <String, dynamic>{'jobApplicationId': d.id, ...d.data()})
+          .toList(growable: false);
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// Menyimpan evaluasi wawancara permanen terpisah per lowongan di `users/{uid}/interviews/{appId}`.
+  Future<bool> saveInterviewEvaluation(
+    String uid,
+    String appId,
+    Map<String, dynamic> data,
+  ) async {
+    final db = _db;
+    if (db == null || appId.trim().isEmpty) return false;
+    try {
+      await db
+          .collection('users')
+          .doc(uid)
+          .collection('interviews')
+          .doc(appId)
+          .set(
+        {
+          ...data,
+          'updatedAt': FieldValue.serverTimestamp(),
+        },
+        SetOptions(merge: true),
+      );
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   /// Memuat daftar lamaran dari `users/{uid}/applications`.
@@ -557,13 +617,13 @@ class VerujiFirebaseService {
   }
 
   /// Menyimpan satu entri lamaran di `users/{uid}/applications/{appId}`.
-  Future<void> saveApplication(
+  Future<bool> saveApplication(
     String uid,
     String appId,
     Map<String, dynamic> data,
   ) async {
     final db = _db;
-    if (db == null) return;
+    if (db == null) return false;
     try {
       await db
           .collection('users')
@@ -577,7 +637,27 @@ class VerujiFirebaseService {
         },
         SetOptions(merge: true),
       );
-    } catch (_) {}
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Menghapus satu entri lamaran dari `users/{uid}/applications/{appId}`.
+  Future<bool> deleteApplication(String uid, String appId) async {
+    final db = _db;
+    if (db == null) return false;
+    try {
+      await db
+          .collection('users')
+          .doc(uid)
+          .collection('applications')
+          .doc(appId)
+          .delete();
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   /// Menghapus seluruh dokumen pengguna, subkoleksi lamaran, dan akun Firebase Auth
@@ -626,6 +706,14 @@ class VerujiFirebaseService {
         for (final doc in attempts.docs) {
           await doc.reference.delete();
         }
+        final interviews = await db
+            .collection('users')
+            .doc(uid)
+            .collection('interviews')
+            .get();
+        for (final doc in interviews.docs) {
+          await doc.reference.delete();
+        }
         await db.collection('users').doc(uid).delete();
         await db.collection('face_registry').doc(uid).delete();
         final email = user?.email;
@@ -635,7 +723,9 @@ class VerujiFirebaseService {
               .doc(emailRegistryKey(email))
               .delete();
         }
-      } catch (_) {}
+      } catch (_) {
+        return 'Sebagian data cloud gagal dihapus. Periksa koneksi internet Anda lalu coba ulangi penghapusan.';
+      }
     }
 
     // Hapus akun Firebase Auth secara permanen agar tidak bisa login kembali.

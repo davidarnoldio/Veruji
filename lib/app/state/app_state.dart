@@ -21,6 +21,10 @@ class AppState extends ChangeNotifier {
         _faceStorage = faceStorage ?? const FaceProfileStorage(),
         _firebase = firebaseService ?? VerujiFirebaseService() {
     loadPersistedFaceProfile();
+    this.aiRepository.setIdTokenProvider(
+      ({forceRefresh = false}) =>
+          _firebase.getIdToken(forceRefresh: forceRefresh),
+    );
 
     // Pulihkan sesi login secara sinkron sejak frame pertama agar pengguna yang
     // belum logout langsung masuk Beranda (tidak pernah diminta daftar/login ulang).
@@ -147,20 +151,71 @@ class AppState extends ChangeNotifier {
       _activeCompetencySessions[key] = sessionId;
     }
     notifyListeners();
+    _syncToFirestore();
   }
 
   List<String> dailyQuestWeakTopicsFor(String? jobApplicationId) {
     if (jobApplicationId == null || jobApplicationId.trim().isEmpty) {
       return const <String>[];
     }
+    final app = applicationById(jobApplicationId);
+    final merged = <String>{
+      ...?app?.dailyQuestWeakTopics,
+      ...?_dailyQuestWeakTopicsByAppId[jobApplicationId],
+    };
+    return List<String>.unmodifiable(merged);
+  }
+
+  List<String> dailyQuestImprovedTopicsFor(String? jobApplicationId) {
+    if (jobApplicationId == null || jobApplicationId.trim().isEmpty) {
+      return const <String>[];
+    }
+    final app = applicationById(jobApplicationId);
     return List<String>.unmodifiable(
-      _dailyQuestWeakTopicsByAppId[jobApplicationId] ?? const <String>[],
+      app?.dailyQuestImprovedTopics ?? const <String>[],
     );
   }
 
-  void saveDailyQuestWeakTopics(String? jobApplicationId, List<String> topics) {
+  /// Memperbarui topik lemah & topik yang sudah dikuasai per lowongan secara persisten
+  /// (topik yang sudah meningkat tidak dipertahankan sebagai kelemahan permanen).
+  void saveDailyQuestWeakTopics(
+    String? jobApplicationId,
+    List<String> topics, {
+    List<String> improvedTopics = const <String>[],
+  }) {
     if (jobApplicationId == null || jobApplicationId.trim().isEmpty) return;
-    _dailyQuestWeakTopicsByAppId[jobApplicationId] = topics.toSet().toList();
+    final improvedNorm =
+        improvedTopics.map((e) => e.trim().toLowerCase()).where((e) => e.isNotEmpty).toSet();
+    final idx = _applications.indexWhere((a) => a.id == jobApplicationId);
+    final existingWeak = idx != -1
+        ? _applications[idx].dailyQuestWeakTopics
+        : (_dailyQuestWeakTopicsByAppId[jobApplicationId] ?? const <String>[]);
+    final existingImproved = idx != -1
+        ? _applications[idx].dailyQuestImprovedTopics
+        : const <String>[];
+
+    final nextWeak = <String>[
+      for (final w in existingWeak)
+        if (!improvedNorm.contains(w.trim().toLowerCase())) w,
+      for (final w in topics)
+        if (w.trim().isNotEmpty && !improvedNorm.contains(w.trim().toLowerCase()))
+          w.trim(),
+    ].toSet().take(50).toList();
+
+    final nextImproved = <String>{
+      ...existingImproved,
+      ...improvedTopics.map((e) => e.trim()).where((e) => e.isNotEmpty),
+    }.take(50).toList();
+
+    _dailyQuestWeakTopicsByAppId[jobApplicationId] = nextWeak;
+    if (idx != -1) {
+      final updated = _applications[idx].copyWith(
+        dailyQuestWeakTopics: nextWeak,
+        dailyQuestImprovedTopics: nextImproved,
+      );
+      _applications[idx] = updated;
+      _persistApplication(updated);
+    }
     notifyListeners();
   }
 
@@ -618,17 +673,44 @@ class AppState extends ChangeNotifier {
                 const <String>[],
           );
         }
+        if (data['activeCompetencySessions'] is Map) {
+          _activeCompetencySessions.clear();
+          (data['activeCompetencySessions'] as Map).forEach((k, v) {
+            if (v is String && v.trim().isNotEmpty) {
+              _activeCompetencySessions[k.toString()] = v.trim();
+            }
+          });
+        }
         if (data['latestInterview'] is Map<String, dynamic>) {
           final iv = data['latestInterview'] as Map<String, dynamic>;
-          _latestInterview = InterviewEvaluation(
-            question: (iv['question'] as String?) ?? '',
-            transcript: (iv['transcript'] as String?) ?? '',
-            contentScore: (iv['contentScore'] as num?)?.toInt() ?? 0,
-            fluencyScore: (iv['fluencyScore'] as num?)?.toInt() ?? 0,
-            confidenceScore: (iv['confidenceScore'] as num?)?.toInt() ?? 0,
-            cameraFocusScore: (iv['cameraFocusScore'] as num?)?.toInt() ?? 0,
-            feedback: (iv['feedback'] as String?) ?? '',
-          );
+          _latestInterview = InterviewEvaluation.fromJson(iv);
+        }
+      }
+
+      // Pulihkan seluruh evaluasi wawancara per lowongan dari subkoleksi `users/{uid}/interviews`.
+      final rawInterviews = await _firebase.fetchInterviews(uid);
+      if (rawInterviews.isNotEmpty) {
+        _interviewsByAppId.clear();
+        for (final raw in rawInterviews) {
+          final eval = InterviewEvaluation.fromJson(raw);
+          final appId = eval.jobApplicationId;
+          if (appId != null && appId.trim().isNotEmpty) {
+            _interviewsByAppId[appId] = eval;
+          }
+        }
+      }
+
+      // Sinkronkan sesi aktif dari backend (pemulihan lintas perangkat & pasca force close).
+      final serverActive = await aiRepository.fetchActiveSessions(
+        mode: 'competency',
+        userId: uid,
+      );
+      for (final s in serverActive) {
+        final sid = s['sessionId'] as String?;
+        final appId = s['jobApplicationId'] as String?;
+        if (sid != null && sid.isNotEmpty) {
+          final key = (appId == null || appId.trim().isEmpty) ? 'default' : appId;
+          _activeCompetencySessions[key] = sid;
         }
       }
 
@@ -677,11 +759,29 @@ class AppState extends ChangeNotifier {
                           ?.map((e) => e.toString())
                           .toList() ??
                       const <String>[],
+              dailyQuestWeakTopics: (raw['dailyQuestWeakTopics'] as List?)
+                      ?.map((e) => e.toString())
+                      .toList() ??
+                  const <String>[],
+              dailyQuestImprovedTopics:
+                  (raw['dailyQuestImprovedTopics'] as List?)
+                          ?.map((e) => e.toString())
+                          .toList() ??
+                      const <String>[],
               lastDailyQuestDurationSec:
                   (raw['lastDailyQuestDurationSec'] as num?)?.toInt(),
               skippedH1Review: raw['skippedH1Review'] == true,
             ),
           );
+          if (raw['dailyQuestWeakTopics'] is List) {
+            final appId = (raw['id'] as String?) ?? '';
+            if (appId.isNotEmpty) {
+              _dailyQuestWeakTopicsByAppId[appId] =
+                  (raw['dailyQuestWeakTopics'] as List)
+                      .map((e) => e.toString())
+                      .toList();
+            }
+          }
         }
       }
 
@@ -753,6 +853,7 @@ class AppState extends ChangeNotifier {
                   _registeredFaceProfile!.registeredAt.toIso8601String(),
               'signature': _registeredFaceProfile!.signature.toJson(),
             },
+      'activeCompetencySessions': _activeCompetencySessions,
     };
     unawaited(_firebase.saveUserDocument(uid, payload));
     if (_userEmail.contains('@')) {
@@ -788,6 +889,10 @@ class AppState extends ChangeNotifier {
     _latestRecommendation = null;
     _latestInterview = null;
     _interviewsByAppId.clear();
+    _activeCompetencySessions.clear();
+    _dailyQuestWeakTopicsByAppId.clear();
+    _lastServerUtcNow = null;
+    _lastServerUtcFetchedAt = null;
     _bestScores.clear();
     _trackProgressMap.clear();
     _retrainTopics.clear();
@@ -828,21 +933,15 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  /// Memeriksa lintas akun di `face_registry` apakah wajah [candidate] sudah
-  /// terdaftar pada akun VERUJI lain (aturan 1 wajah = 1 akun).
+  /// Memeriksa lintas akun di server (Admin SDK) apakah wajah [candidate] sudah
+  /// terdaftar pada akun VERUJI lain tanpa mengekspos biometrik pengguna lain ke klien.
   Future<bool> isFaceDuplicateOnAnotherAccount(
     FaceBiometricSignature candidate,
   ) async {
-    if (!_firebase.isReady) return false;
-    final otherSigs =
-        await _firebase.fetchOtherFaceSignatures(_firebase.currentUid);
-    for (final raw in otherSigs) {
-      final existing = FaceBiometricSignature.fromJson(raw);
-      if (candidate.distanceTo(existing) <= 0.12) {
-        return true;
-      }
-    }
-    return false;
+    return aiRepository.checkFaceDuplicateServerSide(
+      signatureJson: candidate.toJson(),
+      userId: _firebase.currentUid,
+    );
   }
 
   Future<void> saveRegisteredFaceProfile({
@@ -970,7 +1069,34 @@ class AppState extends ChangeNotifier {
             .toUtc();
     final targetId = applicationId ?? evaluation.jobApplicationId;
     if (targetId != null && targetId.trim().isNotEmpty) {
-      _interviewsByAppId[targetId] = evaluation;
+      final scopedEval = InterviewEvaluation(
+        question: evaluation.question,
+        transcript: evaluation.transcript,
+        contentScore: evaluation.contentScore,
+        fluencyScore: evaluation.fluencyScore,
+        confidenceScore: evaluation.confidenceScore,
+        cameraFocusScore: evaluation.cameraFocusScore,
+        feedback: evaluation.feedback,
+        strengths: evaluation.strengths,
+        weaknesses: evaluation.weaknesses,
+        betterAnswerExample: evaluation.betterAnswerExample,
+        practiceRecommendation: evaluation.practiceRecommendation,
+        cameraFocusMeasured: evaluation.cameraFocusMeasured,
+        isMeasurementIncomplete: evaluation.isMeasurementIncomplete,
+        jobApplicationId: targetId,
+        trackId: evaluation.trackId ?? _selectedTrack?.name,
+        sessionId: evaluation.sessionId ??
+            'iv_${targetId}_${nowUtc.millisecondsSinceEpoch}',
+        competencySessionId: evaluation.competencySessionId,
+        completedAtUtc: nowUtc,
+      );
+      _interviewsByAppId[targetId] = scopedEval;
+      final uid = _firebase.currentUid;
+      if (uid != null) {
+        unawaited(
+          _firebase.saveInterviewEvaluation(uid, targetId, scopedEval.toJson()),
+        );
+      }
     }
     final index = targetId != null
         ? _applications.indexWhere((a) => a.id == targetId)
@@ -1024,6 +1150,8 @@ class AppState extends ChangeNotifier {
         'firstDailyQuestAvailableAtUtc':
             application.firstDailyQuestAvailableAtUtc?.toIso8601String(),
         'dailyQuestCompletedDatesUtc': application.dailyQuestCompletedDatesUtc,
+        'dailyQuestWeakTopics': application.dailyQuestWeakTopics,
+        'dailyQuestImprovedTopics': application.dailyQuestImprovedTopics,
         'lastDailyQuestDurationSec': application.lastDailyQuestDurationSec,
         'skippedH1Review': application.skippedH1Review,
       }),
@@ -1046,6 +1174,12 @@ class AppState extends ChangeNotifier {
 
   void deleteApplication(String id) {
     _applications.removeWhere((item) => item.id == id);
+    _interviewsByAppId.remove(id);
+    _dailyQuestWeakTopicsByAppId.remove(id);
+    final uid = _firebase.currentUid;
+    if (uid != null) {
+      unawaited(_firebase.deleteApplication(uid, id));
+    }
     notifyListeners();
   }
 
@@ -1076,7 +1210,9 @@ class AppState extends ChangeNotifier {
   void skipH1Review(String id) {
     final index = _applications.indexWhere((item) => item.id == id);
     if (index == -1) return;
-    _applications[index] = _applications[index].copyWith(skippedH1Review: true);
+    final updated = _applications[index].copyWith(skippedH1Review: true);
+    _applications[index] = updated;
+    _persistApplication(updated);
     notifyListeners();
   }
 
@@ -1142,7 +1278,9 @@ class AppState extends ChangeNotifier {
     // Jika penilaian AI gagal (Pending Grading), simpan riwayat secara PERMANEN
     // ke Firestore (jika login) & memori TANPA mengubah skor terbaik atau membuka fitur berikutnya.
     if (result.pendingGrading) {
-      final attemptId = 'att_${DateTime.now().millisecondsSinceEpoch}';
+      final attemptId = (result.sessionId != null && result.sessionId!.isNotEmpty)
+          ? 'att_${result.sessionId}'
+          : 'att_${DateTime.now().millisecondsSinceEpoch}';
       final entry = AssessmentAttemptHistory(
         id: attemptId,
         sessionId: result.sessionId,
@@ -1159,7 +1297,7 @@ class AppState extends ChangeNotifier {
                 userAnswer: r.answer,
                 isCorrect: false,
                 aiFeedback:
-                    'Jawaban tersimpan. Menunggu penilaian resmi dari layanan AI.',
+                    'Menunggu penilaian resmi dari layanan AI.',
               ),
             )
             .toList(growable: false),
@@ -1171,7 +1309,12 @@ class AppState extends ChangeNotifier {
         pendingGrading: true,
         configVersion: '2026-12-31.v2',
       );
-      _attemptHistory.insert(0, entry);
+      final existingIdx = _attemptHistory.indexWhere((a) => a.id == attemptId);
+      if (existingIdx != -1) {
+        _attemptHistory[existingIdx] = entry;
+      } else {
+        _attemptHistory.insert(0, entry);
+      }
       final uid = _firebase.currentUid;
       if (uid != null) {
         unawaited(_firebase.saveAttempt(uid, attemptId, entry.toJson()));
@@ -1248,8 +1391,10 @@ class AppState extends ChangeNotifier {
     }
     _snapshotCurrentTrackProgress();
 
-    // Simpan riwayat pengerjaan lengkap beserta saran AI untuk setiap soal.
-    final attemptId = 'att_${DateTime.now().millisecondsSinceEpoch}';
+    // Gunakan attemptId deterministik berdasarkan sessionId agar retry tidak pernah menggandakan riwayat.
+    final attemptId = (result.sessionId != null && result.sessionId!.isNotEmpty)
+        ? 'att_${result.sessionId}'
+        : 'att_${DateTime.now().millisecondsSinceEpoch}';
     final items = result.records.map((r) {
       final rawFeedback = (r.aiFeedback ?? '').trim();
       final suggestion = rawFeedback.isNotEmpty
@@ -1379,6 +1524,10 @@ class AppState extends ChangeNotifier {
     _latestRecommendation = null;
     _latestInterview = null;
     _interviewsByAppId.clear();
+    _activeCompetencySessions.clear();
+    _dailyQuestWeakTopicsByAppId.clear();
+    _lastServerUtcNow = null;
+    _lastServerUtcFetchedAt = null;
     _bestScores.clear();
     _trackProgressMap.clear();
     _retrainTopics.clear();

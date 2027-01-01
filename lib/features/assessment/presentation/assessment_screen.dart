@@ -62,10 +62,15 @@ class _AssessmentScreenState extends State<AssessmentScreen>
   bool _hasReceivedObstructionAlert = false;
   bool _isDialogOpen = false;
   bool _isFinished = false;
+  bool _isSyncingGroupTimer = false;
+  bool _isSubmittingGroup = false;
+  bool _isGroupLockedLocally = false;
+  bool _pendingGroupSync = false;
+  bool _pendingTimedOutSubmit = false;
+  String? _groupSyncError;
   Duration _remainingTime = Duration.zero;
   Duration _elapsedTime = Duration.zero;
   QuestionDifficulty? _activeGroupDifficulty;
-  DateTime? _groupStartedAt;
   DateTime? _groupEndsAt;
   final Stopwatch _groupMonotonicWatch = Stopwatch();
   Duration _groupInitialRemaining = Duration.zero;
@@ -76,10 +81,29 @@ class _AssessmentScreenState extends State<AssessmentScreen>
   String _autosaveStatus = '';
   int _draftRevision = 0;
   Timer? _autosaveDebounce;
-  ({String sessionId, String questionId, String answer, int revision})?
-      _pendingDraftSnapshot;
+  ({
+    String sessionId,
+    String questionId,
+    int questionIndex,
+    String answer,
+    int revision,
+  })? _pendingDraftSnapshot;
+  final List<({String sessionId, String incidentId, String reason, int durationMs})>
+      _pendingIncidents = <({
+    String sessionId,
+    String incidentId,
+    String reason,
+    int durationMs,
+  })>[];
   double? _initialScreenWidth;
   double? _initialScreenHeight;
+
+  bool get _isInputLocked =>
+      _isGrading ||
+      _isSyncingGroupTimer ||
+      _isSubmittingGroup ||
+      _isGroupLockedLocally ||
+      _pendingGroupSync;
 
   final List<QuestionAnswerRecord> _records = <QuestionAnswerRecord>[];
   final Map<int, String> _draftAnswers = <int, String>{};
@@ -119,19 +143,75 @@ class _AssessmentScreenState extends State<AssessmentScreen>
             : null);
     _requirementsSnapshot = targetJob;
 
-    // SESSION RECOVERY: Jika ada sesi Tes Kompeten aktif yang belum selesai,
-    // pulihkan dari backend melalui recoverSession() tanpa membuat 8 soal baru!
+    // SESSION RECOVERY PERSISTEN: Periksa cache AppState DAN query backend
+    // `/api/assessment/sessions/active` agar sesi tetap pulih setelah force close / ganti perangkat.
     if (widget.isFinalCompetencyExam) {
-      final existingId =
+      var existingId =
           widget.appState.activeSessionIdForJob(widget.jobApplicationId);
+      if (existingId == null || existingId.isEmpty) {
+        final serverActive =
+            await widget.appState.aiRepository.fetchActiveSessions(
+          mode: 'competency',
+          jobApplicationId: widget.jobApplicationId,
+          userId: widget.appState.userEmail,
+        );
+        if (serverActive.isNotEmpty) {
+          existingId = serverActive.first['sessionId'] as String?;
+          if (existingId != null && existingId.isNotEmpty) {
+            widget.appState.setActiveCompetencySession(
+              widget.jobApplicationId,
+              existingId,
+            );
+          }
+        }
+      }
+
       if (existingId != null && existingId.isNotEmpty) {
-        final recovered =
-            await widget.appState.aiRepository.recoverSession(existingId);
-        if (recovered != null && mounted) {
+        final recovery = await widget.appState.aiRepository
+            .recoverSessionDetailed(
+          existingId,
+          userId: widget.appState.userEmail,
+        );
+        if (!mounted) return;
+
+        // Jangan membuat 8 soal baru ketika recovery gagal akibat gangguan jaringan / auth!
+        if (recovery.state == SessionRecoveryState.networkError ||
+            recovery.state == SessionRecoveryState.unauthorized) {
+          setState(() {
+            _isLoadingQuestions = false;
+            _loadErrorMessage = recovery.errorMessage ??
+                'Gagal memulihkan sesi tes aktif. Periksa koneksi lalu ketuk Coba Lagi.';
+          });
+          return;
+        }
+
+        if (recovery.state == SessionRecoveryState.notFound) {
+          widget.appState.setActiveCompetencySession(
+            widget.jobApplicationId,
+            null,
+          );
+        }
+
+        final recovered = recovery.data;
+        if (recovered != null) {
           final status = (recovered['status'] as String?) ?? '';
-          final rawQs = (recovered['questions'] as List<dynamic>? ?? const []);
-          if ((status == 'READY' || status == 'IN_PROGRESS') &&
-              rawQs.length == CompetencyExamConfig.questionCount) {
+          if (status == 'GRADED' || status == 'DISQUALIFIED') {
+            widget.appState.setActiveCompetencySession(
+              widget.jobApplicationId,
+              null,
+            );
+          } else if (status == 'PENDING_GRADING' || status == 'GRADING') {
+            setState(() {
+              _isLoadingQuestions = false;
+              _loadErrorMessage = status == 'GRADING'
+                  ? 'Penilaian sesi sebelumnya sedang berlangsung. Tunggu sebentar lalu ketuk Coba Lagi.'
+                  : 'Penilaian sesi sebelumnya masih tertunda. Buka halaman Riwayat untuk mencoba penilaian kembali tanpa mengulang tes.';
+            });
+            return;
+          } else if ((status == 'READY' || status == 'IN_PROGRESS') &&
+              (recovered['questions'] as List<dynamic>? ?? const []).length ==
+                  CompetencyExamConfig.questionCount) {
+            final rawQs = recovered['questions'] as List<dynamic>;
             final recoveredQuestions = rawQs.map((item) {
               final map = item as Map<String, dynamic>;
               final diffRaw = (map['difficulty'] as String?) ?? 'medium';
@@ -168,9 +248,72 @@ class _AssessmentScreenState extends State<AssessmentScreen>
             _draftRevision = maxRev;
             _violationCount =
                 (recovered['warningCount'] as num?)?.toInt() ?? 0;
-            final recIdx =
+
+            // Pulihkan durasi & record kelompok yang sudah dikunci sebelumnya.
+            final groupsMap =
+                (recovered['groups'] as Map<String, dynamic>?) ?? const {};
+            _records.clear();
+            for (final diff in const [
+              QuestionDifficulty.easy,
+              QuestionDifficulty.medium,
+              QuestionDifficulty.hard,
+            ]) {
+              final g = groupsMap[diff.name];
+              if (g is Map<String, dynamic> && g['locked'] == true) {
+                final elapsedMs = (g['officialElapsedMs'] as num?)?.toInt() ??
+                    CompetencyExamConfig.groupFor(diff).durationSeconds * 1000;
+                _groupElapsedMs[diff] = elapsedMs;
+                final groupQs = recoveredQuestions
+                    .asMap()
+                    .entries
+                    .where((e) => e.value.difficulty == diff)
+                    .toList();
+                for (final entry in groupQs) {
+                  _records.add(
+                    QuestionAnswerRecord(
+                      question: entry.value,
+                      answer: (_draftAnswers[entry.key] ?? '').trim(),
+                      elapsed: Duration(
+                        milliseconds:
+                            groupQs.isEmpty ? 0 : elapsedMs ~/ groupQs.length,
+                      ),
+                      isCorrect: false,
+                      isSlow: g['timedOut'] == true,
+                      timedOut: g['timedOut'] == true,
+                    ),
+                  );
+                }
+              }
+            }
+
+            // Validasi currentQuestionIndex agar tidak menunjuk ke kelompok yang sudah dikunci.
+            var recIdx =
                 ((recovered['currentQuestionIndex'] as num?)?.toInt() ?? 0)
                     .clamp(0, recoveredQuestions.length - 1);
+            final firstUnlockedIdx = recoveredQuestions.indexWhere((q) {
+              final g = groupsMap[q.difficulty.name];
+              return !(g is Map<String, dynamic> && g['locked'] == true);
+            });
+            if (firstUnlockedIdx == -1) {
+              // Semua kelompok sudah terkunci -> langsung lanjutkan grading resmi!
+              final recSession = GeneratedAssessmentSession(
+                sessionId: existingId,
+                questions: recoveredQuestions,
+                isFromAiBackend: true,
+              );
+              setState(() {
+                _session = recSession;
+                _isLoadingQuestions = false;
+                _loadErrorMessage = null;
+              });
+              await _finishAndGrade(recSession);
+              return;
+            }
+            final recDiff = recoveredQuestions[recIdx].difficulty;
+            final recGroup = groupsMap[recDiff.name];
+            if (recGroup is Map<String, dynamic> && recGroup['locked'] == true) {
+              recIdx = firstUnlockedIdx;
+            }
 
             await showDialog<void>(
               context: context,
@@ -255,9 +398,10 @@ class _AssessmentScreenState extends State<AssessmentScreen>
     _startQuestionTimer();
   }
 
-  /// Mengambil snapshot immutable (sessionId, questionId, answer, revision) SEBELUM
-  /// timer debounce berjalan agar perpindahan soal cepat tidak pernah menukar draft antarsoal.
+  /// Mengambil snapshot immutable (sessionId, questionId, questionIndex, answer, revision)
+  /// SEBELUM timer debounce berjalan agar perpindahan soal cepat tidak pernah menukar draft antarsoal.
   void _scheduleAutosaveDraft() {
+    if (_isInputLocked) return;
     final sessionId = _session?.sessionId;
     final questions = _session?.questions;
     if (sessionId == null ||
@@ -269,13 +413,14 @@ class _AssessmentScreenState extends State<AssessmentScreen>
     final snapshot = (
       sessionId: sessionId,
       questionId: questions[_currentIndex].id,
+      questionIndex: _currentIndex,
       answer: _answerController.text,
       revision: _draftRevision,
     );
     _pendingDraftSnapshot = snapshot;
-    _draftAnswers[_currentIndex] = snapshot.answer;
-    if (_autosaveStatus != 'Menyimpan...') {
-      setState(() => _autosaveStatus = 'Menyimpan...');
+    _draftAnswers[snapshot.questionIndex] = snapshot.answer;
+    if (_autosaveStatus != 'Sedang menyinkronkan jawaban.') {
+      setState(() => _autosaveStatus = 'Sedang menyinkronkan jawaban.');
     }
 
     _autosaveDebounce?.cancel();
@@ -285,21 +430,45 @@ class _AssessmentScreenState extends State<AssessmentScreen>
   }
 
   Future<void> _flushDraftSnapshot(
-    ({String sessionId, String questionId, String answer, int revision})
-        snapshot,
+    ({
+      String sessionId,
+      String questionId,
+      int questionIndex,
+      String answer,
+      int revision,
+    }) snapshot,
   ) async {
-    final ok = await widget.appState.aiRepository.saveAnswerDraft(
+    final outcome = await widget.appState.aiRepository.saveAnswerDraft(
       sessionId: snapshot.sessionId,
       questionId: snapshot.questionId,
       answer: snapshot.answer,
       revision: snapshot.revision,
-      currentQuestionIndex: _currentIndex,
+      currentQuestionIndex: snapshot.questionIndex,
+      userId: widget.appState.userEmail,
     );
     if (!mounted) return;
-    if (_pendingDraftSnapshot?.revision == snapshot.revision) {
-      _pendingDraftSnapshot = null;
+    // Jangan hapus pending snapshot sebelum backend mengonfirmasi bahwa data diterima!
+    if (outcome.isConfirmed) {
+      if (_pendingDraftSnapshot?.revision == snapshot.revision) {
+        _pendingDraftSnapshot = null;
+      }
       setState(() {
-        _autosaveStatus = ok ? 'Tersimpan' : 'Gagal menyimpan';
+        _autosaveStatus = outcome.savedPermanently
+            ? 'Tersimpan permanen'
+            : 'Tersinkron ke server';
+      });
+    } else if (outcome.status == DraftSaveStatus.groupLocked) {
+      if (_pendingDraftSnapshot?.revision == snapshot.revision) {
+        _pendingDraftSnapshot = null;
+      }
+      setState(() {
+        _isGroupLockedLocally = true;
+        _autosaveStatus = 'Kelompok sudah dikunci';
+      });
+    } else {
+      setState(() {
+        _autosaveStatus =
+            'Jawaban belum terkonfirmasi oleh server. Coba lagi.';
       });
     }
   }
@@ -309,6 +478,30 @@ class _AssessmentScreenState extends State<AssessmentScreen>
     final pending = _pendingDraftSnapshot;
     if (pending != null) {
       await _flushDraftSnapshot(pending);
+    }
+  }
+
+  Future<void> _flushPendingIncidents() async {
+    if (_pendingIncidents.isEmpty) return;
+    final copy = List.of(_pendingIncidents);
+    for (final inc in copy) {
+      final ack = await widget.appState.aiRepository.recordProctoringIncident(
+        sessionId: inc.sessionId,
+        incidentId: inc.incidentId,
+        reason: inc.reason,
+        durationMs: inc.durationMs,
+        userId: widget.appState.userEmail,
+      );
+      if (ack != null) {
+        _pendingIncidents.removeWhere((e) => e.incidentId == inc.incidentId);
+        if (mounted && ack.warningCount > _violationCount) {
+          setState(() => _violationCount = ack.warningCount);
+        }
+        if (ack.disqualified && !_isFinished) {
+          await _terminateExamFailed();
+          return;
+        }
+      }
     }
   }
 
@@ -325,12 +518,26 @@ class _AssessmentScreenState extends State<AssessmentScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (_isFinished || _isDialogOpen || _isLoadingQuestions) return;
+    if (_isFinished || _isLoadingQuestions) return;
+    if (state == AppLifecycleState.inactive) {
+      unawaited(_flushPendingDraftNow());
+      return;
+    }
     if (state == AppLifecycleState.paused) {
       unawaited(_flushPendingDraftNow());
-      _handleViolation(
-        reason: 'Kamu terdeteksi keluar dari aplikasi saat tes berlangsung.',
-      );
+      if (!_isDialogOpen) {
+        _handleViolation(
+          reason: 'Kamu terdeteksi keluar dari aplikasi saat tes berlangsung.',
+        );
+      }
+      return;
+    }
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_flushPendingDraftNow());
+      unawaited(_flushPendingIncidents());
+      if (widget.isFinalCompetencyExam && _activeGroupDifficulty != null) {
+        unawaited(_syncActiveGroupTimerWithServer(_activeGroupDifficulty!));
+      }
     }
   }
 
@@ -356,12 +563,6 @@ class _AssessmentScreenState extends State<AssessmentScreen>
     }
   }
 
-  Duration _groupDurationFor(QuestionDifficulty diff) {
-    return Duration(
-      seconds: CompetencyExamConfig.groupFor(diff).durationSeconds,
-    );
-  }
-
   List<int> _indicesInGroup(QuestionDifficulty diff) {
     final questions = _session?.questions ?? const <AssessmentQuestion>[];
     final result = <int>[];
@@ -385,6 +586,76 @@ class _AssessmentScreenState extends State<AssessmentScreen>
     });
   }
 
+  Future<void> _syncActiveGroupTimerWithServer(
+    QuestionDifficulty diff,
+  ) async {
+    final sessionId = _session?.sessionId;
+    if (sessionId == null || sessionId.isEmpty) return;
+
+    setState(() {
+      _isSyncingGroupTimer = true;
+      _groupSyncError = null;
+    });
+
+    final timing = await widget.appState.aiRepository.startCompetencyGroup(
+      sessionId: sessionId,
+      difficulty: diff,
+      userId: widget.appState.userEmail,
+    );
+    if (!mounted || _isFinished) return;
+
+    if (!timing.ok || timing.deadline == null || timing.serverNow == null) {
+      setState(() {
+        _isSyncingGroupTimer = false;
+        _groupSyncError =
+            'Gagal menyinkronkan waktu resmi server. Periksa koneksi lalu ketuk Coba Lagi.';
+      });
+      return;
+    }
+
+    final remaining = timing.remainingMs != null
+        ? Duration(milliseconds: timing.remainingMs!)
+        : timing.deadline!.difference(timing.serverNow!);
+    final clamped = remaining.isNegative ? Duration.zero : remaining;
+
+    _activeGroupDifficulty = diff;
+    _groupInitialRemaining = clamped;
+    _groupMonotonicWatch
+      ..reset()
+      ..start();
+    _groupEndsAt = DateTime.now().add(clamped);
+
+    setState(() {
+      _isSyncingGroupTimer = false;
+      _groupSyncError = null;
+      _isGroupLockedLocally = timing.locked;
+      _remainingTime = clamped;
+    });
+
+    if (clamped <= Duration.zero || timing.locked) {
+      await _handleGroupTimedOut();
+      return;
+    }
+
+    _questionTimer?.cancel();
+    _questionTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
+      if (!mounted || _isFinished || _groupEndsAt == null) return;
+      final left = _groupInitialRemaining - _groupMonotonicWatch.elapsed;
+      if (left <= Duration.zero) {
+        _questionTimer?.cancel();
+        _remainingTime = Duration.zero;
+        _handleGroupTimedOut();
+        return;
+      }
+      if (left.inSeconds != _remainingTime.inSeconds) {
+        setState(() {
+          _remainingTime = left;
+          _elapsedTime = _groupMonotonicWatch.elapsed;
+        });
+      }
+    });
+  }
+
   void _startQuestionTimer() {
     final questions = _session?.questions;
     if (questions == null || questions.isEmpty) return;
@@ -393,67 +664,14 @@ class _AssessmentScreenState extends State<AssessmentScreen>
     _elapsedTime = Duration.zero;
 
     if (widget.isFinalCompetencyExam) {
-      // Tes Kompeten: sinkronkan awal kelompok dengan backend (server-authoritative deadline)
-      // lalu gunakan monotonic Stopwatch agar perubahan jam perangkat tidak mengganggu countdown.
+      // SERVER-AUTHORITATIVE TIMER: Tunggu konfirmasi `startCompetencyGroup()` dari backend
+      // SEBELUM kelompok dinyatakan aktif & countdown monotonic Stopwatch dimulai.
       if (_activeGroupDifficulty != currentQuestion.difficulty ||
           _groupEndsAt == null) {
         _activeGroupDifficulty = currentQuestion.difficulty;
-        final fallbackDuration = _groupDurationFor(currentQuestion.difficulty);
-        _groupStartedAt = DateTime.now();
-        _groupEndsAt = _groupStartedAt!.add(fallbackDuration);
-        _groupInitialRemaining = fallbackDuration;
-        _groupMonotonicWatch
-          ..reset()
-          ..start();
-        _remainingTime = fallbackDuration;
-
-        final sessionId = _session?.sessionId;
-        if (sessionId != null && sessionId.isNotEmpty) {
-          unawaited(
-            widget.appState.aiRepository
-                .startCompetencyGroup(
-                  sessionId: sessionId,
-                  difficulty: currentQuestion.difficulty,
-                )
-                .then((timing) {
-                  if (!mounted ||
-                      _isFinished ||
-                      _activeGroupDifficulty != currentQuestion.difficulty) {
-                    return;
-                  }
-                  if (timing.deadline != null && timing.serverNow != null) {
-                    final serverRemaining =
-                        timing.deadline!.difference(timing.serverNow!);
-                    final clamped = serverRemaining.isNegative
-                        ? Duration.zero
-                        : serverRemaining;
-                    _groupInitialRemaining = clamped;
-                    _groupMonotonicWatch
-                      ..reset()
-                      ..start();
-                    _groupEndsAt = DateTime.now().add(clamped);
-                    setState(() => _remainingTime = clamped);
-                  }
-                }),
-          );
-        }
+        _questionTimer?.cancel();
+        unawaited(_syncActiveGroupTimerWithServer(currentQuestion.difficulty));
       }
-      _questionTimer?.cancel();
-      _questionTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
-        if (!mounted || _isFinished || _groupEndsAt == null) return;
-        final left = _groupInitialRemaining - _groupMonotonicWatch.elapsed;
-        if (left <= Duration.zero) {
-          _remainingTime = Duration.zero;
-          _handleGroupTimedOut();
-          return;
-        }
-        if (left.inSeconds != _remainingTime.inSeconds) {
-          setState(() {
-            _remainingTime = left;
-            _elapsedTime = _groupMonotonicWatch.elapsed;
-          });
-        }
-      });
       return;
     }
 
@@ -477,16 +695,17 @@ class _AssessmentScreenState extends State<AssessmentScreen>
   }
 
   /// Menyelesaikan satu kelompok kesulitan pada Tes Kompeten (baik manual atau waktu habis).
+  /// Baik manual maupun timeout WAJIB menunggu konfirmasi backend sebelum membuka kelompok berikutnya.
   Future<void> _submitActiveGroup({required bool timedOut}) async {
     final session = _session;
-    if (session == null || _isFinished || _isGrading) return;
+    if (session == null || _isFinished || _isGrading || _isSubmittingGroup) return;
     final questions = session.questions;
     final groupDiff = _activeGroupDifficulty ?? questions[_currentIndex].difficulty;
 
     _draftAnswers[_currentIndex] = _answerController.text;
     final indices = _indicesInGroup(groupDiff);
 
-    if (!timedOut) {
+    if (!timedOut && !_pendingGroupSync) {
       final unanswered = indices
           .where((i) => (_draftAnswers[i] ?? '').trim().isEmpty)
           .length;
@@ -514,6 +733,13 @@ class _AssessmentScreenState extends State<AssessmentScreen>
       if (confirm != true || !mounted) return;
     }
 
+    setState(() {
+      _isSubmittingGroup = true;
+      _isGroupLockedLocally = true;
+      if (timedOut) _pendingTimedOutSubmit = true;
+    });
+    _questionTimer?.cancel();
+
     await _flushPendingDraftNow();
     final maxGroupMs =
         CompetencyExamConfig.groupFor(groupDiff).durationSeconds * 1000;
@@ -536,15 +762,21 @@ class _AssessmentScreenState extends State<AssessmentScreen>
         sessionId: session.sessionId!,
         difficulty: groupDiff,
         answers: groupAnswersPayload,
+        userId: widget.appState.userEmail,
       );
-      // STRICT CONFIRMATION: jika server gagal mengonfirmasi pengumpulan kelompok,
-      // JANGAN otomatis membuka kelompok berikutnya dengan durasi lokal!
-      if (serverOfficialElapsedMs == null && !timedOut) {
+      // STRICT CONFIRMATION (Manual DAN Timeout): jika server gagal mengonfirmasi,
+      // masuk pending synchronization dan JANGAN membuka kelompok berikutnya!
+      if (serverOfficialElapsedMs == null) {
         if (mounted) {
+          setState(() {
+            _isSubmittingGroup = false;
+            _pendingGroupSync = true;
+            _isGroupLockedLocally = timedOut || _pendingTimedOutSubmit;
+          });
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
               content: Text(
-                'Koneksi terganggu. Pengumpulan kelompok belum terkonfirmasi server — jawaban tetap aman, silakan ketuk kirim lagi.',
+                'Jawaban belum terkonfirmasi oleh server. Ketuk Coba Lagi saat koneksi tersedia.',
               ),
             ),
           );
@@ -565,8 +797,8 @@ class _AssessmentScreenState extends State<AssessmentScreen>
           answer: ans,
           elapsed: Duration(milliseconds: actualElapsedMs ~/ indices.length),
           isCorrect: false,
-          isSlow: timedOut,
-          timedOut: timedOut,
+          isSlow: timedOut || _pendingTimedOutSubmit,
+          timedOut: timedOut || _pendingTimedOutSubmit,
         ),
       );
     }
@@ -574,9 +806,12 @@ class _AssessmentScreenState extends State<AssessmentScreen>
     final nextIndex = indices.isEmpty ? questions.length : indices.last + 1;
     if (nextIndex < questions.length) {
       _currentIndex = nextIndex;
-      _groupStartedAt = null;
       _groupEndsAt = null;
       setState(() {
+        _isSubmittingGroup = false;
+        _isGroupLockedLocally = false;
+        _pendingGroupSync = false;
+        _pendingTimedOutSubmit = false;
         _validationError = null;
         _answerController.text = _draftAnswers[_currentIndex] ?? '';
       });
@@ -584,6 +819,11 @@ class _AssessmentScreenState extends State<AssessmentScreen>
       return;
     }
 
+    setState(() {
+      _isSubmittingGroup = false;
+      _pendingGroupSync = false;
+      _pendingTimedOutSubmit = false;
+    });
     await _finishAndGrade(session);
   }
 
@@ -694,19 +934,38 @@ class _AssessmentScreenState extends State<AssessmentScreen>
     if (_isFinished || _isDialogOpen || !mounted) return;
     _violationCount += 1;
     _proctoringController.pauseDetection();
+
+    final actualDurationMs = _proctoringController.lastTriggeredDurationMs > 0
+        ? _proctoringController.lastTriggeredDurationMs
+        : CbtFaceTelemetry.violationThresholdMs + 1;
     final sessionId = _session?.sessionId;
+    var serverDisqualified = false;
     if (sessionId != null && sessionId.isNotEmpty) {
-      unawaited(
-        widget.appState.aiRepository.recordProctoringIncident(
-          sessionId: sessionId,
-          incidentId: '${sessionId}_inc_$_violationCount',
-          reason: reason,
-          durationMs: CbtFaceTelemetry.violationThresholdMs + 1,
-        ),
+      final incId = '${sessionId}_inc_$_violationCount';
+      final ack = await widget.appState.aiRepository.recordProctoringIncident(
+        sessionId: sessionId,
+        incidentId: incId,
+        reason: reason,
+        durationMs: actualDurationMs,
+        userId: widget.appState.userEmail,
       );
+      if (ack != null) {
+        if (ack.warningCount > _violationCount) {
+          _violationCount = ack.warningCount;
+        }
+        serverDisqualified = ack.disqualified;
+      } else {
+        _pendingIncidents.add((
+          sessionId: sessionId,
+          incidentId: incId,
+          reason: reason,
+          durationMs: actualDurationMs,
+        ));
+      }
     }
 
-    if (_violationCount < _maxViolations) {
+    if (!mounted || _isFinished) return;
+    if (!serverDisqualified && _violationCount < _maxViolations) {
       setState(() {});
       _isDialogOpen = true;
       final remaining = _maxViolations - _violationCount;
@@ -1162,15 +1421,54 @@ class _AssessmentScreenState extends State<AssessmentScreen>
                             ),
                       ),
                       const SizedBox(height: 18),
+                      if (_groupSyncError != null) ...[
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(12),
+                          margin: const EdgeInsets.only(bottom: 12),
+                          decoration: BoxDecoration(
+                            color: AppColors.dangerSoft,
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  _groupSyncError!,
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .bodySmall
+                                      ?.copyWith(color: AppColors.danger),
+                                ),
+                              ),
+                              TextButton(
+                                onPressed: () =>
+                                    _syncActiveGroupTimerWithServer(
+                                  question.difficulty,
+                                ),
+                                child: const Text('Coba Lagi'),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ] else if (_isSyncingGroupTimer) ...[
+                        const Padding(
+                          padding: EdgeInsets.only(bottom: 12),
+                          child: LinearProgressIndicator(),
+                        ),
+                      ],
                       if (question.type == QuestionType.syntaxCompletion)
                         CodeCompletionField(
                           codeBefore: question.codeBefore ?? '',
                           codeAfter: question.codeAfter ?? '',
                           controller: _answerController,
+                          enabled: !_isInputLocked,
+                          onChanged: (_) => _scheduleAutosaveDraft(),
                         )
                       else
                         TextField(
                           controller: _answerController,
+                          enabled: !_isInputLocked,
                           onChanged: (_) => _scheduleAutosaveDraft(),
                           minLines: 5,
                           maxLines: 9,
@@ -1179,6 +1477,15 @@ class _AssessmentScreenState extends State<AssessmentScreen>
                             alignLabelWithHint: true,
                           ),
                         ),
+                      if (_autosaveStatus.isNotEmpty) ...[
+                        const SizedBox(height: 6),
+                        Text(
+                          _autosaveStatus,
+                          style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                                color: AppColors.textSecondary,
+                              ),
+                        ),
+                      ],
                       if (_validationError != null) ...[
                         const SizedBox(height: 8),
                         Text(
@@ -1216,11 +1523,21 @@ class _AssessmentScreenState extends State<AssessmentScreen>
                 child: SizedBox(
                   width: double.infinity,
                   child: FilledButton(
-                    onPressed: _isGrading
+                    onPressed: (_isGrading ||
+                            _isSyncingGroupTimer ||
+                            _isSubmittingGroup)
                         ? null
                         : () {
                             if (widget.isFinalCompetencyExam) {
-                              _submitActiveGroup(timedOut: false);
+                              if (_groupSyncError != null) {
+                                _syncActiveGroupTimerWithServer(
+                                  question.difficulty,
+                                );
+                              } else {
+                                _submitActiveGroup(
+                                  timedOut: _pendingTimedOutSubmit,
+                                );
+                              }
                             } else {
                               _submitCurrentAnswer();
                             }
@@ -1228,13 +1545,20 @@ class _AssessmentScreenState extends State<AssessmentScreen>
                     child: Text(
                       _isGrading
                           ? 'Menilai jawaban...'
-                          : (widget.isFinalCompetencyExam
-                              ? (question.difficulty == QuestionDifficulty.hard
-                                  ? 'Kumpulkan Kelompok Sulit & Selesaikan Ujian'
-                                  : 'Kumpulkan ${CompetencyExamConfig.groupFor(question.difficulty).label}')
-                              : (isLastQuestion
-                                  ? 'Kirim Jawaban'
-                                  : 'Simpan & Soal Berikutnya')),
+                          : (_isSyncingGroupTimer
+                              ? 'Menyinkronkan waktu server...'
+                              : (_isSubmittingGroup
+                                  ? 'Menyinkronkan kelompok...'
+                                  : (_pendingGroupSync
+                                      ? 'Coba Kirim Ulang Kelompok'
+                                      : (widget.isFinalCompetencyExam
+                                          ? (question.difficulty ==
+                                                  QuestionDifficulty.hard
+                                              ? 'Kumpulkan Kelompok Sulit & Selesaikan Ujian'
+                                              : 'Kumpulkan ${CompetencyExamConfig.groupFor(question.difficulty).label}')
+                                          : (isLastQuestion
+                                              ? 'Kirim Jawaban'
+                                              : 'Simpan & Soal Berikutnya'))))),
                     ),
                   ),
                 ),

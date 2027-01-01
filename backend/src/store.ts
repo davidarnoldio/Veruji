@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type { Firestore } from 'firebase-admin/firestore';
 import {
   COMPETENCY_CONFIG,
@@ -18,12 +19,28 @@ export type SessionLifecycleStatus =
   | 'DISQUALIFIED'
   | 'EXPIRED';
 
+export interface LockedAnswerSnapshot {
+  sessionId: string;
+  questionId: string;
+  difficulty: Difficulty;
+  answer: string;
+  revision: number;
+  startedAt: number;
+  submittedAt: number;
+  deadline: number;
+  officialElapsedMs: number;
+  timedOut: boolean;
+  locked: true;
+}
+
 export interface GroupTimingState {
   startedAtMs?: number;
   deadlineAtMs?: number;
   submittedAtMs?: number;
   officialElapsedMs?: number;
+  timedOut?: boolean;
   locked: boolean;
+  lockedSnapshot?: Record<string, LockedAnswerSnapshot>;
 }
 
 export interface AnswerDraftRecord {
@@ -56,6 +73,7 @@ export interface PersistedAssessmentSession {
   expiresAtMs: number;
   finalizedAtMs?: number;
   gradingClaimedAtMs?: number;
+  gradingClaimId?: string;
   currentQuestionIndex: number;
   currentGroup: Difficulty;
   groups: Record<Difficulty, GroupTimingState>;
@@ -83,6 +101,8 @@ export interface DailyQuestAssignmentRecord {
   track: string;
   utcDateKey: string;
   missedUtcDays: number;
+  generationStatus?: 'GENERATING' | 'READY';
+  generationClaimedAtMs?: number;
   questions: Array<{
     id: string;
     topic: string;
@@ -102,6 +122,7 @@ export interface ReviewH1CacheRecord {
   jobApplicationId: string;
   companyName: string;
   position: string;
+  interviewDateIso?: string;
   items: Array<{
     topic: string;
     previousQuestion: string;
@@ -113,6 +134,32 @@ export interface ReviewH1CacheRecord {
   }>;
   finalTips: string[];
   generatedAtUtc: string;
+}
+
+export interface DurableOtpChallenge {
+  challengeId: string;
+  channel: 'google_email';
+  target: string;
+  codeHash: string;
+  salt: string;
+  expiresAt: number;
+  remainingAttempts: number;
+  consumed: boolean;
+  createdAtMs: number;
+}
+
+export interface UserEligibilitySnapshot {
+  completedChapterCount: number;
+  selectedTrack?: string | null;
+  applicationExists: boolean;
+  applicationTrack?: string | null;
+  competencyPassed: boolean;
+  latestCompetencyScore: number | null;
+  interviewCompleted: boolean;
+  competencyCompletedAtUtc?: string | null;
+  interviewCompletedAtUtc?: string | null;
+  firstDailyQuestAvailableAtUtc?: string | null;
+  dailyQuestCompletedDatesUtc: string[];
 }
 
 /**
@@ -131,7 +178,6 @@ export function stripUndefinedForFirestore<T>(input: T): T {
   }
   if (typeof input === 'object') {
     const proto = Object.getPrototypeOf(input);
-    // Hanya bersihkan plain object agar Timestamp / DocumentReference / Date tidak rusak.
     if (proto !== Object.prototype && proto !== null) {
       return input;
     }
@@ -146,6 +192,10 @@ export function stripUndefinedForFirestore<T>(input: T): T {
   return input;
 }
 
+function safeDocId(raw: string): string {
+  return crypto.createHash('sha256').update(raw).digest('hex').slice(0, 48);
+}
+
 let firestoreDb: Firestore | null = null;
 let initAttempted = false;
 let initErrorSummary: string | null = null;
@@ -155,7 +205,11 @@ async function ensureAdminFirestore(): Promise<Firestore | null> {
   initAttempted = true;
   const rawJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
   const adcPath = process.env.GOOGLE_APPLICATION_CREDENTIALS?.trim();
-  if (!rawJson && !adcPath) {
+  const projectId = process.env.FIREBASE_PROJECT_ID?.trim();
+  const clientEmail = process.env.FIREBASE_CLIENT_EMAIL?.trim();
+  const privateKey = process.env.FIREBASE_PRIVATE_KEY?.replace(/\\n/g, '\n').trim();
+
+  if (!rawJson && !adcPath && !(projectId && clientEmail && privateKey)) {
     initErrorSummary = 'Kredensial Firebase Admin belum dikonfigurasi.';
     return null;
   }
@@ -170,6 +224,17 @@ async function ensureAdminFirestore(): Promise<Firestore | null> {
       const parsed = JSON.parse(rawJson);
       appMod.initializeApp({
         credential: appMod.cert(parsed),
+      });
+      firestoreDb = fsMod.getFirestore();
+      return firestoreDb;
+    }
+    if (projectId && clientEmail && privateKey) {
+      appMod.initializeApp({
+        credential: appMod.cert({
+          projectId,
+          clientEmail,
+          privateKey,
+        }),
       });
       firestoreDb = fsMod.getFirestore();
       return firestoreDb;
@@ -198,7 +263,7 @@ export function getAdminFirestore(): Firestore | null {
  */
 export async function verifyFirebaseBearerToken(
   authHeader: string | undefined,
-): Promise<string | null> {
+): Promise<{ uid: string; email?: string } | null> {
   if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
   const token = authHeader.slice(7).trim();
   if (!token) return null;
@@ -207,7 +272,7 @@ export async function verifyFirebaseBearerToken(
   try {
     const authMod = await import('firebase-admin/auth');
     const decoded = await authMod.getAuth().verifyIdToken(token);
-    return decoded.uid;
+    return { uid: decoded.uid, email: decoded.email };
   } catch {
     return null;
   }
@@ -226,6 +291,20 @@ export class VerujiDurableStore {
     string,
     { questionId: string; reason: string; reportedAtMs: number }
   >();
+  private readonly memOtpChallenges = new Map<string, DurableOtpChallenge>();
+  private readonly memOtpRateLimits = new Map<
+    string,
+    { lastSentAt: number; count: number }
+  >();
+  private readonly memAttemptLimits = new Map<
+    string,
+    { windowStart: number; count: number }
+  >();
+  private readonly memQuestionBank = new Map<
+    string,
+    Array<Omit<StoredQuestion, 'id'>>
+  >();
+  private readonly memUserQuestionFingerprints = new Map<string, string[]>();
 
   private async getDb(): Promise<Firestore | null> {
     if (this.forceMemoryOnly) return null;
@@ -248,6 +327,18 @@ export class VerujiDurableStore {
     );
   }
 
+  /**
+   * Di lingkungan produksi, Firestore wajib aktif kecuali secara eksplisit
+   * diizinkan melalui `ALLOW_MEMORY_STORE_IN_PROD=true` (untuk staging/demo).
+   */
+  get isDurableWriteBlockedInProduction(): boolean {
+    return (
+      this.isProductionEnvironment &&
+      !this.isFirestoreBacked &&
+      process.env.ALLOW_MEMORY_STORE_IN_PROD !== 'true'
+    );
+  }
+
   get statusSummary(): {
     mode: 'firestore' | 'memory';
     isProduction: boolean;
@@ -267,7 +358,6 @@ export class VerujiDurableStore {
     this.memSessions.set(clean.sessionId, clean);
     const db = await this.getDb();
     if (!db) {
-      // Jujur: memory storage BUKAN persistent storage permanen!
       return { persisted: false };
     }
     await db
@@ -289,6 +379,65 @@ export class VerujiDurableStore {
       return null;
     }
     return this.memSessions.get(sessionId) ?? null;
+  }
+
+  /**
+   * Menemukan sesi aktif pengguna (READY / IN_PROGRESS / SUBMITTED / GRADING / PENDING_GRADING)
+   * lintas perangkat/restart tanpa bergantung pada sessionId lokal di Flutter.
+   */
+  async findActiveSessionsForUser(
+    userId: string,
+    filters?: {
+      track?: string;
+      jobApplicationId?: string;
+      mode?: AssessmentMode;
+    },
+  ): Promise<PersistedAssessmentSession[]> {
+    const activeStatuses: SessionLifecycleStatus[] = [
+      'READY',
+      'IN_PROGRESS',
+      'SUBMITTED',
+      'GRADING',
+      'PENDING_GRADING',
+    ];
+    const nowMs = Date.now();
+    const db = await this.getDb();
+    let candidates: PersistedAssessmentSession[] = [];
+    if (db) {
+      const snap = await db
+        .collection('assessmentSessions')
+        .where('userId', '==', userId)
+        .where('status', 'in', activeStatuses)
+        .orderBy('createdAtMs', 'desc')
+        .limit(10)
+        .get();
+      candidates = snap.docs.map((d) => d.data() as PersistedAssessmentSession);
+    } else {
+      for (const sess of this.memSessions.values()) {
+        if (sess.userId === userId && activeStatuses.includes(sess.status)) {
+          candidates.push(sess);
+        }
+      }
+      candidates.sort((a, b) => b.createdAtMs - a.createdAtMs);
+    }
+
+    return candidates.filter((s) => {
+      if (
+        (s.status === 'READY' || s.status === 'IN_PROGRESS') &&
+        s.expiresAtMs < nowMs
+      ) {
+        return false;
+      }
+      if (filters?.track && s.track !== filters.track) return false;
+      if (
+        filters?.jobApplicationId &&
+        s.jobApplicationId !== filters.jobApplicationId
+      ) {
+        return false;
+      }
+      if (filters?.mode && s.mode !== filters.mode) return false;
+      return true;
+    });
   }
 
   /**
@@ -331,8 +480,15 @@ export class VerujiDurableStore {
         const updates: Record<string, unknown> = {
           [`drafts.${cleanDraft.questionId}`]: cleanDraft,
         };
-        if (typeof currentQuestionIndex === 'number' && currentQuestionIndex >= 0) {
-          updates.currentQuestionIndex = currentQuestionIndex;
+        if (
+          typeof currentQuestionIndex === 'number' &&
+          currentQuestionIndex >= 0 &&
+          currentQuestionIndex < session.questions.length
+        ) {
+          const targetQ = session.questions[currentQuestionIndex];
+          if (!session.groups[targetQ.difficulty]?.locked) {
+            updates.currentQuestionIndex = currentQuestionIndex;
+          }
         }
         tx.update(ref, updates);
         return { saved: true };
@@ -365,15 +521,22 @@ export class VerujiDurableStore {
       }
     }
     session.drafts[cleanDraft.questionId] = cleanDraft;
-    if (typeof currentQuestionIndex === 'number' && currentQuestionIndex >= 0) {
-      session.currentQuestionIndex = currentQuestionIndex;
+    if (
+      typeof currentQuestionIndex === 'number' &&
+      currentQuestionIndex >= 0 &&
+      currentQuestionIndex < session.questions.length
+    ) {
+      const targetQ = session.questions[currentQuestionIndex];
+      if (!session.groups[targetQ.difficulty]?.locked) {
+        session.currentQuestionIndex = currentQuestionIndex;
+      }
     }
     return { saved: true, persisted: false };
   }
 
   /**
-   * Atomic claim untuk pekerjaan grading agar 2 request paralel tidak memanggil Gemini ganda.
-   * Mengembalikan status claim: 'claimed' | 'already_graded' | 'already_processing' | 'not_found'.
+   * Atomic claim untuk pekerjaan grading agar 2 request paralel tidak memanggil Gemini ganda,
+   * disertai `claimId` unik agar pekerjaan lama (stale lease) tidak dapat menimpa hasil klaim baru.
    */
   async claimGrading(
     sessionId: string,
@@ -381,8 +544,10 @@ export class VerujiDurableStore {
     leaseMs: number = 90_000,
   ): Promise<{
     outcome: 'claimed' | 'already_graded' | 'already_processing' | 'not_found';
+    claimId?: string;
     session?: PersistedAssessmentSession;
   }> {
+    const newClaimId = crypto.randomUUID();
     const db = await this.getDb();
     if (db) {
       const ref = db.collection('assessmentSessions').doc(sessionId);
@@ -390,7 +555,11 @@ export class VerujiDurableStore {
         const snap = await tx.get(ref);
         if (!snap.exists) return { outcome: 'not_found' as const };
         const session = snap.data() as PersistedAssessmentSession;
-        if (session.gradedResult || session.status === 'GRADED' || session.status === 'DISQUALIFIED') {
+        if (
+          session.gradedResult ||
+          session.status === 'GRADED' ||
+          session.status === 'DISQUALIFIED'
+        ) {
           return { outcome: 'already_graded' as const, session };
         }
         if (
@@ -403,16 +572,22 @@ export class VerujiDurableStore {
         tx.update(ref, {
           status: 'GRADING',
           gradingClaimedAtMs: nowMs,
+          gradingClaimId: newClaimId,
         });
         session.status = 'GRADING';
         session.gradingClaimedAtMs = nowMs;
-        return { outcome: 'claimed' as const, session };
+        session.gradingClaimId = newClaimId;
+        return { outcome: 'claimed' as const, claimId: newClaimId, session };
       });
     }
 
     const session = this.memSessions.get(sessionId);
     if (!session) return { outcome: 'not_found' };
-    if (session.gradedResult || session.status === 'GRADED' || session.status === 'DISQUALIFIED') {
+    if (
+      session.gradedResult ||
+      session.status === 'GRADED' ||
+      session.status === 'DISQUALIFIED'
+    ) {
       return { outcome: 'already_graded', session };
     }
     if (
@@ -424,7 +599,72 @@ export class VerujiDurableStore {
     }
     session.status = 'GRADING';
     session.gradingClaimedAtMs = nowMs;
-    return { outcome: 'claimed', session };
+    session.gradingClaimId = newClaimId;
+    return { outcome: 'claimed', claimId: newClaimId, session };
+  }
+
+  /**
+   * Menyimpan hasil grading resmi secara atomik HANYA jika `claimId` masih aktif,
+   * sehingga worker yang terlambat/expired tidak dapat menimpa hasil klaim yang lebih baru.
+   */
+  async completeGrading(
+    sessionId: string,
+    claimId: string,
+    nextStatus: 'GRADED' | 'DISQUALIFIED' | 'PENDING_GRADING',
+    gradedResult?: Record<string, unknown>,
+  ): Promise<{ committed: boolean; persisted: boolean; reason?: string }> {
+    const nowMs = Date.now();
+    const cleanResult = gradedResult
+      ? stripUndefinedForFirestore(gradedResult)
+      : undefined;
+    const db = await this.getDb();
+    if (db) {
+      const ref = db.collection('assessmentSessions').doc(sessionId);
+      const outcome = await db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists) return { committed: false, reason: 'not_found' };
+        const session = snap.data() as PersistedAssessmentSession;
+        if (session.status === 'GRADED' || session.status === 'DISQUALIFIED') {
+          return { committed: false, reason: 'already_finalized' };
+        }
+        if (session.gradingClaimId && session.gradingClaimId !== claimId) {
+          return { committed: false, reason: 'stale_claim_rejected' };
+        }
+        const updates: Record<string, unknown> = {
+          status: nextStatus,
+        };
+        if (nextStatus === 'GRADED' || nextStatus === 'DISQUALIFIED') {
+          updates.finalizedAtMs = nowMs;
+        }
+        if (cleanResult !== undefined) {
+          updates.gradedResult = cleanResult;
+        }
+        tx.update(ref, updates);
+        return { committed: true };
+      });
+      return {
+        committed: outcome.committed,
+        persisted: outcome.committed,
+        reason: outcome.reason,
+      };
+    }
+
+    const session = this.memSessions.get(sessionId);
+    if (!session) return { committed: false, persisted: false, reason: 'not_found' };
+    if (session.status === 'GRADED' || session.status === 'DISQUALIFIED') {
+      return { committed: false, persisted: false, reason: 'already_finalized' };
+    }
+    if (session.gradingClaimId && session.gradingClaimId !== claimId) {
+      return { committed: false, persisted: false, reason: 'stale_claim_rejected' };
+    }
+    session.status = nextStatus;
+    if (nextStatus === 'GRADED' || nextStatus === 'DISQUALIFIED') {
+      session.finalizedAtMs = nowMs;
+    }
+    if (cleanResult !== undefined) {
+      session.gradedResult = cleanResult;
+    }
+    return { committed: true, persisted: false };
   }
 
   /**
@@ -448,6 +688,7 @@ export class VerujiDurableStore {
         }
         const current = session.groups[diff];
         if (!current.startedAtMs) {
+          const firstIdx = session.questions.findIndex((q) => q.difficulty === diff);
           const updated: GroupTimingState = {
             startedAtMs: nowMs,
             deadlineAtMs: nowMs + durationMs,
@@ -456,6 +697,7 @@ export class VerujiDurableStore {
           tx.update(ref, {
             [`groups.${diff}`]: updated,
             currentGroup: diff,
+            ...(firstIdx >= 0 ? { currentQuestionIndex: firstIdx } : {}),
             status: 'IN_PROGRESS',
             startedAtMs: session.startedAtMs ?? nowMs,
           });
@@ -472,9 +714,11 @@ export class VerujiDurableStore {
     }
     const current = session.groups[diff];
     if (!current.startedAtMs) {
+      const firstIdx = session.questions.findIndex((q) => q.difficulty === diff);
       current.startedAtMs = nowMs;
       current.deadlineAtMs = nowMs + durationMs;
       session.currentGroup = diff;
+      if (firstIdx >= 0) session.currentQuestionIndex = firstIdx;
       session.status = 'IN_PROGRESS';
       session.startedAtMs = session.startedAtMs ?? nowMs;
     }
@@ -482,15 +726,119 @@ export class VerujiDurableStore {
   }
 
   /**
-   * Menutup kelompok kesulitan secara atomik & menghitung durasi resmi server.
+   * Menutup kelompok kesulitan secara atomik, memvalidasi bahwa setiap questionId
+   * milik sesi & kelompok yang sesuai, mencatat jawaban kosong sebagai "",
+   * dan membekukan immutable `lockedSnapshot` + `officialElapsedMs` server.
    */
   async submitGroup(
     sessionId: string,
     diff: Difficulty,
     answers: Array<{ questionId: string; answer: string; revision?: number }>,
     nowMs: number = Date.now(),
+    options?: { forceTimedOut?: boolean },
   ): Promise<GroupTimingState | null> {
     const maxMs = COMPETENCY_CONFIG.groups[diff].durationSeconds * 1000;
+
+    const buildLockedGroup = (
+      session: PersistedAssessmentSession,
+    ): {
+      updatedGroup: GroupTimingState;
+      draftUpdates: Record<string, AnswerDraftRecord>;
+      nextIndex: number;
+    } => {
+      const current = session.groups[diff];
+      const startedMs = current.startedAtMs ?? session.startedAtMs ?? nowMs;
+      const deadlineMs = current.deadlineAtMs ?? startedMs + maxMs;
+      const isTimedOut = Boolean(options?.forceTimedOut) || nowMs > deadlineMs;
+      // Jika melewati deadline, durasi resmi dikunci ke maxMs (tidak pernah mendapat bonus waktu).
+      const officialElapsedMs = isTimedOut
+        ? maxMs
+        : Math.max(0, Math.min(maxMs, nowMs - startedMs));
+
+      const groupQuestions = session.questions.filter((q) => q.difficulty === diff);
+      const validIds = new Set(groupQuestions.map((q) => q.id));
+      const incomingById = new Map<
+        string,
+        { answer: string; revision: number }
+      >();
+      for (const item of answers) {
+        if (item?.questionId && validIds.has(String(item.questionId))) {
+          incomingById.set(String(item.questionId), {
+            answer: String(item.answer ?? ''),
+            revision: Number(item.revision ?? 1),
+          });
+        }
+      }
+
+      const lockedSnapshot: Record<string, LockedAnswerSnapshot> = {};
+      const draftUpdates: Record<string, AnswerDraftRecord> = {};
+
+      for (const q of groupQuestions) {
+        const existingDraft = session.drafts?.[q.id];
+        const incoming = incomingById.get(q.id);
+        // Jika melewati deadline, hanya terima draft yang sudah diterima server sebelum/saat deadline
+        // atau jawaban masuk bila memang belum ada draft server.
+        let chosenAnswer = '';
+        let chosenRev = 0;
+        if (existingDraft && incoming) {
+          if (incoming.revision >= existingDraft.revision && !isTimedOut) {
+            chosenAnswer = incoming.answer;
+            chosenRev = incoming.revision;
+          } else {
+            chosenAnswer = existingDraft.answer;
+            chosenRev = existingDraft.revision;
+          }
+        } else if (existingDraft) {
+          chosenAnswer = existingDraft.answer;
+          chosenRev = existingDraft.revision;
+        } else if (incoming) {
+          chosenAnswer = incoming.answer;
+          chosenRev = incoming.revision;
+        }
+
+        lockedSnapshot[q.id] = {
+          sessionId: session.sessionId,
+          questionId: q.id,
+          difficulty: diff,
+          answer: chosenAnswer,
+          revision: chosenRev,
+          startedAt: startedMs,
+          submittedAt: nowMs,
+          deadline: deadlineMs,
+          officialElapsedMs,
+          timedOut: isTimedOut,
+          locked: true,
+        };
+        draftUpdates[q.id] = {
+          questionId: q.id,
+          answer: chosenAnswer,
+          revision: chosenRev,
+          updatedAtMs: nowMs,
+        };
+      }
+
+      const updatedGroup: GroupTimingState = stripUndefinedForFirestore({
+        startedAtMs: startedMs,
+        deadlineAtMs: deadlineMs,
+        submittedAtMs: nowMs,
+        officialElapsedMs,
+        timedOut: isTimedOut,
+        locked: true,
+        lockedSnapshot,
+      });
+
+      const lastGroupIdx = session.questions.reduce(
+        (acc, q, idx) => (q.difficulty === diff ? idx : acc),
+        -1,
+      );
+      const nextIndex = Math.min(
+        session.questions.length - 1,
+        Math.max(0, lastGroupIdx + 1),
+      );
+
+      return { updatedGroup, draftUpdates, nextIndex };
+    };
+
     const db = await this.getDb();
     if (db) {
       const ref = db.collection('assessmentSessions').doc(sessionId);
@@ -501,28 +849,13 @@ export class VerujiDurableStore {
         const current = session.groups[diff];
         if (current.locked) return current;
 
-        const startedMs = current.startedAtMs ?? session.startedAtMs ?? nowMs;
-        const officialElapsedMs = Math.max(0, Math.min(maxMs, nowMs - startedMs));
-        const updatedGroup: GroupTimingState = stripUndefinedForFirestore({
-          ...current,
-          startedAtMs: startedMs,
-          deadlineAtMs: current.deadlineAtMs ?? startedMs + maxMs,
-          submittedAtMs: nowMs,
-          officialElapsedMs,
-          locked: true,
-        });
+        const { updatedGroup, draftUpdates, nextIndex } = buildLockedGroup(session);
         const updates: Record<string, unknown> = {
           [`groups.${diff}`]: updatedGroup,
+          currentQuestionIndex: nextIndex,
         };
-        for (const item of answers) {
-          if (item?.questionId) {
-            updates[`drafts.${item.questionId}`] = {
-              questionId: String(item.questionId),
-              answer: String(item.answer ?? ''),
-              revision: Number(item.revision ?? 99999),
-              updatedAtMs: nowMs,
-            };
-          }
+        for (const [qId, d] of Object.entries(draftUpdates)) {
+          updates[`drafts.${qId}`] = d;
         }
         tx.update(ref, updates);
         return updatedGroup;
@@ -533,24 +866,37 @@ export class VerujiDurableStore {
     if (!session) return null;
     const current = session.groups[diff];
     if (!current.locked) {
-      const startedMs = current.startedAtMs ?? session.startedAtMs ?? nowMs;
-      current.startedAtMs = startedMs;
-      current.deadlineAtMs = current.deadlineAtMs ?? startedMs + maxMs;
-      current.submittedAtMs = nowMs;
-      current.officialElapsedMs = Math.max(0, Math.min(maxMs, nowMs - startedMs));
-      current.locked = true;
-      for (const item of answers) {
-        if (item?.questionId) {
-          session.drafts[String(item.questionId)] = {
-            questionId: String(item.questionId),
-            answer: String(item.answer ?? ''),
-            revision: Number(item.revision ?? 99999),
-            updatedAtMs: nowMs,
-          };
-        }
+      const { updatedGroup, draftUpdates, nextIndex } = buildLockedGroup(session);
+      session.groups[diff] = updatedGroup;
+      session.currentQuestionIndex = nextIndex;
+      for (const [qId, d] of Object.entries(draftUpdates)) {
+        session.drafts[qId] = d;
       }
+      return updatedGroup;
     }
     return current;
+  }
+
+  /**
+   * Memfinalisasi otomatis kelompok yang deadline resminya sudah terlewati di server
+   * berdasarkan draft valid terakhir yang sudah diterima server.
+   */
+  async finalizeExpiredGroups(
+    sessionId: string,
+    nowMs: number = Date.now(),
+  ): Promise<PersistedAssessmentSession | null> {
+    const session = await this.getSession(sessionId);
+    if (!session) return null;
+    const order: Difficulty[] = ['easy', 'medium', 'hard'];
+    for (const diff of order) {
+      const g = session.groups[diff];
+      if (!g.locked && g.deadlineAtMs && nowMs > g.deadlineAtMs) {
+        await this.submitGroup(sessionId, diff, [], nowMs, {
+          forceTimedOut: true,
+        });
+      }
+    }
+    return this.getSession(sessionId);
   }
 
   /**
@@ -559,7 +905,13 @@ export class VerujiDurableStore {
   async recordIncident(
     sessionId: string,
     incident: ProctoringIncidentRecord,
-  ): Promise<{ warningCount: number; disqualified: boolean } | null> {
+  ): Promise<{
+    accepted: boolean;
+    duplicate: boolean;
+    warningCount: number;
+    sessionStatus: SessionLifecycleStatus;
+    disqualified: boolean;
+  } | null> {
     const cleanIncident = stripUndefinedForFirestore(incident);
     const db = await this.getDb();
     if (db) {
@@ -571,21 +923,37 @@ export class VerujiDurableStore {
         const incidents = Array.isArray(session.incidents)
           ? [...session.incidents]
           : [];
-        if (!incidents.some((i) => i.incidentId === cleanIncident.incidentId)) {
+        const isDuplicate = incidents.some(
+          (i) => i.incidentId === cleanIncident.incidentId,
+        );
+        if (!isDuplicate) {
           incidents.push(cleanIncident);
           const warningCount = incidents.length;
+          const disqualified = warningCount >= 3;
+          const nextStatus: SessionLifecycleStatus = disqualified
+            ? 'DISQUALIFIED'
+            : session.status;
           const updates: Record<string, unknown> = {
             incidents,
             warningCount,
           };
-          if (warningCount >= 3) {
+          if (disqualified) {
             updates.status = 'DISQUALIFIED';
           }
           tx.update(ref, updates);
-          return { warningCount, disqualified: warningCount >= 3 };
+          return {
+            accepted: true,
+            duplicate: false,
+            warningCount,
+            sessionStatus: nextStatus,
+            disqualified,
+          };
         }
         return {
+          accepted: true,
+          duplicate: true,
           warningCount: incidents.length,
+          sessionStatus: session.status,
           disqualified: incidents.length >= 3,
         };
       });
@@ -593,7 +961,10 @@ export class VerujiDurableStore {
 
     const session = this.memSessions.get(sessionId);
     if (!session) return null;
-    if (!session.incidents.some((i) => i.incidentId === cleanIncident.incidentId)) {
+    const isDuplicate = session.incidents.some(
+      (i) => i.incidentId === cleanIncident.incidentId,
+    );
+    if (!isDuplicate) {
       session.incidents.push(cleanIncident);
       session.warningCount = session.incidents.length;
       if (session.warningCount >= 3) {
@@ -601,9 +972,77 @@ export class VerujiDurableStore {
       }
     }
     return {
+      accepted: true,
+      duplicate: isDuplicate,
       warningCount: session.warningCount,
+      sessionStatus: session.status,
       disqualified: session.warningCount >= 3,
     };
+  }
+
+  /**
+   * Atomic claim untuk pembuatan Daily Quest agar 2 request paralel untuk
+   * (uid, jobApplicationId, utcDateKey) menghasilkan TEPAT 1 assignment resmi.
+   */
+  async claimOrGetDailyQuestAssignment(
+    assignmentId: string,
+    skeleton: Omit<DailyQuestAssignmentRecord, 'questions'>,
+    nowMs: number = Date.now(),
+    leaseMs: number = 60_000,
+  ): Promise<{
+    outcome: 'existing' | 'claimed' | 'generating';
+    assignment?: DailyQuestAssignmentRecord;
+  }> {
+    const db = await this.getDb();
+    if (db) {
+      const ref = db.collection('dailyQuestAssignments').doc(assignmentId);
+      return db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (snap.exists) {
+          const existing = snap.data() as DailyQuestAssignmentRecord;
+          if (existing.questions && existing.questions.length > 0) {
+            return { outcome: 'existing' as const, assignment: existing };
+          }
+          if (
+            existing.generationStatus === 'GENERATING' &&
+            existing.generationClaimedAtMs &&
+            nowMs - existing.generationClaimedAtMs < leaseMs
+          ) {
+            return { outcome: 'generating' as const, assignment: existing };
+          }
+        }
+        const claimedRecord: DailyQuestAssignmentRecord = stripUndefinedForFirestore({
+          ...skeleton,
+          questions: [],
+          generationStatus: 'GENERATING',
+          generationClaimedAtMs: nowMs,
+        });
+        tx.set(ref, claimedRecord, { merge: true });
+        return { outcome: 'claimed' as const, assignment: claimedRecord };
+      });
+    }
+
+    const existing = this.memDailyQuests.get(assignmentId);
+    if (existing) {
+      if (existing.questions.length > 0) {
+        return { outcome: 'existing', assignment: existing };
+      }
+      if (
+        existing.generationStatus === 'GENERATING' &&
+        existing.generationClaimedAtMs &&
+        nowMs - existing.generationClaimedAtMs < leaseMs
+      ) {
+        return { outcome: 'generating', assignment: existing };
+      }
+    }
+    const claimedRecord: DailyQuestAssignmentRecord = stripUndefinedForFirestore({
+      ...skeleton,
+      questions: [],
+      generationStatus: 'GENERATING',
+      generationClaimedAtMs: nowMs,
+    });
+    this.memDailyQuests.set(assignmentId, claimedRecord);
+    return { outcome: 'claimed', assignment: claimedRecord };
   }
 
   async getDailyQuestAssignment(
@@ -624,15 +1063,19 @@ export class VerujiDurableStore {
 
   async saveDailyQuestAssignment(
     assignment: DailyQuestAssignmentRecord,
-  ): Promise<void> {
-    const clean = stripUndefinedForFirestore(assignment);
+  ): Promise<{ persisted: boolean }> {
+    const clean = stripUndefinedForFirestore({
+      ...assignment,
+      generationStatus: assignment.questions.length > 0 ? 'READY' : assignment.generationStatus,
+    });
     this.memDailyQuests.set(clean.id, clean);
     const db = await this.getDb();
-    if (!db) return;
+    if (!db) return { persisted: false };
     await db
       .collection('dailyQuestAssignments')
       .doc(clean.id)
       .set(clean, { merge: true });
+    return { persisted: true };
   }
 
   async getReviewH1(key: string): Promise<ReviewH1CacheRecord | null> {
@@ -649,12 +1092,13 @@ export class VerujiDurableStore {
     return this.memReviewH1.get(key) ?? null;
   }
 
-  async saveReviewH1(record: ReviewH1CacheRecord): Promise<void> {
+  async saveReviewH1(record: ReviewH1CacheRecord): Promise<{ persisted: boolean }> {
     const clean = stripUndefinedForFirestore(record);
     this.memReviewH1.set(clean.id, clean);
     const db = await this.getDb();
-    if (!db) return;
+    if (!db) return { persisted: false };
     await db.collection('reviewH1Cache').doc(clean.id).set(clean, { merge: true });
+    return { persisted: true };
   }
 
   async saveQuestionReport(questionId: string, reason: string): Promise<void> {
@@ -670,6 +1114,386 @@ export class VerujiDurableStore {
       .collection('questionReports')
       .doc(questionId)
       .set(record, { merge: true });
+  }
+
+  // =========================================================================
+  // DURABLE OTP, RATE LIMIT, & QUESTION BANK (Lintas Instance Serverless)
+  // =========================================================================
+
+  async checkAndIncrementOtpRateLimit(
+    rateKey: string,
+    nowMs: number,
+    cooldownMs: number,
+    maxResends: number,
+    windowMs: number = 15 * 60 * 1000,
+  ): Promise<{ allowed: boolean; waitSeconds?: number; limitReached?: boolean }> {
+    const docId = safeDocId(`otp_rate:${rateKey}`);
+    const db = await this.getDb();
+    if (db) {
+      const ref = db.collection('otpRateLimits').doc(docId);
+      return db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        const existing = snap.exists
+          ? (snap.data() as { lastSentAt: number; count: number })
+          : null;
+        if (existing) {
+          const elapsed = nowMs - existing.lastSentAt;
+          if (elapsed < cooldownMs) {
+            return {
+              allowed: false,
+              waitSeconds: Math.ceil((cooldownMs - elapsed) / 1000),
+            };
+          }
+          if (existing.count >= maxResends && elapsed < windowMs) {
+            return { allowed: false, limitReached: true };
+          }
+        }
+        const nextCount =
+          existing && nowMs - existing.lastSentAt < windowMs
+            ? existing.count + 1
+            : 1;
+        tx.set(ref, { lastSentAt: nowMs, count: nextCount }, { merge: true });
+        return { allowed: true };
+      });
+    }
+
+    const existing = this.memOtpRateLimits.get(rateKey);
+    if (existing) {
+      const elapsed = nowMs - existing.lastSentAt;
+      if (elapsed < cooldownMs) {
+        return {
+          allowed: false,
+          waitSeconds: Math.ceil((cooldownMs - elapsed) / 1000),
+        };
+      }
+      if (existing.count >= maxResends && elapsed < windowMs) {
+        return { allowed: false, limitReached: true };
+      }
+    }
+    const nextCount =
+      existing && nowMs - existing.lastSentAt < windowMs ? existing.count + 1 : 1;
+    this.memOtpRateLimits.set(rateKey, { lastSentAt: nowMs, count: nextCount });
+    return { allowed: true };
+  }
+
+  async saveOtpChallenge(challenge: DurableOtpChallenge): Promise<void> {
+    const docId = safeDocId(`otp:${challenge.challengeId}`);
+    const clean = stripUndefinedForFirestore(challenge);
+    this.memOtpChallenges.set(docId, clean);
+    const db = await this.getDb();
+    if (!db) return;
+    await db.collection('otpChallenges').doc(docId).set(clean);
+  }
+
+  async verifyAndConsumeOtpChallenge(
+    challengeId: string,
+    candidateCode: string,
+    hashFn: (code: string, salt: string) => string,
+    fallbackDecoded?: Omit<
+      DurableOtpChallenge,
+      'challengeId' | 'remainingAttempts' | 'consumed' | 'createdAtMs'
+    > | null,
+    maxAttempts: number = 5,
+  ): Promise<{
+    status: 'verified' | 'invalid' | 'expired' | 'locked' | 'not_found' | 'already_used';
+    remainingAttempts: number;
+  }> {
+    const docId = safeDocId(`otp:${challengeId}`);
+    const nowMs = Date.now();
+    const constantTimeEqual = (a: string, b: string): boolean => {
+      const bufA = Buffer.from(a, 'utf8');
+      const bufB = Buffer.from(b, 'utf8');
+      if (bufA.length !== bufB.length) return false;
+      return crypto.timingSafeEqual(bufA, bufB);
+    };
+
+    const db = await this.getDb();
+    if (db) {
+      const ref = db.collection('otpChallenges').doc(docId);
+      return db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        let record: DurableOtpChallenge | null = snap.exists
+          ? (snap.data() as DurableOtpChallenge)
+          : null;
+        if (!record && fallbackDecoded) {
+          record = {
+            challengeId,
+            channel: fallbackDecoded.channel,
+            target: fallbackDecoded.target,
+            codeHash: fallbackDecoded.codeHash,
+            salt: fallbackDecoded.salt,
+            expiresAt: fallbackDecoded.expiresAt,
+            remainingAttempts: maxAttempts,
+            consumed: false,
+            createdAtMs: nowMs,
+          };
+        }
+        if (!record) return { status: 'not_found' as const, remainingAttempts: 0 };
+        if (record.consumed) {
+          return { status: 'already_used' as const, remainingAttempts: 0 };
+        }
+        if (nowMs > record.expiresAt) {
+          tx.set(ref, { ...record, consumed: true }, { merge: true });
+          return { status: 'expired' as const, remainingAttempts: 0 };
+        }
+        if (record.remainingAttempts <= 0) {
+          return { status: 'locked' as const, remainingAttempts: 0 };
+        }
+        const candHash = hashFn(candidateCode.trim(), record.salt);
+        if (constantTimeEqual(candHash, record.codeHash)) {
+          tx.set(ref, { ...record, consumed: true }, { merge: true });
+          return {
+            status: 'verified' as const,
+            remainingAttempts: record.remainingAttempts,
+          };
+        }
+        const nextRem = record.remainingAttempts - 1;
+        tx.set(
+          ref,
+          { ...record, remainingAttempts: nextRem, consumed: nextRem <= 0 },
+          { merge: true },
+        );
+        return {
+          status: nextRem <= 0 ? ('locked' as const) : ('invalid' as const),
+          remainingAttempts: nextRem,
+        };
+      });
+    }
+
+    let record = this.memOtpChallenges.get(docId) ?? null;
+    if (!record && fallbackDecoded) {
+      record = {
+        challengeId,
+        channel: fallbackDecoded.channel,
+        target: fallbackDecoded.target,
+        codeHash: fallbackDecoded.codeHash,
+        salt: fallbackDecoded.salt,
+        expiresAt: fallbackDecoded.expiresAt,
+        remainingAttempts: maxAttempts,
+        consumed: false,
+        createdAtMs: nowMs,
+      };
+      this.memOtpChallenges.set(docId, record);
+    }
+    if (!record) return { status: 'not_found', remainingAttempts: 0 };
+    if (record.consumed) return { status: 'already_used', remainingAttempts: 0 };
+    if (nowMs > record.expiresAt) {
+      record.consumed = true;
+      return { status: 'expired', remainingAttempts: 0 };
+    }
+    if (record.remainingAttempts <= 0) {
+      return { status: 'locked', remainingAttempts: 0 };
+    }
+    const candHash = hashFn(candidateCode.trim(), record.salt);
+    if (constantTimeEqual(candHash, record.codeHash)) {
+      record.consumed = true;
+      return { status: 'verified', remainingAttempts: record.remainingAttempts };
+    }
+    record.remainingAttempts -= 1;
+    if (record.remainingAttempts <= 0) {
+      record.consumed = true;
+      return { status: 'locked', remainingAttempts: 0 };
+    }
+    return { status: 'invalid', remainingAttempts: record.remainingAttempts };
+  }
+
+  async checkAndIncrementAttemptRateLimit(
+    rateKey: string,
+    nowMs: number,
+    windowMs: number,
+    maxPerWindow: number,
+  ): Promise<{ allowed: boolean; count: number }> {
+    const docId = safeDocId(`attempt_rate:${rateKey}`);
+    const db = await this.getDb();
+    if (db) {
+      const ref = db.collection('attemptLimits').doc(docId);
+      return db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        const entry = snap.exists
+          ? (snap.data() as { windowStart: number; count: number })
+          : null;
+        if (entry && nowMs - entry.windowStart < windowMs) {
+          if (entry.count >= maxPerWindow) {
+            return { allowed: false, count: entry.count };
+          }
+          const next = { windowStart: entry.windowStart, count: entry.count + 1 };
+          tx.set(ref, next);
+          return { allowed: true, count: next.count };
+        }
+        tx.set(ref, { windowStart: nowMs, count: 1 });
+        return { allowed: true, count: 1 };
+      });
+    }
+
+    const entry = this.memAttemptLimits.get(rateKey);
+    if (entry && nowMs - entry.windowStart < windowMs) {
+      if (entry.count >= maxPerWindow) {
+        return { allowed: false, count: entry.count };
+      }
+      entry.count += 1;
+      return { allowed: true, count: entry.count };
+    }
+    this.memAttemptLimits.set(rateKey, { windowStart: nowMs, count: 1 });
+    return { allowed: true, count: 1 };
+  }
+
+  async getQuestionBankBucket(
+    bucketKey: string,
+  ): Promise<Array<Omit<StoredQuestion, 'id'>>> {
+    const docId = safeDocId(`qbank:${bucketKey}`);
+    const db = await this.getDb();
+    if (db) {
+      const snap = await db.collection('questionBank').doc(docId).get();
+      if (snap.exists) {
+        const data = snap.data() as { questions?: Array<Omit<StoredQuestion, 'id'>> };
+        const list = Array.isArray(data.questions) ? data.questions : [];
+        this.memQuestionBank.set(bucketKey, list);
+        return list;
+      }
+    }
+    return this.memQuestionBank.get(bucketKey) ?? [];
+  }
+
+  async saveQuestionBankBucket(
+    bucketKey: string,
+    questions: Array<Omit<StoredQuestion, 'id'>>,
+  ): Promise<void> {
+    const clean = stripUndefinedForFirestore(questions);
+    this.memQuestionBank.set(bucketKey, clean);
+    const db = await this.getDb();
+    if (!db) return;
+    const docId = safeDocId(`qbank:${bucketKey}`);
+    await db
+      .collection('questionBank')
+      .doc(docId)
+      .set({ bucketKey, questions: clean, updatedAtMs: Date.now() }, { merge: true });
+  }
+
+  async getUserSeenPrompts(userScopeKey: string): Promise<string[]> {
+    const docId = safeDocId(`qhist:${userScopeKey}`);
+    const db = await this.getDb();
+    if (db) {
+      const snap = await db.collection('userQuestionHistory').doc(docId).get();
+      if (snap.exists) {
+        const data = snap.data() as { prompts?: string[] };
+        const list = Array.isArray(data.prompts) ? data.prompts : [];
+        this.memUserQuestionFingerprints.set(userScopeKey, list);
+        return list;
+      }
+    }
+    return this.memUserQuestionFingerprints.get(userScopeKey) ?? [];
+  }
+
+  async appendUserSeenPrompts(
+    userScopeKey: string,
+    newPrompts: string[],
+  ): Promise<void> {
+    const existing = await this.getUserSeenPrompts(userScopeKey);
+    const merged = [...existing];
+    for (const p of newPrompts) {
+      const cleaned = p.trim();
+      if (cleaned && !merged.includes(cleaned)) {
+        merged.push(cleaned);
+      }
+    }
+    const capped = merged.length > 120 ? merged.slice(merged.length - 120) : merged;
+    this.memUserQuestionFingerprints.set(userScopeKey, capped);
+    const db = await this.getDb();
+    if (!db) return;
+    const docId = safeDocId(`qhist:${userScopeKey}`);
+    await db
+      .collection('userQuestionHistory')
+      .doc(docId)
+      .set({ scopeKey: userScopeKey, prompts: capped, updatedAtMs: Date.now() }, { merge: true });
+  }
+
+  /**
+   * Memeriksa duplikasi biometrik wajah lintas akun di server (Admin SDK)
+   * sehingga klien TIDAK perlu membaca koleksi `face_registry` milik pengguna lain.
+   */
+  async checkFaceDuplicateServerSide(
+    excludeUid: string,
+    candidate: {
+      eyeDistToFaceWidth: number;
+      noseToEyesRatio: number;
+      mouthWidthToEyeDist: number;
+      faceAspectRatio: number;
+      mouthToNoseRatio: number;
+    },
+    threshold: number = 0.12,
+  ): Promise<{ duplicate: boolean; checkedCount: number }> {
+    const db = await this.getDb();
+    if (!db) return { duplicate: false, checkedCount: 0 };
+    const snap = await db.collection('face_registry').limit(300).get();
+    let checked = 0;
+    for (const doc of snap.docs) {
+      if (doc.id === excludeUid) continue;
+      const sig = doc.data()?.signature;
+      if (!sig || typeof sig !== 'object') continue;
+      checked += 1;
+      const d1 = candidate.eyeDistToFaceWidth - Number(sig.eyeDistToFaceWidth ?? 0.42);
+      const d2 = candidate.noseToEyesRatio - Number(sig.noseToEyesRatio ?? 0.32);
+      const d3 = candidate.mouthWidthToEyeDist - Number(sig.mouthWidthToEyeDist ?? 0.82);
+      const d4 = candidate.faceAspectRatio - Number(sig.faceAspectRatio ?? 0.85);
+      const d5 = candidate.mouthToNoseRatio - Number(sig.mouthToNoseRatio ?? 0.26);
+      const dist = Math.sqrt(d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4 + d5 * d5);
+      if (dist <= threshold) {
+        return { duplicate: true, checkedCount: checked };
+      }
+    }
+    return { duplicate: false, checkedCount: checked };
+  }
+
+  /**
+   * Membaca snapshot kelayakan resmi pengguna dari Firestore untuk validasi eligibility backend.
+   */
+  async fetchUserEligibility(
+    uid: string,
+    jobApplicationId?: string,
+  ): Promise<UserEligibilitySnapshot | null> {
+    const db = await this.getDb();
+    if (!db) return null;
+    const userSnap = await db.collection('users').doc(uid).get();
+    const userData = userSnap.exists ? userSnap.data() ?? {} : {};
+    const bestScores = (userData.bestScores ?? {}) as Record<string, number>;
+    const completedChapterCount = Object.values(bestScores).filter(
+      (s) => typeof s === 'number' && s >= 85,
+    ).length;
+
+    let appData: Record<string, unknown> | null = null;
+    if (jobApplicationId) {
+      const appSnap = await db
+        .collection('users')
+        .doc(uid)
+        .collection('applications')
+        .doc(jobApplicationId)
+        .get();
+      if (appSnap.exists) {
+        appData = (appSnap.data() ?? {}) as Record<string, unknown>;
+      }
+    }
+
+    return {
+      completedChapterCount,
+      selectedTrack: (userData.selectedTrack as string) ?? null,
+      applicationExists: appData !== null,
+      applicationTrack: (appData?.track as string) ?? null,
+      competencyPassed: appData?.competencyPassed === true,
+      latestCompetencyScore:
+        typeof appData?.latestCompetencyScore === 'number'
+          ? appData.latestCompetencyScore
+          : null,
+      interviewCompleted: appData?.interviewCompleted === true,
+      competencyCompletedAtUtc:
+        (appData?.competencyCompletedAtUtc as string) ?? null,
+      interviewCompletedAtUtc:
+        (appData?.interviewCompletedAtUtc as string) ?? null,
+      firstDailyQuestAvailableAtUtc:
+        (appData?.firstDailyQuestAvailableAtUtc as string) ?? null,
+      dailyQuestCompletedDatesUtc: Array.isArray(appData?.dailyQuestCompletedDatesUtc)
+        ? (appData!.dailyQuestCompletedDatesUtc as string[])
+        : [],
+    };
   }
 }
 

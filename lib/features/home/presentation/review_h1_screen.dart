@@ -27,6 +27,7 @@ class ReviewH1Screen extends StatefulWidget {
 class _ReviewH1ScreenState extends State<ReviewH1Screen> {
   PersonalizedReviewH1Data? _aiReview;
   bool _loadingAi = false;
+  bool _aiFailed = false;
 
   JobApplication? get _targetApp =>
       widget.application ?? widget.appState.nextInterviewApplication;
@@ -51,7 +52,10 @@ class _ReviewH1ScreenState extends State<ReviewH1Screen> {
   Future<void> _loadPersonalizedReview() async {
     final app = _targetApp;
     if (app == null) return;
-    setState(() => _loadingAi = true);
+    setState(() {
+      _loadingAi = true;
+      _aiFailed = false;
+    });
     final wrong = _scopedWrongItems;
     final interviewTranscript = widget.appState
         .getLatestInterviewForApplication(app.id)
@@ -66,10 +70,15 @@ class _ReviewH1ScreenState extends State<ReviewH1Screen> {
       targetJobRequirements: app.requirementsSummary,
       wrongItems: wrong.map((w) => w.toJson()).toList(),
       interviewTranscript: interviewTranscript,
+      dailyQuestWeakTopics: widget.appState.dailyQuestWeakTopicsFor(app.id),
+      dailyQuestImprovedTopics:
+          widget.appState.dailyQuestImprovedTopicsFor(app.id),
+      interviewDateIso: app.interviewDate?.toIso8601String(),
     );
     if (!mounted) return;
     setState(() {
       _aiReview = data;
+      _aiFailed = data == null;
       _loadingAi = false;
     });
   }
@@ -125,7 +134,24 @@ class _ReviewH1ScreenState extends State<ReviewH1Screen> {
                     'Ringkasan Materi & Perbaikan Jawaban',
                     style: Theme.of(context).textTheme.titleMedium,
                   ),
-                  const SizedBox(height: 6),
+                  if (_aiFailed && !_loadingAi) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      'Ringkasan AI sedang tidak tersedia. Menampilkan catatan aktual dari riwayat lowongan ini.',
+                      style: Theme.of(context)
+                          .textTheme
+                          .bodySmall
+                          ?.copyWith(color: AppColors.textSecondary),
+                    ),
+                    const SizedBox(height: 6),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: TextButton(
+                        onPressed: _loadPersonalizedReview,
+                        child: const Text('Coba Muat Ulang Ringkasan AI'),
+                      ),
+                    ),
+                  ],
                   if (_loadingAi)
                     const Padding(
                       padding: EdgeInsets.symmetric(vertical: 12),

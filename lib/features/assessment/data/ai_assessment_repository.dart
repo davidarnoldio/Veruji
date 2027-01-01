@@ -58,21 +58,131 @@ class PersonalizedReviewH1Data {
 /// Repository asesmen adaptif yang menghubungi backend Veruji (Gemini API di server).
 /// Tidak pernah menyimpan API key di aplikasi Flutter.
 /// Jika `VERUJI_API_BASE_URL` tidak diatur atau server tidak aktif, otomatis fallback lokal.
+enum SessionRecoveryState {
+  found,
+  notFound,
+  unauthorized,
+  networkError,
+}
+
+class SessionRecoveryResponse {
+  const SessionRecoveryResponse({
+    required this.state,
+    this.data,
+    this.errorMessage,
+  });
+
+  final SessionRecoveryState state;
+  final Map<String, dynamic>? data;
+  final String? errorMessage;
+}
+
+enum DraftSaveStatus {
+  saved,
+  idempotentRetry,
+  staleRevisionIgnored,
+  revisionConflict,
+  groupLocked,
+  sessionNotFound,
+  networkError,
+}
+
+class DraftSaveOutcome {
+  const DraftSaveOutcome({
+    required this.status,
+    this.savedPermanently = false,
+  });
+
+  final DraftSaveStatus status;
+  final bool savedPermanently;
+
+  bool get isConfirmed =>
+      status == DraftSaveStatus.saved ||
+      status == DraftSaveStatus.idempotentRetry ||
+      status == DraftSaveStatus.staleRevisionIgnored;
+}
+
+class ProctoringIncidentAck {
+  const ProctoringIncidentAck({
+    required this.accepted,
+    required this.duplicate,
+    required this.warningCount,
+    required this.sessionStatus,
+    required this.disqualified,
+  });
+
+  final bool accepted;
+  final bool duplicate;
+  final int warningCount;
+  final String sessionStatus;
+  final bool disqualified;
+}
+
 class AiAssessmentRepository {
   AiAssessmentRepository({
     String? baseUrl,
     http.Client? client,
+    Future<String?> Function({bool forceRefresh})? idTokenProvider,
   })  : _baseUrl = (baseUrl ??
                 const String.fromEnvironment(
                   'VERUJI_API_BASE_URL',
                   defaultValue: 'https://backend-nine-flame-69.vercel.app',
                 ))
             .trim(),
-        _client = client ?? http.Client();
+        _client = client ?? http.Client(),
+        _idTokenProvider = idTokenProvider;
 
   final String _baseUrl;
   final http.Client _client;
+  Future<String?> Function({bool forceRefresh})? _idTokenProvider;
   final List<String> _seenPrompts = <String>[];
+
+  void setIdTokenProvider(
+    Future<String?> Function({bool forceRefresh})? provider,
+  ) {
+    _idTokenProvider = provider;
+  }
+
+  Future<Map<String, String>> _authHeaders({bool forceRefresh = false}) async {
+    final headers = <String, String>{'Content-Type': 'application/json'};
+    final provider = _idTokenProvider;
+    if (provider != null) {
+      final token = await provider(forceRefresh: forceRefresh);
+      if (token != null && token.trim().isNotEmpty) {
+        headers['Authorization'] = 'Bearer ${token.trim()}';
+      }
+    }
+    return headers;
+  }
+
+  /// Menjalankan HTTP POST dengan Firebase ID Token dan auto-refresh 1x jika HTTP 401.
+  Future<http.Response> _authedPost(
+    Uri uri,
+    Object body, {
+    Duration timeout = const Duration(seconds: 20),
+  }) async {
+    var headers = await _authHeaders();
+    var res = await _client.post(uri, headers: headers, body: body).timeout(timeout);
+    if (res.statusCode == 401 && _idTokenProvider != null) {
+      headers = await _authHeaders(forceRefresh: true);
+      res = await _client.post(uri, headers: headers, body: body).timeout(timeout);
+    }
+    return res;
+  }
+
+  /// Menjalankan HTTP GET dengan Firebase ID Token dan auto-refresh 1x jika HTTP 401.
+  Future<http.Response> _authedGet(
+    Uri uri, {
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
+    var headers = await _authHeaders();
+    var res = await _client.get(uri, headers: headers).timeout(timeout);
+    if (res.statusCode == 401 && _idTokenProvider != null) {
+      headers = await _authHeaders(forceRefresh: true);
+      res = await _client.get(uri, headers: headers).timeout(timeout);
+    }
+    return res;
+  }
 
   /// Memasukkan seluruh riwayat soal yang pernah dikerjakan user (lintas bab/level)
   /// dari Firestore agar tidak pernah diulang kembali pada bab berbeda.
@@ -152,22 +262,22 @@ class AiAssessmentRepository {
     String? companyName,
     String? position,
     String? targetJobRequirements,
+    String? jobApplicationId,
   }) async {
     if (!isRemoteConfigured || previousAnswers.isEmpty) return null;
     try {
-      final response = await _client
-          .post(
-            Uri.parse('$_baseUrl/api/interview/followup'),
-            headers: const {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'track': track.fullName,
-              'companyName': companyName ?? '',
-              'position': position ?? '',
-              'targetJobRequirements': targetJobRequirements ?? '',
-              'previousAnswers': previousAnswers,
-            }),
-          )
-          .timeout(const Duration(seconds: 15));
+      final response = await _authedPost(
+        Uri.parse('$_baseUrl/api/interview/followup'),
+        jsonEncode({
+          'track': track.fullName,
+          'companyName': companyName ?? '',
+          'position': position ?? '',
+          'targetJobRequirements': targetJobRequirements ?? '',
+          if (jobApplicationId != null) 'jobApplicationId': jobApplicationId,
+          'previousAnswers': previousAnswers,
+        }),
+        timeout: const Duration(seconds: 15),
+      );
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body) as Map<String, dynamic>;
         final q = (data['question'] as String?)?.trim();
@@ -195,26 +305,23 @@ class AiAssessmentRepository {
     if (isRemoteConfigured) {
       try {
         final uri = Uri.parse('$_baseUrl/api/assessment/generate');
-        final response = await _client
-            .post(
-              uri,
-              headers: const {'Content-Type': 'application/json'},
-              body: jsonEncode({
-                'track': track.name,
-                'level': level,
-                'mode': isOfficialCompetency ? 'competency' : mode,
-                'adaptiveDifficulty': adaptiveDifficulty.name,
-                'retrainTopics': retrainTopics,
-                'seenQuestionPrompts': _seenPrompts.take(50).toList(),
-                'randomSeed': Random().nextInt(1 << 30),
-                'targetJobRequirements': targetJobRequirements ?? '',
-                'moduleMaterialContext': moduleMaterialContext ?? '',
-                if (jobApplicationId != null)
-                  'jobApplicationId': jobApplicationId,
-                if (userId != null) 'userId': userId,
-              }),
-            )
-            .timeout(const Duration(seconds: 25));
+        final response = await _authedPost(
+          uri,
+          jsonEncode({
+            'track': track.name,
+            'level': level,
+            'mode': isOfficialCompetency ? 'competency' : mode,
+            'adaptiveDifficulty': adaptiveDifficulty.name,
+            'retrainTopics': retrainTopics,
+            'seenQuestionPrompts': _seenPrompts.take(50).toList(),
+            'randomSeed': Random().nextInt(1 << 30),
+            'targetJobRequirements': targetJobRequirements ?? '',
+            'moduleMaterialContext': moduleMaterialContext ?? '',
+            if (jobApplicationId != null) 'jobApplicationId': jobApplicationId,
+            if (userId != null) 'userId': userId,
+          }),
+          timeout: const Duration(seconds: 25),
+        );
 
         if (response.statusCode == 200) {
           final data = jsonDecode(response.body) as Map<String, dynamic>;
@@ -300,74 +407,188 @@ class AiAssessmentRepository {
     );
   }
 
+  /// Menemukan sesi aktif pengguna dari backend (lintas perangkat/restart).
+  Future<List<Map<String, dynamic>>> fetchActiveSessions({
+    String? track,
+    String? jobApplicationId,
+    String? mode,
+    String? userId,
+  }) async {
+    if (!isRemoteConfigured) return const [];
+    try {
+      final query = <String, String>{
+        if (track != null && track.isNotEmpty) 'track': track,
+        if (jobApplicationId != null && jobApplicationId.isNotEmpty)
+          'jobApplicationId': jobApplicationId,
+        if (mode != null && mode.isNotEmpty) 'mode': mode,
+        if (userId != null && userId.isNotEmpty) 'userId': userId,
+      };
+      final uri = Uri.parse('$_baseUrl/api/assessment/sessions/active')
+          .replace(queryParameters: query.isEmpty ? null : query);
+      final res = await _authedGet(uri, timeout: const Duration(seconds: 10));
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        return (data['sessions'] as List<dynamic>? ?? const [])
+            .whereType<Map<String, dynamic>>()
+            .toList(growable: false);
+      }
+    } catch (_) {}
+    return const [];
+  }
+
+  /// Pemeriksaan duplikasi wajah lintas akun di server (Admin SDK).
+  Future<bool> checkFaceDuplicateServerSide({
+    required Map<String, dynamic> signatureJson,
+    String? userId,
+  }) async {
+    if (!isRemoteConfigured) return false;
+    try {
+      final res = await _authedPost(
+        Uri.parse('$_baseUrl/api/face/check-duplicate'),
+        jsonEncode({
+          'signature': signatureJson,
+          if (userId != null) 'userId': userId,
+        }),
+        timeout: const Duration(seconds: 10),
+      );
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        return data['duplicate'] == true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
   /// Autosave draft jawaban ke backend (revision-safe + sinkronisasi currentQuestionIndex).
-  Future<bool> saveAnswerDraft({
+  Future<DraftSaveOutcome> saveAnswerDraft({
     required String sessionId,
     required String questionId,
     required String answer,
     required int revision,
     int? currentQuestionIndex,
+    String? userId,
   }) async {
-    if (!isRemoteConfigured || sessionId.isEmpty) return false;
+    if (!isRemoteConfigured || sessionId.isEmpty) {
+      return const DraftSaveOutcome(status: DraftSaveStatus.networkError);
+    }
     try {
-      final res = await _client
-          .post(
-            Uri.parse('$_baseUrl/api/assessment/session/draft'),
-            headers: const {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'sessionId': sessionId,
-              'questionId': questionId,
-              'answer': answer,
-              'revision': revision,
-              if (currentQuestionIndex != null)
-                'currentQuestionIndex': currentQuestionIndex,
-            }),
-          )
-          .timeout(const Duration(seconds: 6));
-      if (res.statusCode == 200) {
-        final data = jsonDecode(res.body) as Map<String, dynamic>;
-        return data['saved'] == true;
+      final res = await _authedPost(
+        Uri.parse('$_baseUrl/api/assessment/session/draft'),
+        jsonEncode({
+          'sessionId': sessionId,
+          'questionId': questionId,
+          'answer': answer,
+          'revision': revision,
+          if (currentQuestionIndex != null)
+            'currentQuestionIndex': currentQuestionIndex,
+          if (userId != null) 'userId': userId,
+        }),
+        timeout: const Duration(seconds: 8),
+      );
+      final data = res.body.isNotEmpty
+          ? (jsonDecode(res.body) as Map<String, dynamic>)
+          : const <String, dynamic>{};
+      final reason = (data['reason'] as String?) ?? '';
+      final persisted = data['savedPermanently'] == true;
+      if (res.statusCode == 200 && data['saved'] == true) {
+        if (reason == 'idempotent_retry') {
+          return DraftSaveOutcome(
+            status: DraftSaveStatus.idempotentRetry,
+            savedPermanently: persisted,
+          );
+        }
+        if (reason == 'stale_revision_ignored') {
+          return DraftSaveOutcome(
+            status: DraftSaveStatus.staleRevisionIgnored,
+            savedPermanently: persisted,
+          );
+        }
+        return DraftSaveOutcome(
+          status: DraftSaveStatus.saved,
+          savedPermanently: persisted,
+        );
       }
-      return false;
+      if (res.statusCode == 409) {
+        return DraftSaveOutcome(
+          status: reason == 'group_locked'
+              ? DraftSaveStatus.groupLocked
+              : DraftSaveStatus.revisionConflict,
+        );
+      }
+      if (res.statusCode == 404) {
+        return const DraftSaveOutcome(status: DraftSaveStatus.sessionNotFound);
+      }
+      return const DraftSaveOutcome(status: DraftSaveStatus.networkError);
     } catch (_) {
-      return false;
+      return const DraftSaveOutcome(status: DraftSaveStatus.networkError);
     }
   }
 
-  /// Memulai kelompok kesulitan resmi di server (mengembalikan deadline server).
-  Future<({DateTime? deadline, DateTime? serverNow})> startCompetencyGroup({
+  /// Memulai kelompok kesulitan resmi di server (mengembalikan deadline server & remainingMs).
+  Future<
+      ({
+        DateTime? startedAt,
+        DateTime? deadline,
+        DateTime? serverNow,
+        int? remainingMs,
+        bool locked,
+        bool ok,
+      })> startCompetencyGroup({
     required String sessionId,
     required QuestionDifficulty difficulty,
+    String? userId,
   }) async {
     if (!isRemoteConfigured || sessionId.isEmpty) {
-      return (deadline: null, serverNow: null);
+      return (
+        startedAt: null,
+        deadline: null,
+        serverNow: null,
+        remainingMs: null,
+        locked: false,
+        ok: false,
+      );
     }
     try {
-      final res = await _client
-          .post(
-            Uri.parse('$_baseUrl/api/assessment/session/group-start'),
-            headers: const {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'sessionId': sessionId,
-              'difficulty': difficulty.name,
-            }),
-          )
-          .timeout(const Duration(seconds: 8));
+      final res = await _authedPost(
+        Uri.parse('$_baseUrl/api/assessment/session/group-start'),
+        jsonEncode({
+          'sessionId': sessionId,
+          'difficulty': difficulty.name,
+          if (userId != null) 'userId': userId,
+        }),
+        timeout: const Duration(seconds: 10),
+      );
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
-        final deadlineMs = (data['deadlineAtMs'] as num?)?.toInt();
+        final startedAtMs = (data['startedAtMs'] as num?)?.toInt();
+        final deadlineMs = (data['deadlineAtMs'] as num?)?.toInt() ??
+            (data['deadlineMs'] as num?)?.toInt();
         final serverNowMs = (data['serverNowMs'] as num?)?.toInt();
+        final remainingMs = (data['remainingMs'] as num?)?.toInt();
         return (
+          startedAt: startedAtMs != null
+              ? DateTime.fromMillisecondsSinceEpoch(startedAtMs, isUtc: true)
+              : null,
           deadline: deadlineMs != null
               ? DateTime.fromMillisecondsSinceEpoch(deadlineMs, isUtc: true)
               : null,
           serverNow: serverNowMs != null
               ? DateTime.fromMillisecondsSinceEpoch(serverNowMs, isUtc: true)
               : null,
+          remainingMs: remainingMs,
+          locked: data['locked'] == true,
+          ok: deadlineMs != null && serverNowMs != null,
         );
       }
     } catch (_) {}
-    return (deadline: null, serverNow: null);
+    return (
+      startedAt: null,
+      deadline: null,
+      serverNow: null,
+      remainingMs: null,
+      locked: false,
+      ok: false,
+    );
   }
 
   /// Mengumpulkan kelompok kesulitan secara atomik di server (server menghitung durasi resmi).
@@ -375,20 +596,20 @@ class AiAssessmentRepository {
     required String sessionId,
     required QuestionDifficulty difficulty,
     required List<Map<String, dynamic>> answers,
+    String? userId,
   }) async {
     if (!isRemoteConfigured || sessionId.isEmpty) return null;
     try {
-      final res = await _client
-          .post(
-            Uri.parse('$_baseUrl/api/assessment/session/group-submit'),
-            headers: const {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'sessionId': sessionId,
-              'difficulty': difficulty.name,
-              'answers': answers,
-            }),
-          )
-          .timeout(const Duration(seconds: 10));
+      final res = await _authedPost(
+        Uri.parse('$_baseUrl/api/assessment/session/group-submit'),
+        jsonEncode({
+          'sessionId': sessionId,
+          'difficulty': difficulty.name,
+          'answers': answers,
+          if (userId != null) 'userId': userId,
+        }),
+        timeout: const Duration(seconds: 12),
+      );
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
         return (data['officialElapsedMs'] as num?)?.toInt();
@@ -397,64 +618,115 @@ class AiAssessmentRepository {
     return null;
   }
 
-  /// Mencatat insiden proctoring terdeduplikasi ke sesi server.
-  Future<void> recordProctoringIncident({
+  /// Mencatat insiden proctoring terdeduplikasi ke sesi server dan mengembalikan status sinkronisasi.
+  Future<ProctoringIncidentAck?> recordProctoringIncident({
     required String sessionId,
     required String incidentId,
     required String reason,
     required int durationMs,
+    String? userId,
   }) async {
-    if (!isRemoteConfigured || sessionId.isEmpty) return;
+    if (!isRemoteConfigured || sessionId.isEmpty) return null;
     try {
-      await _client
-          .post(
-            Uri.parse('$_baseUrl/api/assessment/session/incident'),
-            headers: const {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'sessionId': sessionId,
-              'incidentId': incidentId,
-              'reason': reason,
-              'durationMs': durationMs,
-            }),
-          )
-          .timeout(const Duration(seconds: 6));
-    } catch (_) {}
-  }
-
-  /// Memulihkan sesi ujian aktif beserta draft jawaban, kelompok aktif, dan warning count dari backend.
-  Future<Map<String, dynamic>?> recoverSession(String sessionId) async {
-    if (!isRemoteConfigured || sessionId.trim().isEmpty) return null;
-    try {
-      final res = await _client
-          .get(Uri.parse('$_baseUrl/api/assessment/session/$sessionId'))
-          .timeout(const Duration(seconds: 10));
+      final res = await _authedPost(
+        Uri.parse('$_baseUrl/api/assessment/session/incident'),
+        jsonEncode({
+          'sessionId': sessionId,
+          'incidentId': incidentId,
+          'reason': reason,
+          'durationMs': durationMs,
+          if (userId != null) 'userId': userId,
+        }),
+        timeout: const Duration(seconds: 8),
+      );
       if (res.statusCode == 200) {
-        return jsonDecode(res.body) as Map<String, dynamic>;
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        return ProctoringIncidentAck(
+          accepted: data['accepted'] != false,
+          duplicate: data['duplicate'] == true,
+          warningCount: (data['warningCount'] as num?)?.toInt() ?? 0,
+          sessionStatus: (data['sessionStatus'] as String?) ?? 'IN_PROGRESS',
+          disqualified: data['disqualified'] == true,
+        );
       }
     } catch (_) {}
     return null;
   }
 
+  /// Memulihkan sesi ujian aktif dengan pemisahan jelas antara notFound, unauthorized, dan networkError.
+  Future<SessionRecoveryResponse> recoverSessionDetailed(
+    String sessionId, {
+    String? userId,
+  }) async {
+    if (!isRemoteConfigured || sessionId.trim().isEmpty) {
+      return const SessionRecoveryResponse(state: SessionRecoveryState.notFound);
+    }
+    try {
+      final uri = Uri.parse('$_baseUrl/api/assessment/session/$sessionId')
+          .replace(
+            queryParameters: (userId != null && userId.isNotEmpty)
+                ? {'userId': userId}
+                : null,
+          );
+      final res = await _authedGet(uri, timeout: const Duration(seconds: 10));
+      if (res.statusCode == 200) {
+        return SessionRecoveryResponse(
+          state: SessionRecoveryState.found,
+          data: jsonDecode(res.body) as Map<String, dynamic>,
+        );
+      }
+      if (res.statusCode == 404) {
+        return const SessionRecoveryResponse(
+          state: SessionRecoveryState.notFound,
+        );
+      }
+      if (res.statusCode == 401 || res.statusCode == 403) {
+        return const SessionRecoveryResponse(
+          state: SessionRecoveryState.unauthorized,
+          errorMessage: 'Sesi autentikasi kedaluwarsa. Silakan masuk kembali.',
+        );
+      }
+      return const SessionRecoveryResponse(
+        state: SessionRecoveryState.networkError,
+        errorMessage: 'Server sedang tidak dapat dijangkau. Coba pulihkan kembali.',
+      );
+    } catch (_) {
+      return const SessionRecoveryResponse(
+        state: SessionRecoveryState.networkError,
+        errorMessage: 'Koneksi terputus saat memulihkan sesi tes. Coba lagi.',
+      );
+    }
+  }
+
+  /// Backward-compatible wrapper untuk recoverSession().
+  Future<Map<String, dynamic>?> recoverSession(
+    String sessionId, {
+    String? userId,
+  }) async {
+    final res = await recoverSessionDetailed(sessionId, userId: userId);
+    return res.data;
+  }
+
   /// Mengevaluasi jawaban Daily Quest oleh backend AI untuk mengidentifikasi
-  /// topik yang masih lemah (untuk Daily Quest berikutnya & Review H-1).
+  /// topik yang masih lemah dan topik yang sudah meningkat.
   Future<Map<String, dynamic>?> evaluateDailyQuest({
     required String assignmentId,
     required List<Map<String, dynamic>> answers,
     required int durationSeconds,
+    String? userId,
   }) async {
     if (!isRemoteConfigured) return null;
     try {
-      final res = await _client
-          .post(
-            Uri.parse('$_baseUrl/api/daily-quest/evaluate'),
-            headers: const {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'assignmentId': assignmentId,
-              'answers': answers,
-              'durationSeconds': durationSeconds,
-            }),
-          )
-          .timeout(const Duration(seconds: 20));
+      final res = await _authedPost(
+        Uri.parse('$_baseUrl/api/daily-quest/evaluate'),
+        jsonEncode({
+          'assignmentId': assignmentId,
+          'answers': answers,
+          'durationSeconds': durationSeconds,
+          if (userId != null) 'userId': userId,
+        }),
+        timeout: const Duration(seconds: 22),
+      );
       if (res.statusCode == 200) {
         return jsonDecode(res.body) as Map<String, dynamic>;
       }
@@ -462,7 +734,7 @@ class AiAssessmentRepository {
     return null;
   }
 
-  /// Menghasilkan Daily Quest personal via Gemini AI (cached per user + job + UTC date)
+  /// Menghasilkan Daily Quest personal via Gemini AI (atomic claim per user + job + UTC date)
   /// dan mengembalikan assignmentId resmi dari server.
   Future<
       ({
@@ -477,28 +749,30 @@ class AiAssessmentRepository {
     required String position,
     required String targetJobRequirements,
     required List<String> weakTopics,
+    List<String> improvedTopics = const <String>[],
     required int missedUtcDays,
     required int questionCount,
   }) async {
     if (!isRemoteConfigured) return null;
     try {
-      final res = await _client
-          .post(
-            Uri.parse('$_baseUrl/api/daily-quest/generate'),
-            headers: const {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'userId': userId,
-              'jobApplicationId': jobApplicationId,
-              'track': track.name,
-              'companyName': companyName,
-              'position': position,
-              'targetJobRequirements': targetJobRequirements,
-              'weakTopics': weakTopics,
-              'missedUtcDays': missedUtcDays,
-              'questionCount': questionCount,
-            }),
-          )
-          .timeout(const Duration(seconds: 20));
+      final uri = Uri.parse('$_baseUrl/api/daily-quest/generate');
+      final payload = jsonEncode({
+        'userId': userId,
+        'jobApplicationId': jobApplicationId,
+        'track': track.name,
+        'companyName': companyName,
+        'position': position,
+        'targetJobRequirements': targetJobRequirements,
+        'weakTopics': weakTopics,
+        'improvedTopics': improvedTopics,
+        'missedUtcDays': missedUtcDays,
+        'questionCount': questionCount,
+      });
+      var res = await _authedPost(uri, payload, timeout: const Duration(seconds: 22));
+      if (res.statusCode == 202) {
+        await Future<void>.delayed(const Duration(seconds: 2));
+        res = await _authedPost(uri, payload, timeout: const Duration(seconds: 22));
+      }
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
         final assignmentId = (data['id'] as String?) ?? '';
@@ -537,24 +811,28 @@ class AiAssessmentRepository {
     required String targetJobRequirements,
     required List<Map<String, dynamic>> wrongItems,
     String? interviewTranscript,
+    List<String> dailyQuestWeakTopics = const <String>[],
+    List<String> dailyQuestImprovedTopics = const <String>[],
+    String? interviewDateIso,
   }) async {
     if (!isRemoteConfigured) return null;
     try {
-      final res = await _client
-          .post(
-            Uri.parse('$_baseUrl/api/review-h1/generate'),
-            headers: const {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'userId': userId,
-              'jobApplicationId': jobApplicationId,
-              'companyName': companyName,
-              'position': position,
-              'targetJobRequirements': targetJobRequirements,
-              'wrongItems': wrongItems,
-              'interviewTranscript': interviewTranscript ?? '',
-            }),
-          )
-          .timeout(const Duration(seconds: 20));
+      final res = await _authedPost(
+        Uri.parse('$_baseUrl/api/review-h1/generate'),
+        jsonEncode({
+          'userId': userId,
+          'jobApplicationId': jobApplicationId,
+          'companyName': companyName,
+          'position': position,
+          'targetJobRequirements': targetJobRequirements,
+          'wrongItems': wrongItems,
+          'interviewTranscript': interviewTranscript ?? '',
+          'dailyQuestWeakTopics': dailyQuestWeakTopics,
+          'dailyQuestImprovedTopics': dailyQuestImprovedTopics,
+          if (interviewDateIso != null) 'interviewDateIso': interviewDateIso,
+        }),
+        timeout: const Duration(seconds: 22),
+      );
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
         final rawItems = (data['items'] as List<dynamic>? ?? const []);
@@ -615,41 +893,68 @@ class AiAssessmentRepository {
       );
     }
 
+    bool serverSavedPermanently = false;
+    bool isStillProcessing = false;
     if (session.isFromAiBackend &&
         session.sessionId != null &&
         isRemoteConfigured) {
       try {
         final uri = Uri.parse('$_baseUrl/api/assessment/grade');
-        final response = await _client
-            .post(
-              uri,
-              headers: const {'Content-Type': 'application/json'},
-              body: jsonEncode({
-                'sessionId': session.sessionId,
-                if (session.sessionToken != null)
-                  'sessionToken': session.sessionToken,
-                'disqualified': disqualified,
-                'groupElapsedMs': {
-                  'easy': easyMs,
-                  'medium': mediumMs,
-                  'hard': hardMs,
-                },
-                'answers': records
-                    .map(
-                      (r) => {
-                        'questionId': r.question.id,
-                        'answer': r.answer,
-                        'elapsedSeconds': r.elapsed.inSeconds,
-                        'timedOut': r.timedOut,
-                      },
-                    )
-                    .toList(),
-              }),
-            )
-            .timeout(const Duration(seconds: 25));
+        final response = await _authedPost(
+          uri,
+          jsonEncode({
+            'sessionId': session.sessionId,
+            if (session.sessionToken != null)
+              'sessionToken': session.sessionToken,
+            'disqualified': disqualified,
+            'groupElapsedMs': {
+              'easy': easyMs,
+              'medium': mediumMs,
+              'hard': hardMs,
+            },
+            'answers': records
+                .map(
+                  (r) => {
+                    'questionId': r.question.id,
+                    'answer': r.answer,
+                    'elapsedSeconds': r.elapsed.inSeconds,
+                    'timedOut': r.timedOut,
+                  },
+                )
+                .toList(),
+          }),
+          timeout: const Duration(seconds: 25),
+        );
 
+        Map<String, dynamic>? finalData;
         if (response.statusCode == 200) {
-          final data = jsonDecode(response.body) as Map<String, dynamic>;
+          finalData = jsonDecode(response.body) as Map<String, dynamic>;
+        } else if (response.statusCode == 202) {
+          // Penilaian sedang berlangsung di server: polling terbatas dengan exponential backoff.
+          isStillProcessing = true;
+          for (final delaySec in const [2, 4, 6]) {
+            await Future<void>.delayed(Duration(seconds: delaySec));
+            final poll = await recoverSessionDetailed(session.sessionId!);
+            if (poll.state == SessionRecoveryState.found && poll.data != null) {
+              final st = poll.data!['status'] as String?;
+              final gr = poll.data!['gradedResult'];
+              if ((st == 'GRADED' || st == 'DISQUALIFIED') &&
+                  gr is Map<String, dynamic>) {
+                finalData = gr;
+                isStillProcessing = false;
+                break;
+              }
+            }
+          }
+        } else if (response.body.isNotEmpty) {
+          try {
+            final errData = jsonDecode(response.body) as Map<String, dynamic>;
+            serverSavedPermanently = errData['savedPermanently'] == true;
+          } catch (_) {}
+        }
+
+        if (finalData != null) {
+          final data = finalData;
           final actualScore =
               (data['actualScore'] as num?)?.toDouble() ??
                   (data['score'] as num?)?.toDouble() ??
@@ -754,6 +1059,12 @@ class AiAssessmentRepository {
     // ATURAN INTEGRITAS PENILAIAN RESMI:
     // Baik Tes Kompeten maupun Tes Belajar resmi TIDAK BOLEH membuka progres
     // berdasarkan penilaian lokal/panjang karakter saat layanan AI gagal.
+    // Hanya klaim "tersimpan" bila penyimpanan permanen benar-benar terkonfirmasi.
+    final honestPendingMessage = isStillProcessing
+        ? 'Penilaian sedang berlangsung. Ketuk coba penilaian kembali beberapa detik lagi tanpa mengulang tes.'
+        : (serverSavedPermanently
+            ? 'Jawaban kamu sudah tersimpan secara permanen. Penilaian tertunda dan dapat dicoba kembali tanpa mengulang tes.'
+            : 'Penilaian tertunda. Jawaban belum terkonfirmasi permanen di server — jangan tutup halaman dan ketuk coba penilaian kembali.');
     return AssessmentResult(
       sessionId: session.sessionId,
       level: level,
@@ -765,8 +1076,7 @@ class AiAssessmentRepository {
       nextRecommendedDifficulty: QuestionDifficulty.medium,
       isFinalCompetencyExam: isFinalCompetencyExam,
       pendingGrading: true,
-      pendingMessage:
-          'Jawaban kamu sudah tersimpan. Proses penilaian akan dilanjutkan setelah layanan tersedia kembali.',
+      pendingMessage: honestPendingMessage,
       jobApplicationId: jobApplicationId,
       companyName: companyName,
       position: position,
@@ -786,19 +1096,18 @@ class AiAssessmentRepository {
     if (isRemoteConfigured) {
       try {
         final uri = Uri.parse('$_baseUrl/api/interview/evaluate');
-        final response = await _client
-            .post(
-              uri,
-              headers: const {'Content-Type': 'application/json'},
-              body: jsonEncode({
-                'track': track.fullName,
-                'question': question,
-                'transcript': transcript,
-                'cameraFocusPercent': cameraFocusPercent,
-                'totalDurationSeconds': totalDurationSeconds,
-              }),
-            )
-            .timeout(const Duration(seconds: 20));
+        final response = await _authedPost(
+          uri,
+          jsonEncode({
+            'track': track.fullName,
+            'question': question,
+            'transcript': transcript,
+            if (jobApplicationId != null) 'jobApplicationId': jobApplicationId,
+            'cameraFocusPercent': cameraFocusPercent,
+            'totalDurationSeconds': totalDurationSeconds,
+          }),
+          timeout: const Duration(seconds: 20),
+        );
 
         if (response.statusCode == 200) {
           final data = jsonDecode(response.body) as Map<String, dynamic>;

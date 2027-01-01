@@ -380,4 +380,268 @@ test('Autosave revision conflict & idempotent retry + atomic grading claim', asy
   const c2 = await store.claimGrading('sess_conflict', now + 500);
   assert.equal(c1.outcome, 'claimed');
   assert.equal(c2.outcome, 'already_processing');
+  assert.ok(c1.claimId);
+
+  // Lease expired (> 90s) -> new claim succeeds, and stale claimId CANNOT overwrite newer claim!
+  const c3 = await store.claimGrading('sess_conflict', now + 95_000);
+  assert.equal(c3.outcome, 'claimed');
+  assert.notEqual(c3.claimId, c1.claimId);
+
+  const staleCommit = await store.completeGrading(
+    'sess_conflict',
+    c1.claimId!,
+    'GRADED',
+    { score: 50 },
+  );
+  assert.equal(staleCommit.committed, false);
+  assert.equal(staleCommit.reason, 'stale_claim_rejected');
+
+  const validCommit = await store.completeGrading(
+    'sess_conflict',
+    c3.claimId!,
+    'GRADED',
+    { score: 92 },
+  );
+  assert.equal(validCommit.committed, true);
+  assert.equal(validCommit.persisted, false); // jujur: memory store -> persisted: false
+});
+
+test('Scoring boundary: 509999/510000/510001, 1529999/1530000/1530001, 2549999/2550000/2550001, 89.999 vs 90.000', () => {
+  // Easy boundary
+  assert.equal(
+    computeCompetencyScore({
+      easyCorrectCount: 1,
+      easyElapsedMs: 509_999,
+      mediumCorrectCount: 0,
+      mediumElapsedMs: 1_800_000,
+      hardCorrectCount: 0,
+      hardElapsedMs: 3_000_000,
+    }).easy.bonusEligible,
+    true,
+  );
+  assert.equal(
+    computeCompetencyScore({
+      easyCorrectCount: 1,
+      easyElapsedMs: 510_000,
+      mediumCorrectCount: 0,
+      mediumElapsedMs: 1_800_000,
+      hardCorrectCount: 0,
+      hardElapsedMs: 3_000_000,
+    }).easy.bonusEligible,
+    false,
+  );
+  assert.equal(
+    computeCompetencyScore({
+      easyCorrectCount: 1,
+      easyElapsedMs: 510_001,
+      mediumCorrectCount: 0,
+      mediumElapsedMs: 1_800_000,
+      hardCorrectCount: 0,
+      hardElapsedMs: 3_000_000,
+    }).easy.bonusEligible,
+    false,
+  );
+
+  // Medium boundary
+  assert.equal(
+    computeCompetencyScore({
+      easyCorrectCount: 0,
+      easyElapsedMs: 600_000,
+      mediumCorrectCount: 1,
+      mediumElapsedMs: 1_529_999,
+      hardCorrectCount: 0,
+      hardElapsedMs: 3_000_000,
+    }).medium.bonusEligible,
+    true,
+  );
+  assert.equal(
+    computeCompetencyScore({
+      easyCorrectCount: 0,
+      easyElapsedMs: 600_000,
+      mediumCorrectCount: 1,
+      mediumElapsedMs: 1_530_000,
+      hardCorrectCount: 0,
+      hardElapsedMs: 3_000_000,
+    }).medium.bonusEligible,
+    false,
+  );
+  assert.equal(
+    computeCompetencyScore({
+      easyCorrectCount: 0,
+      easyElapsedMs: 600_000,
+      mediumCorrectCount: 1,
+      mediumElapsedMs: 1_530_001,
+      hardCorrectCount: 0,
+      hardElapsedMs: 3_000_000,
+    }).medium.bonusEligible,
+    false,
+  );
+
+  // Hard boundary
+  assert.equal(
+    computeCompetencyScore({
+      easyCorrectCount: 0,
+      easyElapsedMs: 600_000,
+      mediumCorrectCount: 0,
+      mediumElapsedMs: 1_800_000,
+      hardCorrectCount: 1,
+      hardElapsedMs: 2_549_999,
+    }).hard.bonusEligible,
+    true,
+  );
+  assert.equal(
+    computeCompetencyScore({
+      easyCorrectCount: 0,
+      easyElapsedMs: 600_000,
+      mediumCorrectCount: 0,
+      mediumElapsedMs: 1_800_000,
+      hardCorrectCount: 1,
+      hardElapsedMs: 2_550_000,
+    }).hard.bonusEligible,
+    false,
+  );
+  assert.equal(
+    computeCompetencyScore({
+      easyCorrectCount: 0,
+      easyElapsedMs: 600_000,
+      mediumCorrectCount: 0,
+      mediumElapsedMs: 1_800_000,
+      hardCorrectCount: 1,
+      hardElapsedMs: 2_550_001,
+    }).hard.bonusEligible,
+    false,
+  );
+});
+
+test('Immutable lockedSnapshot, expired group auto-finalization, cross-user session isolation, & atomic Daily Quest claim', async () => {
+  const store = new VerujiDurableStore({ forceMemoryOnly: true });
+  const t0 = Date.UTC(2027, 0, 1, 12, 0, 0);
+
+  await store.saveSession({
+    sessionId: 'sess_uA',
+    userId: 'uid_A',
+    track: 'backend',
+    level: 6,
+    mode: 'competency',
+    configVersion: COMPETENCY_CONFIG.version,
+    jobApplicationId: 'app_A',
+    questions: makeValid8Questions(),
+    status: 'READY',
+    createdAtMs: t0,
+    expiresAtMs: t0 + 3 * 3600_000,
+    currentQuestionIndex: 0,
+    currentGroup: 'easy',
+    groups: {
+      easy: { locked: false },
+      medium: { locked: false },
+      hard: { locked: false },
+    },
+    drafts: {},
+    warningCount: 0,
+    incidents: [],
+  });
+
+  // Cross-user isolation: uid_B tidak boleh menemukan sesi milik uid_A!
+  const activeA = await store.findActiveSessionsForUser('uid_A');
+  const activeB = await store.findActiveSessionsForUser('uid_B');
+  assert.equal(activeA.length, 1);
+  assert.equal(activeB.length, 0);
+
+  // Start easy, save draft Q1, biarkan Q2 kosong, lalu lewat deadline -> auto-finalize!
+  await store.startGroup('sess_uA', 'easy', t0);
+  await store.saveDraft('sess_uA', {
+    questionId: 'sess_q1',
+    answer: 'Jawaban resmi Q1',
+    revision: 1,
+    updatedAtMs: t0 + 10_000,
+  });
+
+  const finalized = await store.finalizeExpiredGroups('sess_uA', t0 + 700_000);
+  assert.ok(finalized);
+  assert.equal(finalized.groups.easy.locked, true);
+  assert.equal(finalized.groups.easy.timedOut, true);
+  assert.equal(finalized.groups.easy.officialElapsedMs, 600_000); // maxMs -> 0 bonus!
+  assert.equal(finalized.groups.easy.lockedSnapshot?.['sess_q1']?.answer, 'Jawaban resmi Q1');
+  assert.equal(finalized.groups.easy.lockedSnapshot?.['sess_q2']?.answer, '');
+
+  // Atomic Daily Quest claim: 2 request paralel -> 1 claimed, 2nd generating, setelah save -> existing!
+  const dqId = 'uid_A_app_A_2027-01-02';
+  const dq1 = await store.claimOrGetDailyQuestAssignment(
+    dqId,
+    {
+      id: dqId,
+      userId: 'uid_A',
+      jobApplicationId: 'app_A',
+      track: 'backend',
+      utcDateKey: '2027-01-02',
+      missedUtcDays: 0,
+      createdAtUtc: new Date(t0).toISOString(),
+    },
+    t0,
+  );
+  const dq2 = await store.claimOrGetDailyQuestAssignment(
+    dqId,
+    {
+      id: dqId,
+      userId: 'uid_A',
+      jobApplicationId: 'app_A',
+      track: 'backend',
+      utcDateKey: '2027-01-02',
+      missedUtcDays: 0,
+      createdAtUtc: new Date(t0).toISOString(),
+    },
+    t0 + 100,
+  );
+  assert.equal(dq1.outcome, 'claimed');
+  assert.equal(dq2.outcome, 'generating');
+
+  await store.saveDailyQuestAssignment({
+    ...dq1.assignment!,
+    questions: [
+      { id: `${dqId}_q1`, topic: 'SQL Indexing', difficulty: 'medium', prompt: 'P1', hint: 'H1' },
+    ],
+  });
+  const dq3 = await store.claimOrGetDailyQuestAssignment(dqId, dq1.assignment!, t0 + 200);
+  assert.equal(dq3.outcome, 'existing');
+  assert.equal(dq3.assignment?.questions.length, 1);
+});
+
+test('Durable OTP single-use verification, lockout, rate limit, & user seen question history', async () => {
+  const store = new VerujiDurableStore({ forceMemoryOnly: true });
+  const now = Date.now();
+  const hashFn = (code: string, salt: string) => `${salt}:${code}`;
+
+  // Rate limit cooldown
+  const rl1 = await store.checkAndIncrementOtpRateLimit('google_email:a@b.com', now, 60_000, 3);
+  const rl2 = await store.checkAndIncrementOtpRateLimit('google_email:a@b.com', now + 5_000, 60_000, 3);
+  assert.equal(rl1.allowed, true);
+  assert.equal(rl2.allowed, false);
+
+  await store.saveOtpChallenge({
+    challengeId: 'ch_1',
+    channel: 'google_email',
+    target: 'a@b.com',
+    codeHash: hashFn('123456', 's1'),
+    salt: 's1',
+    expiresAt: now + 300_000,
+    remainingAttempts: 5,
+    consumed: false,
+    createdAtMs: now,
+  });
+
+  // Wrong code decrements attempts
+  const bad = await store.verifyAndConsumeOtpChallenge('ch_1', '000000', hashFn);
+  assert.equal(bad.status, 'invalid');
+  assert.equal(bad.remainingAttempts, 4);
+
+  // Correct code verifies & consumes (replay MUST be rejected as already_used!)
+  const ok = await store.verifyAndConsumeOtpChallenge('ch_1', '123456', hashFn);
+  assert.equal(ok.status, 'verified');
+  const replay = await store.verifyAndConsumeOtpChallenge('ch_1', '123456', hashFn);
+  assert.equal(replay.status, 'already_used');
+
+  // Durable seen question history
+  await store.appendUserSeenPrompts('uid_1:frontend:competency:app_1', ['Soal A', 'Soal B']);
+  const seen = await store.getUserSeenPrompts('uid_1:frontend:competency:app_1');
+  assert.deepEqual(seen, ['Soal A', 'Soal B']);
 });

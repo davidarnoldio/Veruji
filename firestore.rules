@@ -23,6 +23,7 @@ rules_version = '2';
 //   - adaptiveDifficulty: string ('easy' | 'medium' | 'hard')
 //   - bestScores: map (max 20 entries, level -> score)
 //   - trackProgress: map (optional, max 10 entries, per-track independent progress)
+//   - activeCompetencySessions: map | null (optional, max 20 entries, jobAppId -> sessionId)
 //   - retrainTopics: list (max 100 items)
 //   - reportedQuestionIds: list (max 500 items)
 //   - appealedLevels: list (max 50 items)
@@ -52,6 +53,8 @@ rules_version = '2';
 //   - interviewCompletedAtUtc: timestamp | ISO-8601 string | null (optional)
 //   - firstDailyQuestAvailableAtUtc: timestamp | ISO-8601 string | null (optional)
 //   - dailyQuestCompletedDatesUtc: list (optional, max 400 items)
+//   - dailyQuestWeakTopics: list (optional, max 50 items)
+//   - dailyQuestImprovedTopics: list (optional, max 50 items)
 //   - lastDailyQuestDurationSec: int | null (optional, 0..86400)
 //   - skippedH1Review: bool (optional)
 //   - createdAt: timestamp | ISO-8601 string (optional on legacy, immutable once set)
@@ -82,11 +85,39 @@ rules_version = '2';
 //   - configVersion: string | null (optional, 0..64 chars)
 //   - updatedAt: timestamp | ISO-8601 string (optional)
 //
+// Subcollection: users/{userId}/interviews
+// Document ID: {appId} (per-application latest interview evaluation)
+// Fields (strictly only these allowed):
+//   - jobApplicationId: string | null (optional, 0..128 chars, immutable once non-null)
+//   - trackId: string | null (optional, 'frontend' | 'backend' | 'mobile' | 'uiux')
+//   - sessionId: string | null (optional, 0..128 chars)
+//   - competencySessionId: string | null (optional, 0..128 chars)
+//   - question: string (required, 0..1000 chars)
+//   - transcript: string (required, 0..10000 chars)
+//   - contentScore: int (required, 0..100)
+//   - fluencyScore: int (required, 0..100)
+//   - confidenceScore: int (required, 0..100)
+//   - cameraFocusScore: int (required, 0..100)
+//   - feedback: string (required, 0..3000 chars)
+//   - strengths: list (optional, max 20 items)
+//   - weaknesses: list (optional, max 20 items)
+//   - betterAnswerExample: string | null (optional, 0..5000 chars)
+//   - practiceRecommendation: string | null (optional, 0..3000 chars)
+//   - cameraFocusMeasured: bool (optional)
+//   - isMeasurementIncomplete: bool (optional)
+//   - completedAtUtc: timestamp | ISO-8601 string | null (optional)
+//   - updatedAt: timestamp | ISO-8601 string (optional)
+//
 // Server-only collections (blocked from all direct client reads/writes via default deny-all):
 //   - assessmentSessions
 //   - dailyQuestAssignments
 //   - reviewH1Cache
 //   - questionReports
+//   - otpChallenges
+//   - otpRateLimits
+//   - attemptLimits
+//   - questionBank
+//   - userQuestionHistory
 //
 // Collection: email_registry
 // Document ID: {emailKey} (base64url-encoded lowercase email, 1..350 chars)
@@ -107,8 +138,9 @@ rules_version = '2';
 //   - signature: map (required, 5 numeric landmark ratios validated by isValidFaceSignature)
 //   - updatedAt: timestamp | ISO-8601 string (optional)
 // Access:
-//   - `read` requires authentication so newly registering users can check duplicate face signatures ("1 wajah = 1 akun").
-//   - `create`, `update`, `delete` require ownership (request.auth.uid == {userId}) and full schema validation.
+//   - `read`, `create`, `update`, `delete` strictly require ownership (request.auth.uid == {userId})
+//     and full schema validation on writes. No client can read other users' biometric signatures;
+//     cross-account duplicate checks ("1 wajah = 1 akun") are handled server-side via Firebase Admin SDK.
 //
 // ===============================================================
 
@@ -285,6 +317,7 @@ service cloud.firestore {
           'adaptiveDifficulty',
           'bestScores',
           'trackProgress',
+          'activeCompetencySessions',
           'retrainTopics',
           'reportedQuestionIds',
           'appealedLevels',
@@ -310,6 +343,8 @@ service cloud.firestore {
         (!('adaptiveDifficulty' in data) || isValidDifficulty(data.adaptiveDifficulty)) &&
         (!('bestScores' in data) || (data.bestScores is map && data.bestScores.size() <= 20)) &&
         (!('trackProgress' in data) || (data.trackProgress is map && data.trackProgress.size() <= 10)) &&
+        (!('activeCompetencySessions' in data) || data.activeCompetencySessions == null ||
+          (data.activeCompetencySessions is map && data.activeCompetencySessions.size() <= 20)) &&
         (!('retrainTopics' in data) || isValidList(data.retrainTopics, 100)) &&
         (!('reportedQuestionIds' in data) || isValidList(data.reportedQuestionIds, 500)) &&
         (!('appealedLevels' in data) || isValidList(data.appealedLevels, 50)) &&
@@ -349,6 +384,8 @@ service cloud.firestore {
           'interviewCompletedAtUtc',
           'firstDailyQuestAvailableAtUtc',
           'dailyQuestCompletedDatesUtc',
+          'dailyQuestWeakTopics',
+          'dailyQuestImprovedTopics',
           'lastDailyQuestDurationSec',
           'skippedH1Review',
           'createdAt',
@@ -372,6 +409,8 @@ service cloud.firestore {
         (!('interviewCompletedAtUtc' in data) || data.interviewCompletedAtUtc == null || isValidTimestampOrDateString(data.interviewCompletedAtUtc)) &&
         (!('firstDailyQuestAvailableAtUtc' in data) || data.firstDailyQuestAvailableAtUtc == null || isValidTimestampOrDateString(data.firstDailyQuestAvailableAtUtc)) &&
         (!('dailyQuestCompletedDatesUtc' in data) || isValidList(data.dailyQuestCompletedDatesUtc, 400)) &&
+        (!('dailyQuestWeakTopics' in data) || isValidList(data.dailyQuestWeakTopics, 50)) &&
+        (!('dailyQuestImprovedTopics' in data) || isValidList(data.dailyQuestImprovedTopics, 50)) &&
         (!('lastDailyQuestDurationSec' in data) || data.lastDailyQuestDurationSec == null ||
           (data.lastDailyQuestDurationSec is int && data.lastDailyQuestDurationSec >= 0 && data.lastDailyQuestDurationSec <= 86400)) &&
         (!('skippedH1Review' in data) || data.skippedH1Review is bool) &&
@@ -454,6 +493,70 @@ service cloud.firestore {
         request.resource.data.completedAt == resource.data.completedAt;
     }
 
+    function isValidInterviewDocument(data) {
+      return hasRequiredFields([
+          'question',
+          'transcript',
+          'contentScore',
+          'fluencyScore',
+          'confidenceScore',
+          'cameraFocusScore',
+          'feedback'
+        ]) &&
+        hasOnlyAllowedFields([
+          'jobApplicationId',
+          'trackId',
+          'sessionId',
+          'competencySessionId',
+          'question',
+          'transcript',
+          'contentScore',
+          'fluencyScore',
+          'confidenceScore',
+          'cameraFocusScore',
+          'feedback',
+          'strengths',
+          'weaknesses',
+          'betterAnswerExample',
+          'practiceRecommendation',
+          'cameraFocusMeasured',
+          'isMeasurementIncomplete',
+          'completedAtUtc',
+          'updatedAt'
+        ]) &&
+        (!('jobApplicationId' in data) || data.jobApplicationId == null ||
+          (data.jobApplicationId is string && data.jobApplicationId.size() <= 128)) &&
+        (!('trackId' in data) || data.trackId == null || isValidTrack(data.trackId)) &&
+        (!('sessionId' in data) || data.sessionId == null ||
+          (data.sessionId is string && data.sessionId.size() <= 128)) &&
+        (!('competencySessionId' in data) || data.competencySessionId == null ||
+          (data.competencySessionId is string && data.competencySessionId.size() <= 128)) &&
+        data.question is string && data.question.size() <= 1000 &&
+        data.transcript is string && data.transcript.size() <= 10000 &&
+        isScoreInRange(data.contentScore) &&
+        isScoreInRange(data.fluencyScore) &&
+        isScoreInRange(data.confidenceScore) &&
+        isScoreInRange(data.cameraFocusScore) &&
+        data.feedback is string && data.feedback.size() <= 3000 &&
+        (!('strengths' in data) || isValidList(data.strengths, 20)) &&
+        (!('weaknesses' in data) || isValidList(data.weaknesses, 20)) &&
+        (!('betterAnswerExample' in data) || data.betterAnswerExample == null ||
+          (data.betterAnswerExample is string && data.betterAnswerExample.size() <= 5000)) &&
+        (!('practiceRecommendation' in data) || data.practiceRecommendation == null ||
+          (data.practiceRecommendation is string && data.practiceRecommendation.size() <= 3000)) &&
+        (!('cameraFocusMeasured' in data) || data.cameraFocusMeasured is bool) &&
+        (!('isMeasurementIncomplete' in data) || data.isMeasurementIncomplete is bool) &&
+        (!('completedAtUtc' in data) || data.completedAtUtc == null ||
+          isValidTimestampOrDateString(data.completedAtUtc)) &&
+        (!('updatedAt' in data) || isValidTimestampOrDateString(data.updatedAt));
+    }
+
+    function areInterviewImmutableFieldsUnchanged() {
+      return !('jobApplicationId' in resource.data) ||
+        resource.data.jobApplicationId == null ||
+        request.resource.data.jobApplicationId == resource.data.jobApplicationId;
+    }
+
     function isValidEmailRegistryEntry(data) {
       return hasRequiredFields(['uid', 'exists']) &&
         hasOnlyAllowedFields(['uid', 'exists', 'updatedAt']) &&
@@ -505,6 +608,16 @@ service cloud.firestore {
           isValidAttempt(request.resource.data) &&
           areAttemptImmutableFieldsUnchanged();
       }
+
+      // User's private per-application interview evaluation persistence
+      match /interviews/{appId} {
+        allow read, delete: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+          isValidInterviewDocument(request.resource.data);
+        allow update: if isOwner(userId) &&
+          isValidInterviewDocument(request.resource.data) &&
+          areInterviewImmutableFieldsUnchanged();
+      }
     }
 
     // Minimal email existence registry (single-doc get for login UX, no listing)
@@ -521,9 +634,9 @@ service cloud.firestore {
       allow delete: if isOwner(resource.data.uid);
     }
 
-    // Cross-account duplicate face signature registry ("1 wajah = 1 akun"; PII-free 5-ratio geometry only)
+    // Owner-only face signature registry ("1 wajah = 1 akun"; cross-account duplicate checks run server-side)
     match /face_registry/{userId} {
-      allow read: if isAuthenticated();
+      allow read: if isOwner(userId);
       allow create: if isOwner(userId) &&
         isValidFaceRegistryEntry(request.resource.data, userId);
       allow update: if isOwner(userId) &&
@@ -533,7 +646,8 @@ service cloud.firestore {
     }
 
     // Default deny-all rule for all other paths (including server-only collections:
-    // assessmentSessions, dailyQuestAssignments, reviewH1Cache, questionReports)
+    // assessmentSessions, dailyQuestAssignments, reviewH1Cache, questionReports,
+    // otpChallenges, otpRateLimits, attemptLimits, questionBank, userQuestionHistory)
     match /{document=**} {
       allow read, write: if false;
     }

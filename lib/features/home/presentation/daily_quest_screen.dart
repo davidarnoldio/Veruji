@@ -32,6 +32,8 @@ class _DailyQuestScreenState extends State<DailyQuestScreen> {
   DateTime? _serverUtcNow;
   String? _assignmentId;
   bool _isLoading = true;
+  bool _isEvaluating = false;
+  String? _evalErrorMessage;
   String? _lockedReason;
 
   @override
@@ -71,6 +73,7 @@ class _DailyQuestScreenState extends State<DailyQuestScreen> {
         .where((a) => a.jobApplicationId == app.id)
         .expand((a) => a.wrongItems.map((w) => w.topic));
     final priorDailyWeak = widget.appState.dailyQuestWeakTopicsFor(app.id);
+    final priorImproved = widget.appState.dailyQuestImprovedTopicsFor(app.id);
     final weakTopics = {...competencyWeak, ...priorDailyWeak}.toList();
 
     final generated = await widget.appState.aiRepository.generateDailyQuest(
@@ -83,6 +86,7 @@ class _DailyQuestScreenState extends State<DailyQuestScreen> {
       position: app.position,
       targetJobRequirements: app.requirementsSummary,
       weakTopics: weakTopics,
+      improvedTopics: priorImproved,
       missedUtcDays: availability.missedUtcDays,
       questionCount: availability.recommendedQuestionCount,
     );
@@ -124,7 +128,13 @@ class _DailyQuestScreenState extends State<DailyQuestScreen> {
   }
 
   Future<void> _finishQuest() async {
+    if (_isEvaluating) return;
     _timer?.cancel();
+    setState(() {
+      _isEvaluating = true;
+      _evalErrorMessage = null;
+    });
+
     final answeredCount =
         _controllers.where((c) => c.text.trim().isNotEmpty).length;
     final answersPayload = _questions.asMap().entries.map((e) {
@@ -141,21 +151,51 @@ class _DailyQuestScreenState extends State<DailyQuestScreen> {
       assignmentId: assignmentId,
       answers: answersPayload,
       durationSeconds: _elapsed.inSeconds,
+      userId: widget.appState.userEmail,
     );
 
     if (!mounted) return;
-    if (evalData != null && evalData['weakTopics'] is List) {
-      final newWeak = (evalData['weakTopics'] as List)
-          .map((e) => e.toString())
-          .where((e) => e.trim().isNotEmpty)
-          .toList();
-      if (newWeak.isNotEmpty) {
-        widget.appState.saveDailyQuestWeakTopics(widget.applicationId, newWeak);
-      }
+    // ATURAN KRITIS: Jika evaluasi AI gagal / belum berstatus EVALUATED,
+    // JANGAN memanggil completeDailyQuest(), JANGAN tingkatkan streak/progres!
+    // Pertahankan seluruh jawaban di controller agar pengguna bisa retry dengan aman.
+    if (evalData == null || evalData['evaluationStatus'] != 'EVALUATED') {
+      setState(() {
+        _isEvaluating = false;
+        _evalErrorMessage =
+            'Evaluasi belum berhasil. Jawaban kamu tetap tersedia untuk dicoba kembali.';
+      });
+      return;
     }
+
+    final newWeak = (evalData['weakTopics'] is List)
+        ? (evalData['weakTopics'] as List)
+            .map((e) => e.toString())
+            .where((e) => e.trim().isNotEmpty)
+            .toList()
+        : const <String>[];
+    final newImproved = (evalData['improvedTopics'] is List)
+        ? (evalData['improvedTopics'] as List)
+            .map((e) => e.toString())
+            .where((e) => e.trim().isNotEmpty)
+            .toList()
+        : const <String>[];
+
+    if (newWeak.isNotEmpty || newImproved.isNotEmpty) {
+      widget.appState.saveDailyQuestWeakTopics(
+        widget.applicationId,
+        newWeak,
+        improvedTopics: newImproved,
+      );
+    }
+
     // Pertahankan hubungan hasil dengan tanggal UTC asal assignment (mis. mulai 23:55, selesai 00:05).
-    final assignmentUtc =
-        _serverUtcNow ?? await widget.appState.syncServerUtcTime();
+    final assignmentDateKey = evalData['assignmentUtcDateKey'] as String?;
+    final assignmentUtc = (assignmentDateKey != null &&
+            assignmentDateKey.length == 10)
+        ? (DateTime.tryParse('${assignmentDateKey}T00:00:00Z')?.toUtc() ??
+            _serverUtcNow ??
+            await widget.appState.syncServerUtcTime())
+        : (_serverUtcNow ?? await widget.appState.syncServerUtcTime());
     if (!mounted) return;
     widget.appState.completeDailyQuest(
       _elapsed,
@@ -163,8 +203,8 @@ class _DailyQuestScreenState extends State<DailyQuestScreen> {
       serverNowUtc: assignmentUtc,
     );
 
-    final feedback = evalData?['feedback'] as String?;
-    final correctCount = (evalData?['correctCount'] as num?)?.toInt();
+    final feedback = evalData['feedback'] as String?;
+    final correctCount = (evalData['correctCount'] as num?)?.toInt();
 
     Navigator.of(context).pushReplacement(
       MaterialPageRoute<void>(
@@ -416,15 +456,39 @@ class _DailyQuestScreenState extends State<DailyQuestScreen> {
                     ],
                   ),
                   const SizedBox(height: 10),
+                  if (_evalErrorMessage != null) ...[
+                    Container(
+                      width: double.infinity,
+                      margin: const EdgeInsets.only(bottom: 10),
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: AppColors.dangerSoft,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Text(
+                        _evalErrorMessage!,
+                        style: Theme.of(context)
+                            .textTheme
+                            .bodySmall
+                            ?.copyWith(color: AppColors.danger),
+                      ),
+                    ),
+                  ],
                   SizedBox(
                     width: double.infinity,
                     child: FilledButton(
-                      onPressed: _finishQuest,
+                      onPressed: _isEvaluating ? null : _finishQuest,
                       style: FilledButton.styleFrom(
                         backgroundColor: AppColors.mintSoft,
                         foregroundColor: AppColors.textPrimary,
                       ),
-                      child: const Text('Simpan & Selesaikan'),
+                      child: Text(
+                        _isEvaluating
+                            ? 'Sedang mengevaluasi jawaban...'
+                            : (_evalErrorMessage != null
+                                ? 'Coba Evaluasi Kembali'
+                                : 'Simpan & Selesaikan'),
+                      ),
                     ),
                   ),
                 ],

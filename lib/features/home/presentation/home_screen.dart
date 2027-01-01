@@ -74,8 +74,10 @@ class _HomeScreenState extends State<HomeScreen> {
                         onReview: () {
                           Navigator.of(context).push(
                             MaterialPageRoute<void>(
-                              builder: (_) =>
-                                  ReviewH1Screen(appState: widget.appState),
+                              builder: (_) => ReviewH1Screen(
+                                appState: widget.appState,
+                                application: upcomingInterview,
+                              ),
                             ),
                           );
                         },
