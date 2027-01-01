@@ -1153,10 +1153,6 @@ app.post('/api/jobs/scan-screenshot', async (req, res) => {
       res.status(429).json({ error: 'Batas pemindaian foto lowongan per jam tercapai.' });
       return;
     }
-    if (!apiKey) {
-      res.status(503).json({ error: 'GEMINI_API_KEY belum dikonfigurasi di server.' });
-      return;
-    }
 
     const { fileName = 'lowongan.jpg', mimeType = 'image/jpeg', base64Data = '' } =
       req.body ?? {};
@@ -1168,6 +1164,11 @@ app.post('/api/jobs/scan-screenshot', async (req, res) => {
     });
     if (!uploadCheck.ok) {
       res.status(400).json({ error: uploadCheck.error });
+      return;
+    }
+
+    if (!apiKey) {
+      res.status(503).json({ error: 'GEMINI_API_KEY belum dikonfigurasi di server.' });
       return;
     }
 
@@ -1245,10 +1246,6 @@ app.post('/api/cv/analyze', async (req, res) => {
       res.status(429).json({ error: 'Batas analisis CV per jam tercapai. Coba lagi nanti.' });
       return;
     }
-    if (!apiKey) {
-      res.status(503).json({ error: 'GEMINI_API_KEY belum dikonfigurasi di server.' });
-      return;
-    }
 
     const { fileName = 'CV.pdf', mimeType = 'application/pdf', base64Data = '' } =
       req.body ?? {};
@@ -1260,6 +1257,11 @@ app.post('/api/cv/analyze', async (req, res) => {
     });
     if (!uploadCheck.ok) {
       res.status(400).json({ error: uploadCheck.error });
+      return;
+    }
+
+    if (!apiKey) {
+      res.status(503).json({ error: 'GEMINI_API_KEY belum dikonfigurasi di server.' });
       return;
     }
 
@@ -1454,6 +1456,7 @@ app.post('/api/assessment/generate', async (req, res) => {
     const persistedSeen = await durableStore.getUserSeenPrompts(userHistoryScope);
     const hasCustomContext =
       String(targetJobRequirements).trim().length > 0 ||
+      String(moduleMaterialContext || '').trim().length > 0 ||
       (Array.isArray(retrainTopics) && retrainTopics.length > 0);
     const seenList = Array.from(
       new Set([
@@ -2494,6 +2497,15 @@ app.post('/api/assessment/grade', async (req, res) => {
       'GRADED',
       learningPayload,
     );
+    if (!commit.committed) {
+      const latest = await durableStore.getSession(session.sessionId);
+      if (latest?.gradedResult) {
+        res.json(latest.gradedResult);
+        return;
+      }
+      res.status(409).json({ error: 'Klaim penilaian sudah kedaluwarsa.' });
+      return;
+    }
     await durableStore.writeOfficialAssessmentOutcome({
       uid: actor.uid,
       session,
@@ -2964,6 +2976,13 @@ app.post('/api/review-h1/generate', async (req, res) => {
       return;
     }
 
+    const reviewRate = await durableStore.checkAndIncrementAttemptRateLimit(
+      `ai:review-h1:${actor.uid}`, Date.now(), ATTEMPT_WINDOW_MS, 15,
+    );
+    if (!reviewRate.allowed) {
+      res.status(429).json({ error: 'Batas pembuatan Review H-1 per jam tercapai.' });
+      return;
+    }
     if (!apiKey) {
       res.status(503).json({ error: 'Layanan AI Review H-1 belum tersedia.' });
       return;
@@ -3006,7 +3025,7 @@ app.post('/api/review-h1/generate', async (req, res) => {
       contents: [
         'Kamu adalah mentor persiapan wawancara H-1 VERUJI dalam bahasa Indonesia.',
         `Lowongan target: ${position || '-'} di ${companyName || '-'}.`,
-        interviewDateIso ? `Jadwal wawancara nyata: ${interviewDateIso}.` : '',
+        trustedInterviewDateIso ? `Jadwal wawancara nyata: ${trustedInterviewDateIso}.` : '',
         `Persyaratan lowongan: ${targetJobRequirements || '-'}.`,
         `Kesalahan/jawaban sebelumnya KHUSUS lowongan ini: ${JSON.stringify(wrongItems)}.`,
         Array.isArray(dailyQuestWeakTopics) && dailyQuestWeakTopics.length > 0
@@ -3027,6 +3046,7 @@ app.post('/api/review-h1/generate', async (req, res) => {
         .join('\n'),
       config: {
         responseMimeType: 'application/json',
+        systemInstruction: AI_PROMPT_INJECTION_SYSTEM_GUARD,
         responseJsonSchema: reviewSchema,
       },
     });
@@ -3092,6 +3112,35 @@ app.post('/api/interview/followup', async (req, res) => {
       previousAnswers = [],
     } = req.body ?? {};
 
+    const cleanIvSid = String(interviewSessionId || '').trim();
+    let officialStageAnswers = previousAnswers;
+    if (cleanIvSid) {
+      const session = await durableStore.getInterviewSession(cleanIvSid);
+      if (!session || session.userId !== actor.uid) {
+        res.status(403).json({ error: 'Sesi wawancara tidak ditemukan atau bukan milik Anda.' });
+        return;
+      }
+      if (session.jobApplicationId !== String(jobApplicationId) ||
+          normalizeCanonicalTrack(track) !== normalizeCanonicalTrack(session.track)) {
+        res.status(403).json({ error: 'Sesi wawancara tidak cocok dengan lowongan atau bidang.' });
+        return;
+      }
+      if (session.status !== 'IN_PROGRESS' || session.currentStage !== 4 || session.stages.length !== 4) {
+        res.status(409).json({ error: 'Selesaikan empat tahap wawancara sebelum pertanyaan lanjutan.' });
+        return;
+      }
+      if (session.followUpQuestionGenerated && session.officialQuestions?.[4]) {
+        res.json({ question: session.officialQuestions[4], focusArea: '', cached: true });
+        return;
+      }
+      officialStageAnswers = session.stages.map(({ stageIndex, question, transcript }) => ({
+        stage: stageIndex + 1, question, transcript,
+      }));
+    } else if (jobApplicationId) {
+      res.status(400).json({ error: 'Sesi wawancara resmi wajib disertakan.' });
+      return;
+    }
+
     if (actor.verified && jobApplicationId) {
       const eligibility = await durableStore.fetchUserEligibility(
         actor.uid,
@@ -3112,6 +3161,19 @@ app.post('/api/interview/followup', async (req, res) => {
     }
 
     if (!apiKey) {
+      if (cleanIvSid) {
+        const session = await durableStore.getInterviewSession(cleanIvSid);
+        const fallback = session?.officialQuestions?.[4];
+        if (fallback && session?.userId === actor.uid &&
+            session.status === 'IN_PROGRESS' && session.currentStage === 4) {
+          const saved = await durableStore.setInterviewFollowUpQuestion(cleanIvSid, actor.uid, fallback);
+          const latest = await durableStore.getInterviewSession(cleanIvSid);
+          if ((saved || latest?.followUpQuestionGenerated) && latest?.officialQuestions?.[4]) {
+            res.json({ question: latest.officialQuestions[4], focusArea: '', fallback: true });
+            return;
+          }
+        }
+      }
       res.status(503).json({ error: 'GEMINI_API_KEY belum dikonfigurasi di server.' });
       return;
     }
@@ -3133,7 +3195,7 @@ app.post('/api/interview/followup', async (req, res) => {
         targetJobRequirements
           ? `Persyaratan lowongan: ${wrapUntrustedInput('job_requirements', String(targetJobRequirements), 2500)}`
           : '',
-        `Jawaban kandidat pada pertanyaan 1-4:\n${wrapUntrustedInput('previous_answers', JSON.stringify(previousAnswers), 8000)}`,
+        `Jawaban kandidat pada pertanyaan 1-4:\n${wrapUntrustedInput('previous_answers', JSON.stringify(officialStageAnswers), 8000)}`,
         'WAJIB menggali secara spesifik jawaban kandidat sebelumnya (jangan membuat pertanyaan generik).',
       ]
         .filter(Boolean)
@@ -3150,13 +3212,28 @@ app.post('/api/interview/followup', async (req, res) => {
       question?: string;
       focusArea?: string;
     };
-    const cleanIvSid = String(interviewSessionId || '').trim();
-    if (cleanIvSid && typeof parsed.question === 'string' && parsed.question.trim()) {
-      await durableStore.setInterviewFollowUpQuestion(
-        cleanIvSid,
-        actor.uid,
-        parsed.question.trim(),
+    if (typeof parsed.question !== 'string' || !parsed.question.trim()) {
+      res.status(502).json({ error: 'Pertanyaan lanjutan tidak valid.' });
+      return;
+    }
+    if (cleanIvSid) {
+      const committed = await durableStore.setInterviewFollowUpQuestion(
+        cleanIvSid, actor.uid, parsed.question.trim(),
       );
+      if (!committed) {
+        const latest = await durableStore.getInterviewSession(cleanIvSid);
+        if (latest?.userId === actor.uid && latest.followUpQuestionGenerated &&
+            latest.status === 'IN_PROGRESS' && latest.currentStage === 4 &&
+            latest.officialQuestions?.[4]) {
+          res.json({ question: latest.officialQuestions[4], focusArea: '', cached: true });
+          return;
+        }
+        res.status(409).json({ error: 'Pertanyaan lanjutan tidak dapat disimpan.' });
+        return;
+      }
+      const latest = await durableStore.getInterviewSession(cleanIvSid);
+      res.json({ ...parsed, question: latest?.officialQuestions?.[4] ?? parsed.question.trim().slice(0, 1000) });
+      return;
     }
     res.json(parsed);
   } catch (err) {
@@ -3279,10 +3356,21 @@ app.post('/api/interview/evaluate', async (req, res) => {
       return;
     }
     if (claim.outcome === 'already_evaluated' && claim.session?.evaluation) {
+      const saved = claim.session.evaluation;
+      const originalCompletedAt = typeof saved.completedAtUtc === 'string'
+        ? saved.completedAtUtc : nowUtcIso;
+      const recovered = await durableStore.writeOfficialInterviewOutcome({
+        uid: actor.uid,
+        jobApplicationId: claim.session.jobApplicationId,
+        evaluation: saved,
+        evaluationStatus: 'EVALUATED',
+        completedAtUtc: originalCompletedAt,
+      });
       res.json({
-        ...claim.session.evaluation,
+        ...saved,
         idempotent: true,
-        savedPermanently: durableStore.isFirestoreBacked,
+        savedPermanently: recovered.persisted,
+        firstDailyQuestAvailableAtUtc: recovered.firstDailyQuestAvailableAtUtc ?? null,
       });
       return;
     }

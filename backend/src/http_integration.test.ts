@@ -198,6 +198,11 @@ test('HTTP Integration SEC-003, SEC-013, SEC-016: Spoofed upload, invalid report
     base64Data: Buffer.from('NOT A REAL PDF FILE CONTENT').toString('base64'),
   });
   assert.equal(spoofPdf.status, 400);
+  const spoofImage = await reqJson('POST', '/api/jobs/scan-screenshot', {
+    userId: 'scan-user-1', fileName: 'fake.jpg', mimeType: 'image/jpeg',
+    base64Data: Buffer.from('NOT A REAL JPEG').toString('base64'),
+  });
+  assert.equal(spoofImage.status, 400);
 
   const badDq = await reqJson('POST', '/api/daily-quest/evaluate', {
     userId: 'dq-user-1',

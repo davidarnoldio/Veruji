@@ -113,7 +113,7 @@ test('P0-02 / SEC-004: Server-authoritative track selection enforces 0% / 100% s
   const initSel = await reqJson('POST', '/api/tracks/select', {
     userId: 'v3-track-user',
     track: 'frontend',
-    lockTrack: true,
+    lockTrack: false,
   });
   assert.equal(initSel.status, 200);
   assert.equal(initSel.json.selectedTrack, 'frontend');
@@ -125,6 +125,12 @@ test('P0-02 / SEC-004: Server-authoritative track selection enforces 0% / 100% s
     lockTrack: true,
   });
   assert.equal(switchZero.status, 200);
+
+  // At 0% after assessment lock, switching is also rejected.
+  const lockedZero = await reqJson('POST', '/api/tracks/select', {
+    userId: 'v3-track-user', track: 'mobile', lockTrack: false,
+  });
+  assert.equal(lockedZero.status, 409);
 
   // At 30% progress (3/10 chapters), switch is REJECTED (409)
   durableStore.setMemoryTrackProgressForTest('v3-track-user', 'backend', 3);
@@ -356,4 +362,12 @@ test('V3.1 Closure: P0-03 pre-first-heartbeat gap & invalid heartbeat schema, P0
   assert.equal(stages.length, 1);
   assert.ok(!stages[0].question.includes('HACKED EASY QUESTION'));
   assert.ok(stages[0].question.includes('Frontend Developer'));
+  const earlyFollowup = await reqJson('POST', '/api/interview/followup', {
+    userId: 'u-iv-v31', jobApplicationId: 'app-v31', interviewSessionId: sid, track: 'frontend',
+  });
+  assert.equal(earlyFollowup.status, 409);
+  const unboundFollowup = await reqJson('POST', '/api/interview/followup', {
+    userId: 'u-iv-v31', jobApplicationId: 'app-v31', track: 'frontend',
+  });
+  assert.equal(unboundFollowup.status, 400);
 });

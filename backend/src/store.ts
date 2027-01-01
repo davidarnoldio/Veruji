@@ -113,6 +113,7 @@ export interface PersistedInterviewSession {
   competencySessionId?: string;
   track: string;
   officialQuestions?: string[];
+  followUpQuestionGenerated?: boolean;
   startedAtMs: number;
   expiresAtMs: number;
   currentStage: number;
@@ -2359,7 +2360,8 @@ export class VerujiDurableStore {
           const completed = Object.values(curScores).filter(
             (s) => typeof s === 'number' && s >= 85,
           ).length;
-          if (completed > 0 && completed < 10) {
+          if ((completed === 0 && data.isTrackLocked === true) ||
+              (completed > 0 && completed < 10)) {
             return {
               ok: false,
               reason: 'track_switch_forbidden',
@@ -2369,7 +2371,9 @@ export class VerujiDurableStore {
         }
 
         // P0-02: Klien TIDAK BOLEH membuka kunci (`isTrackLocked = false`) bidang yang sudah terkunci.
-        const nextLocked = data.isTrackLocked === true || lockTrack;
+        const nextLocked = currentTrack === normalizedTrack
+          ? data.isTrackLocked === true || lockTrack
+          : lockTrack;
         const targetEntry = rawProgress[normalizedTrack];
         const targetBestScores = targetEntry?.bestScores ?? {};
         const targetUnlocked = Math.max(1, Math.min(10, Number(targetEntry?.unlockedLevel ?? 1)));
@@ -2403,7 +2407,7 @@ export class VerujiDurableStore {
     if (mem.selectedTrack && mem.selectedTrack !== normalizedTrack) {
       const cur = mem.trackProgress[mem.selectedTrack];
       const completed = cur?.completedChapterCount ?? 0;
-      if (completed > 0 && completed < 10) {
+      if ((completed === 0 && mem.isTrackLocked) || (completed > 0 && completed < 10)) {
         return {
           ok: false,
           reason: 'track_switch_forbidden',
@@ -2411,10 +2415,12 @@ export class VerujiDurableStore {
         };
       }
     }
+    mem.isTrackLocked = mem.selectedTrack === normalizedTrack
+      ? mem.isTrackLocked || lockTrack
+      : lockTrack;
     mem.selectedTrack = normalizedTrack;
-    mem.isTrackLocked = lockTrack;
     this.memTrackState.set(uid, mem);
-    return { ok: true, selectedTrack: normalizedTrack, isTrackLocked: lockTrack };
+    return { ok: true, selectedTrack: normalizedTrack, isTrackLocked: mem.isTrackLocked };
   }
 
   /**
@@ -2617,10 +2623,11 @@ export class VerujiDurableStore {
         if (!snap.exists) return false;
         const session = snap.data() as PersistedInterviewSession;
         if (session.userId !== 'anonymous' && session.userId !== uid) return false;
-        if (session.status !== 'IN_PROGRESS' || session.stages.length > 4) return false;
+        if (session.status !== 'IN_PROGRESS' || session.currentStage !== 4 ||
+            session.stages.length !== 4 || session.followUpQuestionGenerated) return false;
         const qs = [...(session.officialQuestions ?? ['', '', '', '', ''])];
         qs[4] = cleaned;
-        tx.update(ref, { officialQuestions: qs });
+        tx.update(ref, { officialQuestions: qs, followUpQuestionGenerated: true });
         return true;
       });
     }
@@ -2628,10 +2635,12 @@ export class VerujiDurableStore {
     if (!session || (session.userId !== 'anonymous' && session.userId !== uid)) {
       return false;
     }
-    if (session.status !== 'IN_PROGRESS' || session.stages.length > 4) return false;
+    if (session.status !== 'IN_PROGRESS' || session.currentStage !== 4 ||
+        session.stages.length !== 4 || session.followUpQuestionGenerated) return false;
     const qs = [...(session.officialQuestions ?? ['', '', '', '', ''])];
     qs[4] = cleaned;
     session.officialQuestions = qs;
+    session.followUpQuestionGenerated = true;
     return true;
   }
 
@@ -3242,32 +3251,38 @@ export class VerujiDurableStore {
       .doc(uid)
       .collection('interviews')
       .doc(jobApplicationId);
-    await ivRef.set(
-      stripUndefinedForFirestore({
-        ...evaluation,
-        jobApplicationId,
-        evaluationStatus,
-        completedAtUtc,
-        updatedAt: completedAtUtc,
-      }),
-      { merge: true },
-    );
-
-    if (evaluationStatus !== 'EVALUATED') {
-      return { persisted: true };
-    }
-
     const appRef = db
       .collection('users')
       .doc(uid)
       .collection('applications')
       .doc(jobApplicationId);
+    let persisted = false;
     let computedFirstAvail: string | undefined;
     await db.runTransaction(async (tx) => {
       const snap = await tx.get(appRef);
+      const previous = await tx.get(ivRef);
       if (!snap.exists) return;
       const data = snap.data() ?? {};
+      const previousData = previous.data() ?? {};
       const existingFirst = data.firstDailyQuestAvailableAtUtc as string | undefined;
+      // A retry or older pending worker must not overwrite a newer completed interview.
+      const previousAt = Date.parse(String(previousData.completedAtUtc ?? ''));
+      const incomingAt = Date.parse(completedAtUtc);
+      if (previousData.evaluationStatus === 'EVALUATED' &&
+          (evaluationStatus !== 'EVALUATED' || previousAt > incomingAt)) {
+        computedFirstAvail = existingFirst;
+        persisted = true;
+        return;
+      }
+      tx.set(ivRef, stripUndefinedForFirestore({
+        ...evaluation,
+        jobApplicationId,
+        evaluationStatus,
+        completedAtUtc,
+        updatedAt: completedAtUtc,
+      }), { merge: true });
+      persisted = true;
+      if (evaluationStatus !== 'EVALUATED') return;
       if (existingFirst) {
         computedFirstAvail = existingFirst;
       } else if (data.competencyPassed === true) {
@@ -3302,7 +3317,7 @@ export class VerujiDurableStore {
         { merge: true },
       );
     });
-    return { persisted: true, firstDailyQuestAvailableAtUtc: computedFirstAvail };
+    return { persisted, firstDailyQuestAvailableAtUtc: computedFirstAvail };
   }
 }
 

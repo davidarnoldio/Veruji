@@ -207,8 +207,12 @@ test('Firestore Emulator Release Gate: P0-02 Legacy Track Migration & P1-02 Atom
   );
   const okSwitch = await store.selectCareerTrack('legacy_track_user', 'backend', false);
   assert.equal(okSwitch.ok, true);
-  // Client passing lockTrack=false MUST NOT unlock already-locked track!
-  assert.equal(okSwitch.isTrackLocked, true);
+  // A newly selected track after completing the prior track starts unlocked.
+  assert.equal(okSwitch.isTrackLocked, false);
+  const locked = await store.selectCareerTrack('legacy_track_user', 'backend', true);
+  assert.equal(locked.isTrackLocked, true);
+  const bypass = await store.selectCareerTrack('legacy_track_user', 'mobile', false);
+  assert.equal(bypass.ok, false);
 
   const afterSnap = await db.collection('users').doc('legacy_track_user').get();
   const afterData = afterSnap.data() ?? {};

@@ -6,6 +6,7 @@ on:
   push:
     branches:
       - 'security/**'
+      - master
 
 jobs:
   backend-security-and-emulator:
@@ -15,7 +16,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24'
           cache: 'npm'
           cache-dependency-path: backend/package-lock.json
 
@@ -37,6 +38,9 @@ jobs:
         run: npm audit --omit=dev
 
       - name: Run Firestore Rules & Firestore-backed Concurrency Tests (Emulator)
+        env:
+          GCLOUD_PROJECT: demo-veruji-security
+          FIREBASE_PROJECT_ID: demo-veruji-security
         run: |
-          npx -y firebase-tools@latest emulators:exec --only firestore --project veruji-gdgoc-app \
+          npx -y firebase-tools@latest emulators:exec --only firestore --project demo-veruji-security \
             "npx --prefix backend tsx --test backend/src/firestore_emulator.test.ts"
