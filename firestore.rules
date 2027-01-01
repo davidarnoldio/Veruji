@@ -169,6 +169,16 @@ service cloud.firestore {
       return isAuthenticated() && request.auth.uid == userId;
     }
 
+    // Same verified identity boundary as the backend. Profile reads/creation
+    // remain owner-only for onboarding; official records require verification.
+    function isVerifiedOwner(userId) {
+      return isOwner(userId) && (
+        request.auth.token.get('email_verified', false) == true ||
+        (exists(/databases/$(database)/documents/users/$(userId)) &&
+          get(/databases/$(database)/documents/users/$(userId)).data.get('emailVerifiedByVeruji', false) == true)
+      );
+    }
+
     function hasRequiredFields(fields) {
       return request.resource.data.keys().hasAll(fields);
     }
@@ -537,48 +547,48 @@ service cloud.firestore {
       allow create: if isOwner(userId) &&
         isValidUser(request.resource.data) &&
         isValidUserCreate(request.resource.data);
-      allow update: if isOwner(userId) &&
+      allow update: if isVerifiedOwner(userId) &&
         isValidUser(request.resource.data) &&
         areUserProtectedFieldsUnchanged();
       allow delete: if false;
 
       // User's private job application tracker entries
       match /applications/{appId} {
-        allow read: if isOwner(userId);
-        allow create: if isOwner(userId) &&
+        allow read: if isVerifiedOwner(userId);
+        allow create: if isVerifiedOwner(userId) &&
           isValidApplication(request.resource.data) &&
           isValidApplicationCreate(request.resource.data);
-        allow update: if isOwner(userId) &&
+        allow update: if isVerifiedOwner(userId) &&
           isValidApplication(request.resource.data) &&
           areApplicationImmutableFieldsUnchanged();
-        allow delete: if isOwner(userId);
+        allow delete: if isVerifiedOwner(userId);
       }
 
       // User's private quiz/exam attempt history & AI feedback
       // (SEC-010: read-only for clients; backend Admin SDK writes official attempts in /api/assessment/grade)
       match /attempts/{attemptId} {
-        allow read: if isOwner(userId);
+        allow read: if isVerifiedOwner(userId);
         allow create, update, delete: if false;
       }
 
       // User's private per-application interview evaluation persistence
       // (SEC-010: read-only for clients; backend Admin SDK writes official interview outcomes in /api/interview/evaluate)
       match /interviews/{appId} {
-        allow read: if isOwner(userId);
+        allow read: if isVerifiedOwner(userId);
         allow create, update, delete: if false;
       }
     }
 
     // Owner-readable email existence registry (P1-05 / SEC-009: client writes blocked; backend Admin SDK manages via upsertEmailRegistryAdmin / deleteAllUserDataAdmin)
     match /email_registry/{emailKey} {
-      allow get: if isOwner(resource.data.uid);
+      allow get: if isVerifiedOwner(resource.data.uid);
       allow list: if false;
       allow create, update, delete: if false;
     }
 
     // Owner-readable face signature registry (SEC-006: client writes blocked; backend Admin SDK writes via /api/biometrics/enroll)
     match /face_registry/{userId} {
-      allow get: if isOwner(userId);
+      allow get: if isVerifiedOwner(userId);
       allow list: if false;
       allow create, update, delete: if false;
     }

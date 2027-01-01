@@ -183,12 +183,10 @@ abstract final class UtcDailyQuestEngine {
     required DateTime now,
   }) {
     if (companyInterviewDate == null) return false;
-    final interviewDay = DateTime(
-      companyInterviewDate.year,
-      companyInterviewDate.month,
-      companyInterviewDate.day,
-    );
-    final today = DateTime(now.year, now.month, now.day);
+    final interviewWib = companyInterviewDate.toUtc().add(const Duration(hours: 7));
+    final nowWib = now.toUtc().add(const Duration(hours: 7));
+    final interviewDay = DateTime.utc(interviewWib.year, interviewWib.month, interviewWib.day);
+    final today = DateTime.utc(nowWib.year, nowWib.month, nowWib.day);
     final diffDays = interviewDay.difference(today).inDays;
     // Terbuka tepat 1 hari sebelum wawancara perusahaan (H-1) hingga hari-H sebelum sesi.
     return diffDays == 1 || diffDays == 0;

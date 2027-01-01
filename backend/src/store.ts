@@ -198,6 +198,8 @@ export interface OtpVerificationProofRecord {
   purpose: 'register' | 'forgot_password';
   expiresAtMs: number;
   consumed: boolean;
+  registrationUid?: string;
+  registrationClaimedAtMs?: number;
 }
 
 export interface UserEligibilitySnapshot {
@@ -1889,12 +1891,46 @@ export class VerujiDurableStore {
     return true;
   }
 
+  async claimRegistrationProof(proofId: string, email: string, uid: string): Promise<boolean> {
+    const docId = safeDocId(`otp_proof:${proofId}`);
+    const nowMs = Date.now();
+    const normEmail = email.trim().toLowerCase();
+    const canRetry = (p: OtpVerificationProofRecord) =>
+      p.email === normEmail && p.purpose === 'register' && p.consumed &&
+      p.registrationUid === uid && typeof p.registrationClaimedAtMs === 'number' &&
+      nowMs - p.registrationClaimedAtMs <= 15 * 60_000;
+    const db = await this.getDb();
+    if (db) {
+      const ref = db.collection('otpVerificationProofs').doc(docId);
+      return db.runTransaction(async tx => {
+        const snap = await tx.get(ref);
+        if (!snap.exists) return false;
+        const p = snap.data() as OtpVerificationProofRecord;
+        if (canRetry(p)) return true;
+        if (p.consumed || p.email !== normEmail || p.purpose !== 'register' ||
+            nowMs > p.expiresAtMs) return false;
+        tx.update(ref, { consumed: true, registrationUid: uid, registrationClaimedAtMs: nowMs });
+        return true;
+      });
+    }
+    const p = this.memOtpProofs.get(docId);
+    if (!p) return false;
+    if (canRetry(p)) return true;
+    if (p.consumed || p.email !== normEmail || p.purpose !== 'register' ||
+        nowMs > p.expiresAtMs) return false;
+    p.consumed = true;
+    p.registrationUid = uid;
+    p.registrationClaimedAtMs = nowMs;
+    return true;
+  }
+
   async markEmailVerifiedAdmin(uid: string): Promise<boolean> {
     const db = await this.getDb();
     if (!db) return false;
     try {
       const authMod = await import('firebase-admin/auth');
       await authMod.getAuth().updateUser(uid, { emailVerified: true });
+      await db.collection('users').doc(uid).set({ emailVerifiedByVeruji: true }, { merge: true });
       return true;
     } catch {
       return false;
@@ -2463,7 +2499,7 @@ export class VerujiDurableStore {
     nowMs: number = Date.now(),
   ): Promise<{ reserved: boolean; activeSessionId?: string }> {
     const lockKey = safeDocId(`comp_lock:${uid}:${jobApplicationId || 'default'}`);
-    const LOCK_TTL_MS = 95 * 60 * 1000;
+    const LOCK_TTL_MS = 3 * 60 * 60 * 1000;
     const db = await this.getDb();
     if (db) {
       const ref = db.collection('activeCompetencyLocks').doc(lockKey);
@@ -3108,36 +3144,29 @@ export class VerujiDurableStore {
       attemptRecord,
     } = params;
 
-    if (attemptRecord) {
-      await db
-        .collection('users')
-        .doc(uid)
-        .collection('attempts')
-        .doc(session.sessionId)
-        .set(
-          stripUndefinedForFirestore({
-            ...attemptRecord,
-            id: session.sessionId,
-            sessionId: session.sessionId,
-            trackId: session.track,
-            completedAt: completedAtUtc,
-            updatedAt: completedAtUtc,
-          }),
-          { merge: true },
-        );
-    }
-
+    const attemptRef = db.collection('users').doc(uid).collection('attempts').doc(session.sessionId);
+    const attemptData = stripUndefinedForFirestore({
+      ...attemptRecord, id: session.sessionId, sessionId: session.sessionId,
+      trackId: session.track, completedAt: completedAtUtc, updatedAt: completedAtUtc,
+      officialOutcomeApplied: true,
+    });
     if (session.mode === 'competency') {
-      if (!session.jobApplicationId) return { persisted: true };
+      if (!session.jobApplicationId) {
+        await attemptRef.set(attemptData, { merge: true });
+        return { persisted: true };
+      }
       const appRef = db
         .collection('users')
         .doc(uid)
         .collection('applications')
         .doc(session.jobApplicationId);
-      await db.runTransaction(async (tx) => {
+      const applied = await db.runTransaction(async (tx) => {
         const snap = await tx.get(appRef);
-        if (!snap.exists) return;
+        const previous = await tx.get(attemptRef);
+        if (previous.data()?.officialOutcomeApplied === true) return true;
+        if (!snap.exists) return false;
         const data = snap.data() ?? {};
+        tx.set(attemptRef, attemptData, { merge: true });
         const prevBest =
           typeof data.latestCompetencyScore === 'number'
             ? data.latestCompetencyScore
@@ -3161,8 +3190,9 @@ export class VerujiDurableStore {
           }),
           { merge: true },
         );
+        return true;
       });
-      return { persisted: true };
+      return { persisted: applied };
     }
 
     // Tes Belajar: perbarui trackProgress[track] (dan sinkronkan mirror global hanya untuk selectedTrack)
@@ -3170,6 +3200,9 @@ export class VerujiDurableStore {
     const trackKey = session.track || 'frontend';
     await db.runTransaction(async (tx) => {
       const snap = await tx.get(userRef);
+      const previous = await tx.get(attemptRef);
+      if (previous.data()?.officialOutcomeApplied === true) return;
+      tx.set(attemptRef, attemptData, { merge: true });
       const data = snap.exists ? (snap.data() ?? {}) : {};
       const existingTrackProgress = (data.trackProgress ?? {}) as Record<
         string,

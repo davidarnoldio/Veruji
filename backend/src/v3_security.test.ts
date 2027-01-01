@@ -371,3 +371,20 @@ test('V3.1 Closure: P0-03 pre-first-heartbeat gap & invalid heartbeat schema, P0
   });
   assert.equal(unboundFollowup.status, 400);
 });
+
+test('registration proof retries bind to one UID and cannot cross email or purpose', async () => {
+  const store = new VerujiDurableStore({ forceMemoryOnly: true });
+  await store.saveVerificationProof({
+    proofId: 'registration-retry', email: 'test@example.com', purpose: 'register',
+    expiresAtMs: Date.now() + 60000, consumed: false,
+  });
+  assert.equal(await store.claimRegistrationProof('registration-retry', 'other@example.com', 'uid-a'), false);
+  const results = await Promise.all([
+    store.claimRegistrationProof('registration-retry', 'test@example.com', 'uid-a'),
+    store.claimRegistrationProof('registration-retry', 'test@example.com', 'uid-b'),
+  ]);
+  assert.equal(results.filter(Boolean).length, 1);
+  const winner = results[0] ? 'uid-a' : 'uid-b';
+  assert.equal(await store.claimRegistrationProof('registration-retry', 'test@example.com', winner), true);
+  assert.equal(await store.consumeVerificationProof('registration-retry', 'test@example.com', 'register'), false);
+});

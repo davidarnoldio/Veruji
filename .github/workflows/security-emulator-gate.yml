@@ -44,3 +44,17 @@ jobs:
         run: |
           npx -y firebase-tools@latest emulators:exec --only firestore --project demo-veruji-security \
             "npx --prefix backend tsx --test backend/src/firestore_emulator.test.ts"
+
+  flutter-verification:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.7'
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter analyze --no-fatal-infos
+      - run: flutter test
+      - run: flutter build web --release
