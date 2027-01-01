@@ -14,20 +14,57 @@ import {
   type StoredQuestion,
 } from './scoring.js';
 import {
+  AI_PROMPT_INJECTION_SYSTEM_GUARD,
+  computeOtpHmac,
+  getOtpSigningSecret,
+  getSessionEncryptionKey,
+  isOriginAllowed,
+  normalizeAndValidateSingleEmail,
+  sanitizeEnv,
+  securityHeadersMiddleware,
+  validateBase64Upload,
+  validateBiometricSignature,
+  verifyAppCheckIfEnforced,
+  wrapUntrustedInput,
+} from './security.js';
+import {
   durableStore,
   verifyFirebaseBearerToken,
   type PersistedAssessmentSession,
 } from './store.js';
 
 const app = express();
-app.use(cors());
-app.use(express.json({ limit: '10mb' }));
-
-function sanitizeEnv(value: string | undefined): string {
-  return (value ?? '')
-    .replace(/[\u200B-\u200D\uFEFF\r\n]/g, '')
-    .trim();
-}
+app.use(securityHeadersMiddleware);
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      if (isOriginAllowed(origin)) {
+        callback(null, true);
+        return;
+      }
+      callback(new Error('Origin tidak diizinkan oleh kebijakan CORS VERUJI.'));
+    },
+    methods: ['GET', 'POST', 'OPTIONS'],
+    allowedHeaders: [
+      'Content-Type',
+      'Authorization',
+      'X-Firebase-AppCheck',
+      'X-Request-Id',
+    ],
+  }),
+);
+// Batas payload default 1 MB; endpoint upload CV/screenshot menggunakan limit khusus 7 MB.
+const uploadJsonParser = express.json({ limit: '7mb' });
+app.use((req, res, next) => {
+  if (
+    req.path === '/api/cv/analyze' ||
+    req.path === '/api/jobs/scan-screenshot'
+  ) {
+    uploadJsonParser(req, res, next);
+    return;
+  }
+  express.json({ limit: '1mb' })(req, res, next);
+});
 
 const PORT = Number(process.env.PORT ?? 8080);
 const rawModel = sanitizeEnv(process.env.GEMINI_MODEL);
@@ -331,22 +368,28 @@ const OTP_TTL_MS = 5 * 60 * 1000; // 5 menit
 const OTP_RESEND_COOLDOWN_MS = 60 * 1000; // 60 detik
 const OTP_MAX_ATTEMPTS = 5;
 const OTP_MAX_RESENDS = 3;
-const OTP_SIGNING_SECRET =
-  sanitizeEnv(process.env.OTP_SIGNING_SECRET) ||
-  apiKey ||
-  'veruji-otp-signing-secret-v1';
 
 /**
- * Memverifikasi identitas resmi pengguna dari header `Authorization: Bearer <Firebase ID Token>`.
+ * SEC-002 & SEC-012: Memverifikasi identitas resmi pengguna dari header `Authorization: Bearer <Firebase ID Token>`.
  * - Di production (`isProductionEnvironment`), TIDAK mengizinkan fallback autentikasi maupun memory storage.
- * - Saat Firebase Admin aktif (Firestore-backed), token valid WAJIB ada dan `uid` hasil verifikasi
- *   menjadi identitas resmi satu-satunya (tidak pernah mempercayai `userId` dari body).
- * - Pada mode pengujian/dev lokal non-production tanpa Firebase Admin, fallback aman ke `fallbackUserId`.
+ * - Mendukung `checkRevoked: true` untuk operasi sensitif (grading, biometrik, hapus akun).
+ * - Memeriksa App Check hook (`ENFORCE_APP_CHECK=true` saat enforcement aktif).
  */
 async function resolveAuthenticatedActor(
   req: express.Request,
   fallbackUserId?: string,
-): Promise<{ ok: true; uid: string; verified: boolean } | { ok: false; status: number; error: string }> {
+  options?: { checkRevoked?: boolean },
+): Promise<
+  | {
+      ok: true;
+      uid: string;
+      email?: string;
+      emailVerified: boolean;
+      authTimeSec: number;
+      verified: boolean;
+    }
+  | { ok: false; status: number; error: string }
+> {
   await durableStore.ensureReady();
   if (durableStore.isDurableWriteBlockedInProduction) {
     return {
@@ -356,9 +399,25 @@ async function resolveAuthenticatedActor(
         'Layanan penyimpanan & autentikasi permanen server belum tersedia di lingkungan produksi.',
     };
   }
-  const verified = await verifyFirebaseBearerToken(req.headers.authorization);
+  const appCheck = await verifyAppCheckIfEnforced(
+    req,
+    durableStore.isFirestoreBacked,
+  );
+  if (!appCheck.ok) {
+    return appCheck;
+  }
+  const verified = await verifyFirebaseBearerToken(req.headers.authorization, {
+    checkRevoked: options?.checkRevoked,
+  });
   if (verified) {
-    return { ok: true, uid: verified.uid, verified: true };
+    return {
+      ok: true,
+      uid: verified.uid,
+      email: verified.email,
+      emailVerified: verified.emailVerified,
+      authTimeSec: verified.authTimeSec,
+      verified: true,
+    };
   }
   if (durableStore.isFirestoreBacked || durableStore.isProductionEnvironment) {
     return {
@@ -367,8 +426,14 @@ async function resolveAuthenticatedActor(
       error: 'Sesi autentikasi tidak valid atau kedaluwarsa. Silakan masuk kembali.',
     };
   }
-  const fallback = String(fallbackUserId || req.headers['x-veruji-uid'] || '').trim();
-  return { ok: true, uid: fallback || 'anonymous', verified: false };
+  const fallback = String(fallbackUserId || '').trim();
+  return {
+    ok: true,
+    uid: fallback || 'anonymous',
+    emailVerified: false,
+    authTimeSec: Math.floor(Date.now() / 1000),
+    verified: false,
+  };
 }
 
 function isOwnerOfSession(
@@ -380,53 +445,17 @@ function isOwnerOfSession(
 }
 
 function hashOtp(code: string, salt: string): string {
-  return crypto.createHash('sha256').update(`${salt}:${code}`).digest('hex');
+  return computeOtpHmac(code, salt, getOtpSigningSecret());
 }
-
-function signChallengePayload(payload: object): string {
-  const b64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
-  const sig = crypto
-    .createHmac('sha256', OTP_SIGNING_SECRET)
-    .update(b64)
-    .digest('base64url');
-  return `${b64}.${sig}`;
-}
-
-function verifyChallengeToken(token: string): {
-  channel: 'google_email';
-  target: string;
-  codeHash: string;
-  salt: string;
-  expiresAt: number;
-} | null {
-  const parts = token.split('.');
-  if (parts.length !== 2) return null;
-  const [b64, sig] = parts;
-  const expected = crypto
-    .createHmac('sha256', OTP_SIGNING_SECRET)
-    .update(b64)
-    .digest('base64url');
-  if (sig !== expected) return null;
-  try {
-    return JSON.parse(Buffer.from(b64, 'base64url').toString('utf8'));
-  } catch {
-    return null;
-  }
-}
-
-const SESSION_AES_KEY = crypto
-  .createHash('sha256')
-  .update(`veruji-session-aes:${OTP_SIGNING_SECRET}`)
-  .digest();
 
 /**
  * Mengenkripsi snapshot sesi (termasuk rubrik server-only) memakai AES-256-GCM
- * agar tidak terbaca oleh klien, namun dapat dipulihkan secara deterministik
- * lintas instance Vercel Serverless apabila Firestore Admin belum dikonfigurasi.
+ * dengan `SESSION_ENCRYPTION_KEY` independen (tidak pernah memakai GEMINI_API_KEY).
  */
 function encryptSessionToken(session: PersistedAssessmentSession): string {
+  const key = getSessionEncryptionKey();
   const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', SESSION_AES_KEY, iv);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
   const plaintext = JSON.stringify({
     sessionId: session.sessionId,
     userId: session.userId,
@@ -450,13 +479,14 @@ function encryptSessionToken(session: PersistedAssessmentSession): string {
 
 function decryptSessionToken(token: string): PersistedAssessmentSession | null {
   try {
+    const key = getSessionEncryptionKey();
     const parts = token.split('.');
     if (parts.length !== 3) return null;
     const [ivB64, tagB64, dataB64] = parts;
     const iv = Buffer.from(ivB64, 'base64url');
     const tag = Buffer.from(tagB64, 'base64url');
     const encrypted = Buffer.from(dataB64, 'base64url');
-    const decipher = crypto.createDecipheriv('aes-256-gcm', SESSION_AES_KEY, iv);
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
     decipher.setAuthTag(tag);
     const decrypted = Buffer.concat([
       decipher.update(encrypted),
@@ -543,18 +573,29 @@ async function deliverOtpViaGmail(
 }
 
 app.post('/api/auth/otp/request', async (req, res) => {
-  const { target = '', purpose = 'register' } = req.body ?? {};
-  const normalizedChannel = 'google_email' as const;
-  const normalizedTarget = String(target).trim().toLowerCase();
-  if (!normalizedTarget || !normalizedTarget.includes('@')) {
-    res.status(400).json({ error: 'Alamat email Gmail yang valid wajib diisi.' });
+  await durableStore.ensureReady();
+  if (durableStore.isDurableWriteBlockedInProduction) {
+    res.status(503).json({
+      error: 'Layanan penyimpanan OTP permanen belum tersedia di lingkungan produksi.',
+    });
     return;
   }
 
-  const rateKey = `${normalizedChannel}:${normalizedTarget}`;
+  const { target = '', purpose = 'register' } = req.body ?? {};
+  const normalizedChannel = 'google_email' as const;
+  const normalizedTarget = normalizeAndValidateSingleEmail(target);
+  if (!normalizedTarget) {
+    res.status(400).json({ error: 'Alamat email Gmail tunggal yang valid wajib diisi.' });
+    return;
+  }
+  const normalizedPurpose: 'register' | 'forgot_password' =
+    purpose === 'forgot_password' ? 'forgot_password' : 'register';
+
   const now = Date.now();
+  // Rate limit per target DAN per IP secara persisten di Firestore.
+  const targetRateKey = `${normalizedChannel}:${normalizedPurpose}:${normalizedTarget}`;
   const rateCheck = await durableStore.checkAndIncrementOtpRateLimit(
-    rateKey,
+    targetRateKey,
     now,
     OTP_RESEND_COOLDOWN_MS,
     OTP_MAX_RESENDS,
@@ -567,21 +608,32 @@ app.post('/api/auth/otp/request', async (req, res) => {
     });
     return;
   }
+  const ipKey = `ip:${String(req.ip || 'unknown')}`;
+  const ipRate = await durableStore.checkAndIncrementAttemptRateLimit(
+    ipKey,
+    now,
+    15 * 60 * 1000,
+    15,
+  );
+  if (!ipRate.allowed) {
+    res.status(429).json({
+      error: 'Terlalu banyak permintaan OTP dari jaringan ini. Coba lagi nanti.',
+    });
+    return;
+  }
 
   const code = String(crypto.randomInt(100000, 1000000));
-  const salt = crypto.randomBytes(12).toString('hex');
+  const salt = crypto.randomBytes(16).toString('hex');
   const expiresAt = now + OTP_TTL_MS;
   const codeHash = hashOtp(code, salt);
-  const challengeId = signChallengePayload({
-    channel: normalizedChannel,
-    target: normalizedTarget,
-    codeHash,
-    salt,
-    expiresAt,
-  });
+  // SEC-001: Opaque 256-bit random challenge ID (TIDAK pernah mengandung hash/salt/OTP!).
+  const challengeId = crypto.randomBytes(32).toString('base64url');
+
+  // Batalkan seluruh challenge lama yang belum terpakai untuk (target, purpose) ini.
+  await durableStore.invalidatePriorOtpChallenges(normalizedTarget, normalizedPurpose);
 
   try {
-    await deliverOtpViaGmail(normalizedTarget, code, String(purpose));
+    await deliverOtpViaGmail(normalizedTarget, code, normalizedPurpose);
   } catch (err) {
     const message =
       err instanceof Error ? err.message : 'Gagal mengirim kode OTP ke Gmail.';
@@ -592,6 +644,7 @@ app.post('/api/auth/otp/request', async (req, res) => {
   await durableStore.saveOtpChallenge({
     challengeId,
     channel: normalizedChannel,
+    purpose: normalizedPurpose,
     target: normalizedTarget,
     codeHash,
     salt,
@@ -601,11 +654,10 @@ app.post('/api/auth/otp/request', async (req, res) => {
     createdAtMs: now,
   });
 
-  // Kode OTP TIDAK pernah dikembalikan ke aplikasi atau ditulis ke log.
   res.json({
     challengeId,
     channel: normalizedChannel,
-    purpose,
+    purpose: normalizedPurpose,
     expiresInSeconds: 300,
     resendCooldownSeconds: 60,
     maxAttempts: OTP_MAX_ATTEMPTS,
@@ -613,27 +665,49 @@ app.post('/api/auth/otp/request', async (req, res) => {
 });
 
 app.post('/api/auth/otp/verify', async (req, res) => {
-  const { challengeId = '', code = '' } = req.body ?? {};
-  const token = String(challengeId);
-  const decoded = verifyChallengeToken(token);
+  await durableStore.ensureReady();
+  if (durableStore.isDurableWriteBlockedInProduction) {
+    res.status(503).json({
+      verified: false,
+      error: 'Layanan verifikasi OTP permanen belum tersedia di lingkungan produksi.',
+    });
+    return;
+  }
+  const { challengeId = '', code = '', target, purpose } = req.body ?? {};
+  const token = String(challengeId).trim();
+  const normalizedTarget = target ? normalizeAndValidateSingleEmail(target) : undefined;
+  const normalizedPurpose: 'register' | 'forgot_password' | undefined =
+    purpose === 'forgot_password'
+      ? 'forgot_password'
+      : purpose === 'register'
+        ? 'register'
+        : undefined;
 
   const outcome = await durableStore.verifyAndConsumeOtpChallenge(
     token,
     String(code),
     hashOtp,
-    decoded,
-    OTP_MAX_ATTEMPTS,
+    {
+      target: normalizedTarget ?? undefined,
+      purpose: normalizedPurpose,
+    },
   );
 
-  if (outcome.status === 'not_found' || outcome.status === 'already_used') {
+  if (
+    outcome.status === 'not_found' ||
+    outcome.status === 'already_used' ||
+    outcome.status === 'mismatch'
+  ) {
     res.status(404).json({
       verified: false,
-      expired: true,
+      expired: outcome.status !== 'mismatch',
       remainingAttempts: 0,
       error:
         outcome.status === 'already_used'
           ? 'Kode OTP ini sudah pernah digunakan. Minta kode baru.'
-          : 'Sesi OTP tidak ditemukan atau sudah kedaluwarsa.',
+          : outcome.status === 'mismatch'
+            ? 'Sesi OTP tidak cocok dengan email atau tujuan verifikasi.'
+            : 'Sesi OTP tidak ditemukan atau sudah kedaluwarsa.',
     });
     return;
   }
@@ -659,8 +733,20 @@ app.post('/api/auth/otp/verify', async (req, res) => {
   }
 
   if (outcome.status === 'verified') {
+    // Terbitkan bukti verifikasi sekali pakai (10 menit) terikat email + purpose.
+    const proofId = crypto.randomBytes(32).toString('base64url');
+    if (outcome.target && outcome.purpose) {
+      await durableStore.saveVerificationProof({
+        proofId,
+        email: outcome.target,
+        purpose: outcome.purpose,
+        expiresAtMs: Date.now() + 10 * 60 * 1000,
+        consumed: false,
+      });
+    }
     res.json({
       verified: true,
+      verificationProof: proofId,
       remainingAttempts: outcome.remainingAttempts,
     });
     return;
@@ -674,26 +760,109 @@ app.post('/api/auth/otp/verify', async (req, res) => {
   });
 });
 
-// Pemeriksaan duplikasi wajah lintas akun di server (Admin SDK) agar klien tidak membaca biometrik pengguna lain.
+// SEC-002: Menyelesaikan verifikasi email secara resmi di server via Firebase Admin SDK
+// menggunakan `verificationProof` sekali pakai yang terikat ke email & tujuan registrasi.
+app.post('/api/auth/complete-email-verification', async (req, res) => {
+  const actor = await resolveAuthenticatedActor(req, undefined, { checkRevoked: true });
+  if (!actor.ok) {
+    res.status(actor.status).json({ error: actor.error });
+    return;
+  }
+  const { verificationProof = '' } = req.body ?? {};
+  const email = actor.email;
+  if (!email || !String(verificationProof).trim()) {
+    res.status(400).json({ error: 'Bukti verifikasi OTP wajib disertakan.' });
+    return;
+  }
+  const valid = await durableStore.consumeVerificationProof(
+    String(verificationProof).trim(),
+    email,
+    'register',
+  );
+  if (!valid) {
+    res.status(403).json({
+      error: 'Bukti verifikasi OTP tidak valid, sudah digunakan, atau kedaluwarsa.',
+    });
+    return;
+  }
+  const marked = await durableStore.markEmailVerifiedAdmin(actor.uid);
+  res.json({ verified: marked });
+});
+
+// SEC-006: Pendaftaran biometrik wajah resmi di server (Admin SDK) dengan validasi rentang & cek duplikat atomik.
+app.post('/api/biometrics/enroll', async (req, res) => {
+  const actor = await resolveAuthenticatedActor(req, req.body?.userId, {
+    checkRevoked: true,
+  });
+  if (!actor.ok) {
+    res.status(actor.status).json({ error: actor.error });
+    return;
+  }
+  const validated = validateBiometricSignature(req.body?.signature);
+  if (!validated.ok) {
+    res.status(400).json({ error: validated.error });
+    return;
+  }
+  const result = await durableStore.enrollFaceBiometric(
+    actor.uid,
+    validated.signature,
+  );
+  if (result.duplicate) {
+    res.status(409).json({
+      enrolled: false,
+      duplicate: true,
+      error: 'Wajah ini sudah terdaftar pada akun VERUJI lain.',
+    });
+    return;
+  }
+  res.json(result);
+});
+
+// Pemeriksaan duplikasi wajah lintas akun di server (Admin SDK) dengan validasi rentang biometrik.
 app.post('/api/face/check-duplicate', async (req, res) => {
   const actor = await resolveAuthenticatedActor(req, req.body?.userId);
   if (!actor.ok) {
     res.status(actor.status).json({ error: actor.error });
     return;
   }
-  const sig = req.body?.signature;
-  if (!sig || typeof sig !== 'object') {
-    res.status(400).json({ error: 'Signature biometrik wajah wajib dikirim.' });
+  const validated = validateBiometricSignature(req.body?.signature);
+  if (!validated.ok) {
+    res.status(400).json({ error: validated.error });
     return;
   }
-  const result = await durableStore.checkFaceDuplicateServerSide(actor.uid, {
-    eyeDistToFaceWidth: Number(sig.eyeDistToFaceWidth ?? 0.42),
-    noseToEyesRatio: Number(sig.noseToEyesRatio ?? 0.32),
-    mouthWidthToEyeDist: Number(sig.mouthWidthToEyeDist ?? 0.82),
-    faceAspectRatio: Number(sig.faceAspectRatio ?? 0.85),
-    mouthToNoseRatio: Number(sig.mouthToNoseRatio ?? 0.26),
-  });
+  const result = await durableStore.checkFaceDuplicateServerSide(
+    actor.uid,
+    validated.signature,
+  );
   res.json(result);
+});
+
+// SEC-014: Penghapusan akun & seluruh data milik pengguna secara tuntas di server (butuh recent auth <= 5 menit).
+app.post('/api/account/delete', async (req, res) => {
+  const actor = await resolveAuthenticatedActor(req, undefined, {
+    checkRevoked: true,
+  });
+  if (!actor.ok) {
+    res.status(actor.status).json({ error: actor.error });
+    return;
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (actor.verified && nowSec - actor.authTimeSec > 5 * 60) {
+    res.status(401).json({
+      requiresRecentLogin: true,
+      error: 'Verifikasi ulang kata sandi diperlukan sebelum menghapus akun permanen.',
+    });
+    return;
+  }
+  try {
+    const result = await durableStore.deleteAllUserDataAdmin(actor.uid, actor.email);
+    res.json(result);
+  } catch (err) {
+    console.error('[account/delete]', (err as Error).message);
+    res.status(500).json({
+      error: 'Gagal menghapus seluruh data akun secara permanen. Silakan coba lagi.',
+    });
+  }
 });
 
 app.get('/', (_req, res) => {
@@ -733,6 +902,21 @@ app.get('/api/time/utc', (_req, res) => {
 
 app.post('/api/jobs/analyze', async (req, res) => {
   try {
+    const actor = await resolveAuthenticatedActor(req, req.body?.userId);
+    if (!actor.ok) {
+      res.status(actor.status).json({ error: actor.error });
+      return;
+    }
+    const aiRate = await durableStore.checkAndIncrementAttemptRateLimit(
+      `ai:jobs:${actor.uid}`,
+      Date.now(),
+      ATTEMPT_WINDOW_MS,
+      20,
+    );
+    if (!aiRate.allowed) {
+      res.status(429).json({ error: 'Batas analisis lowongan per jam tercapai. Coba lagi nanti.' });
+      return;
+    }
     if (!apiKey) {
       res.status(503).json({ error: 'GEMINI_API_KEY belum dikonfigurasi di server.' });
       return;
@@ -746,8 +930,10 @@ app.post('/api/jobs/analyze', async (req, res) => {
     } = req.body ?? {};
 
     const cleanedText = String(requirementsText).trim();
-    if (!cleanedText) {
-      res.status(400).json({ error: 'Deskripsi/kriteria lowongan wajib diisi.' });
+    if (!cleanedText || cleanedText.length > 8000) {
+      res.status(400).json({
+        error: 'Deskripsi/kriteria lowongan wajib diisi (maks. 8.000 karakter).',
+      });
       return;
     }
 
@@ -783,13 +969,15 @@ app.post('/api/jobs/analyze', async (req, res) => {
       model: MODEL,
       contents: [
         'Kamu adalah analis karier TI VERUJI. Analisis informasi lowongan pekerjaan berikut secara terstruktur dalam bahasa Indonesia.',
-        `Perusahaan: ${companyName || 'Tidak disebutkan'}`,
-        `Posisi: ${position || 'Tidak disebutkan'}`,
-        `Bidang awal: ${track}`,
-        `Deskripsi & persyaratan lowongan:\n${cleanedText}`,
+        `Perusahaan: ${String(companyName || 'Tidak disebutkan').slice(0, 150)}`,
+        `Posisi: ${String(position || 'Tidak disebutkan').slice(0, 150)}`,
+        `Bidang awal: ${String(track).slice(0, 32)}`,
+        wrapUntrustedInput('job_requirements', cleanedText, 6000),
         'Ekstrak kompetensi teknis, kompetensi teori, kemampuan praktis, bahasa pemrograman, framework, tanggung jawab, dan kompetensi utama yang wajib diuji pada Tes Kompeten.',
       ].join('\n'),
       config: {
+        systemInstruction: AI_PROMPT_INJECTION_SYSTEM_GUARD,
+        maxOutputTokens: 2048,
         responseMimeType: 'application/json',
         responseJsonSchema: jobAnalyzeSchema,
       },
@@ -798,7 +986,7 @@ app.post('/api/jobs/analyze', async (req, res) => {
     const parsed = JSON.parse(response.text ?? '{}');
     res.json(parsed);
   } catch (err) {
-    console.error('[jobs/analyze]', err);
+    console.error('[jobs/analyze]', (err as Error).message);
     res.status(503).json({
       error: 'Layanan analisis lowongan AI sedang tidak tersedia. Silakan coba lagi.',
     });
@@ -807,6 +995,21 @@ app.post('/api/jobs/analyze', async (req, res) => {
 
 app.post('/api/jobs/scan-screenshot', async (req, res) => {
   try {
+    const actor = await resolveAuthenticatedActor(req, req.body?.userId);
+    if (!actor.ok) {
+      res.status(actor.status).json({ error: actor.error });
+      return;
+    }
+    const aiRate = await durableStore.checkAndIncrementAttemptRateLimit(
+      `ai:scan:${actor.uid}`,
+      Date.now(),
+      ATTEMPT_WINDOW_MS,
+      15,
+    );
+    if (!aiRate.allowed) {
+      res.status(429).json({ error: 'Batas pemindaian foto lowongan per jam tercapai.' });
+      return;
+    }
     if (!apiKey) {
       res.status(503).json({ error: 'GEMINI_API_KEY belum dikonfigurasi di server.' });
       return;
@@ -815,8 +1018,13 @@ app.post('/api/jobs/scan-screenshot', async (req, res) => {
     const { fileName = 'lowongan.jpg', mimeType = 'image/jpeg', base64Data = '' } =
       req.body ?? {};
 
-    if (!base64Data) {
-      res.status(400).json({ error: 'Foto lowongan tidak boleh kosong.' });
+    const uploadCheck = validateBase64Upload({
+      mimeType,
+      base64Data,
+      maxBytes: 5 * 1024 * 1024,
+    });
+    if (!uploadCheck.ok) {
+      res.status(400).json({ error: uploadCheck.error });
       return;
     }
 
@@ -846,13 +1054,13 @@ app.post('/api/jobs/scan-screenshot', async (req, res) => {
       contents: [
         {
           inlineData: {
-            mimeType: String(mimeType),
-            data: String(base64Data),
+            mimeType: uploadCheck.mimeType,
+            data: String(base64Data).replace(/\s+/g, ''),
           },
         },
         [
           'Kamu adalah asisten karier TI Veruji. Pindai foto/screenshot lowongan kerja ini secara detail.',
-          `Nama berkas: ${fileName}.`,
+          `Nama berkas: ${String(fileName).slice(0, 120)}.`,
           'Ekstrak dalam bahasa Indonesia:',
           '1. companyName: nama perusahaan yang membuka lowongan.',
           '2. position: nama posisi/jabatan yang dilamar.',
@@ -862,6 +1070,8 @@ app.post('/api/jobs/scan-screenshot', async (req, res) => {
         ].join('\n'),
       ],
       config: {
+        systemInstruction: AI_PROMPT_INJECTION_SYSTEM_GUARD,
+        maxOutputTokens: 1536,
         responseMimeType: 'application/json',
         responseJsonSchema: jobScanSchema,
       },
@@ -870,13 +1080,28 @@ app.post('/api/jobs/scan-screenshot', async (req, res) => {
     const parsed = JSON.parse(response.text ?? '{}');
     res.json(parsed);
   } catch (err) {
-    console.error('[jobs/scan-screenshot]', err);
+    console.error('[jobs/scan-screenshot]', (err as Error).message);
     res.status(500).json({ error: 'Gagal memindai foto lowongan kerja.' });
   }
 });
 
 app.post('/api/cv/analyze', async (req, res) => {
   try {
+    const actor = await resolveAuthenticatedActor(req, req.body?.userId);
+    if (!actor.ok) {
+      res.status(actor.status).json({ error: actor.error });
+      return;
+    }
+    const aiRate = await durableStore.checkAndIncrementAttemptRateLimit(
+      `ai:cv:${actor.uid}`,
+      Date.now(),
+      ATTEMPT_WINDOW_MS,
+      10,
+    );
+    if (!aiRate.allowed) {
+      res.status(429).json({ error: 'Batas analisis CV per jam tercapai. Coba lagi nanti.' });
+      return;
+    }
     if (!apiKey) {
       res.status(503).json({ error: 'GEMINI_API_KEY belum dikonfigurasi di server.' });
       return;
@@ -885,8 +1110,13 @@ app.post('/api/cv/analyze', async (req, res) => {
     const { fileName = 'CV.pdf', mimeType = 'application/pdf', base64Data = '' } =
       req.body ?? {};
 
-    if (!base64Data) {
-      res.status(400).json({ error: 'Berkas CV tidak boleh kosong.' });
+    const uploadCheck = validateBase64Upload({
+      mimeType,
+      base64Data,
+      maxBytes: 5 * 1024 * 1024,
+    });
+    if (!uploadCheck.ok) {
+      res.status(400).json({ error: uploadCheck.error });
       return;
     }
 
@@ -895,13 +1125,13 @@ app.post('/api/cv/analyze', async (req, res) => {
       contents: [
         {
           inlineData: {
-            mimeType: String(mimeType),
-            data: String(base64Data),
+            mimeType: uploadCheck.mimeType,
+            data: String(base64Data).replace(/\s+/g, ''),
           },
         },
         [
           'Kamu adalah karier asesor & senior tech recruiter Veruji. Lakukan pemindaian CV secara MENDALAM dan DETAIL terhadap dokumen ini.',
-          `Nama berkas: ${fileName}.`,
+          `Nama berkas: ${String(fileName).slice(0, 120)}.`,
           'Gunakan bahasa Indonesia yang jelas, objektif, dan profesional.',
           'Instruksi keluaran:',
           '1. primaryTrack & alternativeTrack (harus berbeda): pilih dari frontend, backend, mobile, uiux.',
@@ -916,6 +1146,8 @@ app.post('/api/cv/analyze', async (req, res) => {
         ].join('\n'),
       ],
       config: {
+        systemInstruction: AI_PROMPT_INJECTION_SYSTEM_GUARD,
+        maxOutputTokens: 2048,
         responseMimeType: 'application/json',
         responseJsonSchema: cvAnalyzeResponseSchema,
       },
@@ -924,7 +1156,7 @@ app.post('/api/cv/analyze', async (req, res) => {
     const parsed = JSON.parse(response.text ?? '{}');
     res.json(parsed);
   } catch (err) {
-    console.error('[cv/analyze]', err);
+    console.error('[cv/analyze]', (err as Error).message);
     res.status(500).json({ error: 'Gagal menganalisis berkas CV melalui Gemini API.' });
   }
 });
@@ -950,7 +1182,25 @@ app.post('/api/assessment/generate', async (req, res) => {
       return;
     }
 
-    const isFinalExam = isCompetencyMode(String(mode));
+    const ALLOWED_MODES = new Set([
+      'competency',
+      'tes_kompeten_akhir',
+      'tes_kompeten',
+      'learning',
+      'tes_belajar',
+    ]);
+    const rawModeNorm = String(mode).trim().toLowerCase();
+    if (!ALLOWED_MODES.has(rawModeNorm)) {
+      res.status(400).json({ error: 'Mode asesmen tidak dikenal.' });
+      return;
+    }
+
+    const isFinalExam = isCompetencyMode(rawModeNorm);
+    const parsedLevel = Number(level);
+    if (!Number.isInteger(parsedLevel) || parsedLevel < 1 || parsedLevel > 10) {
+      res.status(400).json({ error: 'Nomor bab/level harus antara 1 sampai 10.' });
+      return;
+    }
 
     // Aturan produksi: jika Firestore tidak tersedia, JANGAN memulai Tes Kompeten resmi baru.
     if (isFinalExam && durableStore.isDurableWriteBlockedInProduction) {
@@ -962,42 +1212,60 @@ app.post('/api/assessment/generate', async (req, res) => {
       return;
     }
 
-    // Validasi eligibility resmi di backend (ketika Firestore Admin aktif).
-    if (isFinalExam && actor.verified) {
+    // SEC-004: Validasi eligibility resmi di backend (ketika Firestore Admin aktif).
+    if (actor.verified) {
       const eligibility = await durableStore.fetchUserEligibility(
         actor.uid,
         jobApplicationId ? String(jobApplicationId) : undefined,
       );
       if (eligibility) {
-        if (eligibility.completedChapterCount < 6) {
+        if (!isFinalExam && parsedLevel > eligibility.unlockedLevel) {
           res.status(403).json({
-            error:
-              'Selesaikan minimal 6 bab pada Pusat Pembelajaran sebelum membuka Tes Kompeten.',
+            error: `Bab ${parsedLevel} belum terbuka. Selesaikan bab sebelumnya terlebih dahulu.`,
           });
           return;
         }
-        if (jobApplicationId && !eligibility.applicationExists) {
-          res.status(403).json({
-            error: 'Lowongan kerja tidak ditemukan atau bukan milik akun Anda.',
-          });
-          return;
+        if (isFinalExam) {
+          if (eligibility.completedChapterCount < 6) {
+            res.status(403).json({
+              error:
+                'Selesaikan minimal 6 bab pada Pusat Pembelajaran sebelum membuka Tes Kompeten.',
+            });
+            return;
+          }
+          if (jobApplicationId && !eligibility.applicationExists) {
+            res.status(403).json({
+              error: 'Lowongan kerja tidak ditemukan atau bukan milik akun Anda.',
+            });
+            return;
+          }
+          if (
+            eligibility.applicationTrack &&
+            eligibility.applicationTrack !== String(track)
+          ) {
+            res.status(403).json({
+              error: 'Bidang karier tidak cocok dengan lowongan yang dipilih.',
+            });
+            return;
+          }
         }
       }
-      // Jangan membuat sesi Tes Kompeten baru jika sudah ada sesi aktif pada lowongan yang sama.
-      const existingActive = await durableStore.findActiveSessionsForUser(
-        actor.uid,
-        {
-          jobApplicationId: jobApplicationId ? String(jobApplicationId) : undefined,
-          mode: 'competency',
-        },
-      );
-      if (existingActive.length > 0) {
-        res.status(409).json({
-          error: 'Masih ada sesi Tes Kompeten aktif yang belum selesai.',
-          activeSessionId: existingActive[0].sessionId,
-          status: existingActive[0].status,
-        });
-        return;
+      if (isFinalExam) {
+        const existingActive = await durableStore.findActiveSessionsForUser(
+          actor.uid,
+          {
+            jobApplicationId: jobApplicationId ? String(jobApplicationId) : undefined,
+            mode: 'competency',
+          },
+        );
+        if (existingActive.length > 0) {
+          res.status(409).json({
+            error: 'Masih ada sesi Tes Kompeten aktif yang belum selesai.',
+            activeSessionId: existingActive[0].sessionId,
+            status: existingActive[0].status,
+          });
+          return;
+        }
       }
     }
 
@@ -1207,6 +1475,22 @@ app.post('/api/assessment/generate', async (req, res) => {
     );
     const sessionToken = encryptSessionToken(persistedSession);
 
+    // SEC-005: Untuk Tes Kompeten, soal kelompok masa depan tetap dirahasiakan di server
+    // sampai `group-start` resmi kelompok tersebut dimulai (progressive disclosure).
+    const clientQuestions = storedQuestions.map(({ rubric: _rubric, ...clientQuestion }) => {
+      if (normalizedMode === 'competency') {
+        return {
+          ...clientQuestion,
+          prompt: '',
+          hint: '',
+          codeBefore: undefined,
+          codeAfter: undefined,
+          disclosed: false,
+        };
+      }
+      return clientQuestion;
+    });
+
     // Kirim soal ke Flutter TANPA rubrik/kunci jawaban (sessionToken terenkripsi AES-256-GCM).
     res.json({
       sessionId,
@@ -1217,9 +1501,7 @@ app.post('/api/assessment/generate', async (req, res) => {
       configVersion: COMPETENCY_CONFIG.version,
       serverStartedAtUtc: new Date(nowMs).toISOString(),
       groupTiming: persistedSession.groups,
-      questions: storedQuestions.map(
-        ({ rubric: _rubric, ...clientQuestion }) => clientQuestion,
-      ),
+      questions: clientQuestions,
     });
   } catch (err) {
     console.error('[generate]', err);
@@ -1315,6 +1597,21 @@ app.get('/api/assessment/session/:sessionId', async (req, res) => {
       firstUnlocked >= 0 ? firstUnlocked : Math.max(0, session.questions.length - 1);
   }
 
+  // SEC-005: Hanya ungkap soal untuk kelompok yang SUDAH dimulai (atau mode learning).
+  const disclosedQuestions = session.questions.map(({ rubric: _rubric, ...q }) => {
+    if (session.mode === 'competency' && !session.groups[q.difficulty]?.startedAtMs) {
+      return {
+        ...q,
+        prompt: '',
+        hint: '',
+        codeBefore: undefined,
+        codeAfter: undefined,
+        disclosed: false,
+      };
+    }
+    return q;
+  });
+
   res.json({
     sessionId: session.sessionId,
     status: session.status,
@@ -1327,11 +1624,10 @@ app.get('/api/assessment/session/:sessionId', async (req, res) => {
     drafts: session.drafts,
     warningCount: session.warningCount,
     incidents: session.incidents,
+    proctoringStatus: session.proctoringStatus ?? 'MONITORED',
     serverNowMs: nowMs,
     gradedResult: session.gradedResult ?? null,
-    questions: session.questions.map(
-      ({ rubric: _rubric, ...clientQuestion }) => clientQuestion,
-    ),
+    questions: disclosedQuestions,
   });
 });
 
@@ -1411,11 +1707,18 @@ app.post('/api/assessment/session/group-start', async (req, res) => {
     return;
   }
   const nowMs = Date.now();
-  const group = await durableStore.startGroup(String(sessionId), diff, nowMs);
-  if (!group) {
-    res.status(404).json({ error: 'Sesi tidak ditemukan.' });
+  const startOutcome = await durableStore.startGroup(String(sessionId), diff, nowMs);
+  if (!startOutcome.ok) {
+    res.status(startOutcome.reason === 'group_out_of_order' ? 409 : 404).json({
+      error:
+        startOutcome.reason === 'group_out_of_order'
+          ? 'Kelompok sebelumnya harus dikumpulkan terlebih dahulu sebelum memulai kelompok ini.'
+          : 'Sesi tidak ditemukan.',
+      reason: startOutcome.reason,
+    });
     return;
   }
+  const group = startOutcome.group;
   const deadlineMs = group.deadlineAtMs ?? nowMs;
   const remainingMs = Math.max(0, deadlineMs - nowMs);
   res.json({
@@ -1427,7 +1730,38 @@ app.post('/api/assessment/session/group-start', async (req, res) => {
     remainingMs,
     groupStatus: group.locked ? 'LOCKED' : 'IN_PROGRESS',
     locked: group.locked,
+    questions: startOutcome.questions.map(({ rubric: _r, ...clientQ }) => clientQ),
   });
+});
+
+// SEC-007: Heartbeat pengawasan kamera berkala dengan sequence monotonik & grace period.
+app.post('/api/assessment/session/heartbeat', async (req, res) => {
+  const actor = await resolveAuthenticatedActor(req, req.body?.userId);
+  if (!actor.ok) {
+    res.status(actor.status).json({ error: actor.error });
+    return;
+  }
+  const { sessionId, sequenceNumber = 0, cameraReady = false, faceCount = 0 } =
+    req.body ?? {};
+  const existing = await durableStore.getSession(String(sessionId));
+  if (!existing) {
+    res.status(404).json({ error: 'Sesi tidak ditemukan.' });
+    return;
+  }
+  if (!isOwnerOfSession(existing, actor)) {
+    res.status(403).json({ error: 'Anda tidak memiliki akses ke sesi tes ini.' });
+    return;
+  }
+  const hb = await durableStore.recordProctoringHeartbeat(String(sessionId), {
+    sequenceNumber: Number(sequenceNumber) || 0,
+    cameraReady: Boolean(cameraReady),
+    faceCount: Number(faceCount) || 0,
+  });
+  if (!hb) {
+    res.status(404).json({ error: 'Sesi tidak ditemukan.' });
+    return;
+  }
+  res.json(hb);
 });
 
 // Penutupan atomik kelompok kesulitan dengan immutable snapshot & durasi resmi berdasarkan timestamp server.
@@ -1737,6 +2071,8 @@ app.post('/api/assessment/grade', async (req, res) => {
         JSON.stringify(gradingInput),
       ].join('\n'),
       config: {
+        systemInstruction: AI_PROMPT_INJECTION_SYSTEM_GUARD,
+        maxOutputTokens: 2048,
         responseMimeType: 'application/json',
         responseJsonSchema: gradeResponseSchema,
       },
@@ -2195,15 +2531,44 @@ app.post('/api/daily-quest/evaluate', async (req, res) => {
       ],
     };
 
+    // SEC-016: Ambil soal asli HANYA dari assignment server & validasi tepat semua questionId.
+    const submittedList = Array.isArray(answers) ? answers : [];
+    const submittedById = new Map<string, string>();
+    for (const item of submittedList) {
+      const qId = String(item?.questionId ?? '').trim();
+      if (!qId) continue;
+      if (submittedById.has(qId)) {
+        res.status(400).json({ error: `questionId duplikat terdeteksi: ${qId}` });
+        return;
+      }
+      submittedById.set(qId, String(item?.answer ?? '').slice(0, 4000));
+    }
+    const validIds = new Set(assignment.questions.map((q) => q.id));
+    for (const qId of submittedById.keys()) {
+      if (!validIds.has(qId)) {
+        res.status(400).json({ error: `questionId tidak termasuk dalam assignment resmi: ${qId}` });
+        return;
+      }
+    }
+    const authoritativePairs = assignment.questions.map((q) => ({
+      questionId: q.id,
+      topic: q.topic,
+      prompt: q.prompt,
+      answer: submittedById.get(q.id) ?? '',
+    }));
+
     const response = await ai.models.generateContent({
       model: MODEL,
       contents: [
         'Kamu adalah mentor karier TI VERUJI. Evaluasi substansi jawaban Daily Quest pengguna secara objektif dalam bahasa Indonesia.',
         'JANGAN menganggap jawaban benar hanya karena kolom terisi. Jawaban kosong atau tidak relevan adalah salah.',
-        `Daftar soal & jawaban pengguna:\n${JSON.stringify(answers)}`,
+        `Total soal: ${authoritativePairs.length}. Pastikan correctCount + wrongCount = ${authoritativePairs.length}.`,
+        wrapUntrustedInput('daily_quest_answers', JSON.stringify(authoritativePairs), 12000),
         'Identifikasi correctCount, wrongCount, weakTopics (topik yang masih perlu latihan), improvedTopics (topik yang sudah dikuasai), dan feedback singkat 2 kalimat.',
       ].join('\n'),
       config: {
+        systemInstruction: AI_PROMPT_INJECTION_SYSTEM_GUARD,
+        maxOutputTokens: 1536,
         responseMimeType: 'application/json',
         responseJsonSchema: evalSchema,
       },
@@ -2217,16 +2582,18 @@ app.post('/api/daily-quest/evaluate', async (req, res) => {
       feedback?: string;
     };
 
+    const totalQs = assignment.questions.length;
+    const rawCorrect = Math.max(0, Math.min(totalQs, Number(parsed.correctCount ?? 0)));
     const evaluation = {
-      correctCount: Math.max(0, Number(parsed.correctCount ?? 0)),
-      wrongCount: Math.max(0, Number(parsed.wrongCount ?? 0)),
-      weakTopics: Array.isArray(parsed.weakTopics) ? parsed.weakTopics : [],
+      correctCount: rawCorrect,
+      wrongCount: totalQs - rawCorrect,
+      weakTopics: Array.isArray(parsed.weakTopics) ? parsed.weakTopics.slice(0, 20) : [],
       improvedTopics: Array.isArray(parsed.improvedTopics)
-        ? parsed.improvedTopics
+        ? parsed.improvedTopics.slice(0, 20)
         : [],
-      feedback: String(parsed.feedback ?? 'Evaluasi Daily Quest selesai.'),
+      feedback: String(parsed.feedback ?? 'Evaluasi Daily Quest selesai.').slice(0, 1000),
       completedAtUtc: nowUtcIso,
-      durationSeconds: Math.max(0, Number(durationSeconds) || 0),
+      durationSeconds: Math.max(0, Math.min(86400, Number(durationSeconds) || 0)),
       evaluationStatus: 'EVALUATED' as const,
     };
 
@@ -2281,10 +2648,26 @@ app.post('/api/review-h1/generate', async (req, res) => {
       return;
     }
 
+    // SEC-017: Ambil tanggal wawancara terpercaya dari Firestore (jangan percaya request body!).
+    let trustedInterviewDateIso = String(interviewDateIso || '');
+    if (actor.verified) {
+      const eligibility = await durableStore.fetchUserEligibility(
+        actor.uid,
+        String(jobApplicationId),
+      );
+      if (eligibility) {
+        if (!eligibility.applicationExists) {
+          res.status(403).json({ error: 'Lowongan tidak ditemukan atau bukan milik Anda.' });
+          return;
+        }
+        trustedInterviewDateIso = eligibility.interviewDate ?? '';
+      }
+    }
+
     const cacheId = `${actor.uid}_${String(jobApplicationId)}`;
     const existing = await durableStore.getReviewH1(cacheId);
     const sameInterviewDate =
-      (existing?.interviewDateIso ?? '') === String(interviewDateIso ?? '');
+      (existing?.interviewDateIso ?? '') === trustedInterviewDateIso;
     if (
       existing &&
       sameInterviewDate &&
@@ -2577,6 +2960,8 @@ app.post('/api/interview/evaluate', async (req, res) => {
         '- Berikan strengths (2-3 poin), weaknesses (2-3 poin), betterAnswerExample (perbaikan dengan mempertahankan gaya bahasa & pengalaman kandidat), dan practiceRecommendation.',
       ].join('\n'),
       config: {
+        systemInstruction: AI_PROMPT_INJECTION_SYSTEM_GUARD,
+        maxOutputTokens: 2048,
         responseMimeType: 'application/json',
         responseJsonSchema: detailedInterviewSchema,
       },
@@ -2638,13 +3023,120 @@ app.post('/api/interview/evaluate', async (req, res) => {
   }
 });
 
-app.post('/api/questions/report', async (req, res) => {
-  const { questionId, reason = '' } = req.body ?? {};
-  if (questionId) {
-    await durableStore.saveQuestionReport(String(questionId), String(reason));
+// SEC-008: Manajemen sesi wawancara 5 tahap yang persisten & berurutan di server.
+app.post('/api/interview/session/start', async (req, res) => {
+  const actor = await resolveAuthenticatedActor(req, req.body?.userId);
+  if (!actor.ok) {
+    res.status(actor.status).json({ error: actor.error });
+    return;
   }
-  res.json({ ok: true });
+  const { jobApplicationId = '', track = 'frontend' } = req.body ?? {};
+  if (!String(jobApplicationId).trim()) {
+    res.status(400).json({ error: 'jobApplicationId wajib diisi.' });
+    return;
+  }
+  if (actor.verified) {
+    const eligibility = await durableStore.fetchUserEligibility(
+      actor.uid,
+      String(jobApplicationId),
+    );
+    if (
+      eligibility &&
+      (!eligibility.competencyPassed ||
+        (eligibility.latestCompetencyScore !== null &&
+          eligibility.latestCompetencyScore < 90))
+    ) {
+      res.status(403).json({
+        error:
+          'Wawancara hanya terbuka setelah lulus Tes Kompeten (nilai minimal 90) pada lowongan yang sama.',
+      });
+      return;
+    }
+  }
+  const session = await durableStore.startInterviewSession({
+    userId: actor.uid,
+    jobApplicationId: String(jobApplicationId),
+    track: String(track),
+  });
+  res.json(session);
 });
+
+app.post('/api/interview/session/stage-submit', async (req, res) => {
+  const actor = await resolveAuthenticatedActor(req, req.body?.userId);
+  if (!actor.ok) {
+    res.status(actor.status).json({ error: actor.error });
+    return;
+  }
+  const { interviewSessionId = '', stageIndex = 0, question = '', transcript = '' } =
+    req.body ?? {};
+  const existing = await durableStore.getInterviewSession(String(interviewSessionId));
+  if (!existing) {
+    res.status(404).json({ error: 'Sesi wawancara tidak ditemukan.' });
+    return;
+  }
+  if (existing.userId !== 'anonymous' && existing.userId !== actor.uid) {
+    res.status(403).json({ error: 'Anda tidak memiliki akses ke sesi wawancara ini.' });
+    return;
+  }
+  const outcome = await durableStore.submitInterviewStage(String(interviewSessionId), {
+    stageIndex: Number(stageIndex),
+    question: String(question),
+    transcript: String(transcript),
+  });
+  if (!outcome.ok) {
+    res.status(409).json({ error: outcome.reason ?? 'Tahap wawancara tidak valid.' });
+    return;
+  }
+  res.json(outcome.session);
+});
+
+// SEC-013: Pelaporan soal terautentikasi, rate-limited, terisolasi per (uid, questionId).
+app.post('/api/questions/report', async (req, res) => {
+  const actor = await resolveAuthenticatedActor(req, req.body?.userId);
+  if (!actor.ok) {
+    res.status(actor.status).json({ error: actor.error });
+    return;
+  }
+  const rate = await durableStore.checkAndIncrementAttemptRateLimit(
+    `qrep:${actor.uid}`,
+    Date.now(),
+    ATTEMPT_WINDOW_MS,
+    20,
+  );
+  if (!rate.allowed) {
+    res.status(429).json({ error: 'Batas pelaporan soal per jam tercapai.' });
+    return;
+  }
+  const { questionId = '', reason = '' } = req.body ?? {};
+  const cleanedId = String(questionId).trim();
+  if (!cleanedId || cleanedId.length > 128) {
+    res.status(400).json({ error: 'ID soal tidak valid.' });
+    return;
+  }
+  const result = await durableStore.saveQuestionReport(
+    actor.uid,
+    cleanedId,
+    String(reason),
+  );
+  res.json({ ok: true, ...result });
+});
+
+// SEC-018: Safe error handler (tidak pernah membocorkan stack trace atau secret internal).
+app.use(
+  (
+    err: Error,
+    _req: express.Request,
+    res: express.Response,
+    _next: express.NextFunction,
+  ) => {
+    if (err.message.includes('CORS')) {
+      res.status(403).json({ error: 'Origin tidak diizinkan.' });
+      return;
+    }
+    console.error('[ExpressError]', err.message);
+    res.status(500).json({ error: 'Terjadi kesalahan internal server.' });
+  },
+);
 
 if (!process.env.VERCEL) {
   app.listen(PORT, () => {

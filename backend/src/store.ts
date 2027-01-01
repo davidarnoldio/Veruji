@@ -80,7 +80,33 @@ export interface PersistedAssessmentSession {
   drafts: Record<string, AnswerDraftRecord>;
   warningCount: number;
   incidents: ProctoringIncidentRecord[];
+  lastHeartbeatAtMs?: number;
+  lastHeartbeatSeq?: number;
+  proctoringStatus?: 'MONITORED' | 'DEGRADED' | 'UNVERIFIABLE';
   gradedResult?: Record<string, unknown>;
+}
+
+export interface InterviewStageRecord {
+  stageIndex: number;
+  stageId: string;
+  question: string;
+  transcript: string;
+  startedAtMs: number;
+  submittedAtMs: number;
+  officialElapsedSec: number;
+}
+
+export interface PersistedInterviewSession {
+  interviewSessionId: string;
+  userId: string;
+  jobApplicationId: string;
+  track: string;
+  startedAtMs: number;
+  expiresAtMs: number;
+  currentStage: number;
+  stages: InterviewStageRecord[];
+  status: 'IN_PROGRESS' | 'COMPLETED' | 'PENDING_EVALUATION' | 'EVALUATED';
+  evaluation?: Record<string, unknown>;
 }
 
 export interface DailyQuestEvaluationRecord {
@@ -139,6 +165,7 @@ export interface ReviewH1CacheRecord {
 export interface DurableOtpChallenge {
   challengeId: string;
   channel: 'google_email';
+  purpose: 'register' | 'forgot_password';
   target: string;
   codeHash: string;
   salt: string;
@@ -148,11 +175,21 @@ export interface DurableOtpChallenge {
   createdAtMs: number;
 }
 
+export interface OtpVerificationProofRecord {
+  proofId: string;
+  email: string;
+  purpose: 'register' | 'forgot_password';
+  expiresAtMs: number;
+  consumed: boolean;
+}
+
 export interface UserEligibilitySnapshot {
   completedChapterCount: number;
+  unlockedLevel: number;
   selectedTrack?: string | null;
   applicationExists: boolean;
   applicationTrack?: string | null;
+  interviewDate?: string | null;
   competencyPassed: boolean;
   latestCompetencyScore: number | null;
   interviewCompleted: boolean;
@@ -259,11 +296,17 @@ export function getAdminFirestore(): Firestore | null {
 
 /**
  * Memverifikasi Firebase ID Token dari header `Authorization: Bearer <token>`
- * menggunakan dynamic import `firebase-admin/auth` agar tidak memicu ERR_REQUIRE_ESM di Vercel.
+ * menggunakan dynamic import `firebase-admin/auth` dengan dukungan `checkRevoked`.
  */
 export async function verifyFirebaseBearerToken(
   authHeader: string | undefined,
-): Promise<{ uid: string; email?: string } | null> {
+  options?: { checkRevoked?: boolean },
+): Promise<{
+  uid: string;
+  email?: string;
+  emailVerified: boolean;
+  authTimeSec: number;
+} | null> {
   if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
   const token = authHeader.slice(7).trim();
   if (!token) return null;
@@ -271,8 +314,15 @@ export async function verifyFirebaseBearerToken(
   if (!db) return null;
   try {
     const authMod = await import('firebase-admin/auth');
-    const decoded = await authMod.getAuth().verifyIdToken(token);
-    return { uid: decoded.uid, email: decoded.email };
+    const decoded = await authMod
+      .getAuth()
+      .verifyIdToken(token, Boolean(options?.checkRevoked));
+    return {
+      uid: decoded.uid,
+      email: decoded.email,
+      emailVerified: decoded.email_verified === true,
+      authTimeSec: Number(decoded.auth_time ?? 0),
+    };
   } catch {
     return null;
   }
@@ -292,6 +342,21 @@ export class VerujiDurableStore {
     { questionId: string; reason: string; reportedAtMs: number }
   >();
   private readonly memOtpChallenges = new Map<string, DurableOtpChallenge>();
+  private readonly memOtpProofs = new Map<string, OtpVerificationProofRecord>();
+  private readonly memInterviewSessions = new Map<string, PersistedInterviewSession>();
+  private readonly memFaceRegistry = new Map<
+    string,
+    {
+      uid: string;
+      signature: {
+        eyeDistToFaceWidth: number;
+        noseToEyesRatio: number;
+        mouthWidthToEyeDist: number;
+        faceAspectRatio: number;
+        mouthToNoseRatio: number;
+      };
+    }
+  >();
   private readonly memOtpRateLimits = new Map<
     string,
     { lastSentAt: number; count: number }
@@ -476,6 +541,9 @@ export class VerujiDurableStore {
         if (grp?.locked) {
           return { saved: false, reason: 'group_locked' };
         }
+        if (session.mode === 'competency' && !grp?.startedAtMs) {
+          return { saved: false, reason: 'group_not_started' };
+        }
         if (grp?.deadlineAtMs && nowMs > grp.deadlineAtMs) {
           return { saved: false, reason: 'deadline_passed' };
         }
@@ -522,6 +590,9 @@ export class VerujiDurableStore {
     const grp = session.groups[q.difficulty];
     if (grp?.locked) {
       return { saved: false, persisted: false, reason: 'group_locked' };
+    }
+    if (session.mode === 'competency' && !grp?.startedAtMs) {
+      return { saved: false, persisted: false, reason: 'group_not_started' };
     }
     if (grp?.deadlineAtMs && nowMs > grp.deadlineAtMs) {
       return { saved: false, persisted: false, reason: 'deadline_passed' };
@@ -687,22 +758,39 @@ export class VerujiDurableStore {
 
   /**
    * Memulai kelompok kesulitan secara idempoten dengan timestamp resmi server.
+   * SEC-005: Menegakkan urutan ketat EASY -> MEDIUM -> HARD (menolak start di luar urutan).
    */
   async startGroup(
     sessionId: string,
     diff: Difficulty,
     nowMs: number = Date.now(),
-  ): Promise<GroupTimingState | null> {
+  ): Promise<
+    | { ok: true; group: GroupTimingState; questions: StoredQuestion[] }
+    | { ok: false; reason: 'not_found' | 'group_out_of_order' }
+  > {
     const durationMs = COMPETENCY_CONFIG.groups[diff].durationSeconds * 1000;
+    const isOrderValid = (session: PersistedAssessmentSession): boolean => {
+      if (session.mode !== 'competency') return true;
+      if (diff === 'medium' && !session.groups.easy?.locked) return false;
+      if (diff === 'hard' && (!session.groups.easy?.locked || !session.groups.medium?.locked)) {
+        return false;
+      }
+      return true;
+    };
+
     const db = await this.getDb();
     if (db) {
       const ref = db.collection('assessmentSessions').doc(sessionId);
       return db.runTransaction(async (tx) => {
         const snap = await tx.get(ref);
-        if (!snap.exists) return null;
+        if (!snap.exists) return { ok: false as const, reason: 'not_found' as const };
         const session = snap.data() as PersistedAssessmentSession;
+        if (!isOrderValid(session)) {
+          return { ok: false as const, reason: 'group_out_of_order' as const };
+        }
+        const groupQuestions = session.questions.filter((q) => q.difficulty === diff);
         if (session.status === 'DISQUALIFIED' || session.status === 'GRADED') {
-          return session.groups[diff];
+          return { ok: true as const, group: session.groups[diff], questions: groupQuestions };
         }
         const current = session.groups[diff];
         if (!current.startedAtMs) {
@@ -719,16 +807,20 @@ export class VerujiDurableStore {
             status: 'IN_PROGRESS',
             startedAtMs: session.startedAtMs ?? nowMs,
           });
-          return updated;
+          return { ok: true as const, group: updated, questions: groupQuestions };
         }
-        return current;
+        return { ok: true as const, group: current, questions: groupQuestions };
       });
     }
 
     const session = this.memSessions.get(sessionId);
-    if (!session) return null;
+    if (!session) return { ok: false, reason: 'not_found' };
+    if (!isOrderValid(session)) {
+      return { ok: false, reason: 'group_out_of_order' };
+    }
+    const groupQuestions = session.questions.filter((q) => q.difficulty === diff);
     if (session.status === 'DISQUALIFIED' || session.status === 'GRADED') {
-      return session.groups[diff];
+      return { ok: true, group: session.groups[diff], questions: groupQuestions };
     }
     const current = session.groups[diff];
     if (!current.startedAtMs) {
@@ -740,7 +832,7 @@ export class VerujiDurableStore {
       session.status = 'IN_PROGRESS';
       session.startedAtMs = session.startedAtMs ?? nowMs;
     }
-    return current;
+    return { ok: true, group: current, questions: groupQuestions };
   }
 
   /**
@@ -878,6 +970,9 @@ export class VerujiDurableStore {
         const session = snap.data() as PersistedAssessmentSession;
         const current = session.groups[diff];
         if (current.locked) return current;
+        if (session.mode === 'competency' && !current.startedAtMs) {
+          return null;
+        }
 
         const { updatedGroup, draftUpdates, nextIndex } = buildLockedGroup(session);
         const updates: Record<string, unknown> = {
@@ -895,6 +990,9 @@ export class VerujiDurableStore {
     const session = this.memSessions.get(sessionId);
     if (!session) return null;
     const current = session.groups[diff];
+    if (session.mode === 'competency' && !current.startedAtMs && !current.locked) {
+      return null;
+    }
     if (!current.locked) {
       const { updatedGroup, draftUpdates, nextIndex } = buildLockedGroup(session);
       session.groups[diff] = updatedGroup;
@@ -1131,19 +1229,110 @@ export class VerujiDurableStore {
     return { persisted: true };
   }
 
-  async saveQuestionReport(questionId: string, reason: string): Promise<void> {
+  /**
+   * SEC-007: Heartbeat pengawasan kamera berkala dengan sequence monotonik & grace period.
+   */
+  async recordProctoringHeartbeat(
+    sessionId: string,
+    params: {
+      sequenceNumber: number;
+      cameraReady: boolean;
+      faceCount: number;
+      nowMs?: number;
+    },
+  ): Promise<{
+    accepted: boolean;
+    proctoringStatus: 'MONITORED' | 'DEGRADED' | 'UNVERIFIABLE';
+    serverNowMs: number;
+  } | null> {
+    const nowMs = params.nowMs ?? Date.now();
+    const GRACE_MS = 65_000;
+    const nextStatus = (
+      lastAt: number | undefined,
+      cameraReady: boolean,
+    ): 'MONITORED' | 'DEGRADED' | 'UNVERIFIABLE' => {
+      if (!cameraReady) return 'UNVERIFIABLE';
+      if (lastAt && nowMs - lastAt > GRACE_MS) return 'DEGRADED';
+      return 'MONITORED';
+    };
+
+    const db = await this.getDb();
+    if (db) {
+      const ref = db.collection('assessmentSessions').doc(sessionId);
+      return db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists) return null;
+        const session = snap.data() as PersistedAssessmentSession;
+        const prevSeq = session.lastHeartbeatSeq ?? 0;
+        if (params.sequenceNumber <= prevSeq) {
+          return {
+            accepted: false,
+            proctoringStatus: session.proctoringStatus ?? 'MONITORED',
+            serverNowMs: nowMs,
+          };
+        }
+        const status = nextStatus(session.lastHeartbeatAtMs, params.cameraReady);
+        tx.update(ref, {
+          lastHeartbeatAtMs: nowMs,
+          lastHeartbeatSeq: params.sequenceNumber,
+          proctoringStatus: status,
+        });
+        return { accepted: true, proctoringStatus: status, serverNowMs: nowMs };
+      });
+    }
+
+    const session = this.memSessions.get(sessionId);
+    if (!session) return null;
+    const prevSeq = session.lastHeartbeatSeq ?? 0;
+    if (params.sequenceNumber <= prevSeq) {
+      return {
+        accepted: false,
+        proctoringStatus: session.proctoringStatus ?? 'MONITORED',
+        serverNowMs: nowMs,
+      };
+    }
+    const status = nextStatus(session.lastHeartbeatAtMs, params.cameraReady);
+    session.lastHeartbeatAtMs = nowMs;
+    session.lastHeartbeatSeq = params.sequenceNumber;
+    session.proctoringStatus = status;
+    return { accepted: true, proctoringStatus: status, serverNowMs: nowMs };
+  }
+
+  /**
+   * SEC-013: Pelaporan soal terisolasi per (uid, questionId) sehingga satu user
+   * tidak bisa menimpa laporan user lain, dengan proteksi duplikat.
+   */
+  async saveQuestionReport(
+    uid: string,
+    questionId: string,
+    reason: string,
+  ): Promise<{ saved: boolean; duplicate: boolean }> {
+    const docId = safeDocId(`qrep:${uid}:${questionId}`);
     const record = stripUndefinedForFirestore({
+      uid,
       questionId,
-      reason,
+      reason: reason.slice(0, 500),
       reportedAtMs: Date.now(),
     });
-    this.memReports.set(questionId, record);
     const db = await this.getDb();
-    if (!db) return;
-    await db
-      .collection('questionReports')
-      .doc(questionId)
-      .set(record, { merge: true });
+    if (db) {
+      const ref = db.collection('questionReports').doc(docId);
+      return db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (snap.exists) return { saved: true, duplicate: true };
+        tx.set(ref, record);
+        return { saved: true, duplicate: false };
+      });
+    }
+    if (this.memReports.has(docId)) {
+      return { saved: true, duplicate: true };
+    }
+    this.memReports.set(docId, {
+      questionId,
+      reason: record.reason,
+      reportedAtMs: record.reportedAtMs,
+    });
+    return { saved: true, duplicate: false };
   }
 
   // =========================================================================
@@ -1206,6 +1395,38 @@ export class VerujiDurableStore {
     return { allowed: true };
   }
 
+  /**
+   * SEC-001: Membatalkan challenge OTP lama yang belum terpakai untuk pasangan (target, purpose)
+   * ketika kode OTP baru diterbitkan.
+   */
+  async invalidatePriorOtpChallenges(
+    target: string,
+    purpose: 'register' | 'forgot_password',
+  ): Promise<void> {
+    const normTarget = target.trim().toLowerCase();
+    for (const [k, rec] of this.memOtpChallenges.entries()) {
+      if (rec.target === normTarget && rec.purpose === purpose && !rec.consumed) {
+        rec.consumed = true;
+        this.memOtpChallenges.set(k, rec);
+      }
+    }
+    const db = await this.getDb();
+    if (!db) return;
+    const snap = await db
+      .collection('otpChallenges')
+      .where('target', '==', normTarget)
+      .where('purpose', '==', purpose)
+      .where('consumed', '==', false)
+      .limit(20)
+      .get();
+    if (snap.empty) return;
+    const batch = db.batch();
+    for (const doc of snap.docs) {
+      batch.update(doc.ref, { consumed: true });
+    }
+    await batch.commit();
+  }
+
   async saveOtpChallenge(challenge: DurableOtpChallenge): Promise<void> {
     const docId = safeDocId(`otp:${challenge.challengeId}`);
     const clean = stripUndefinedForFirestore(challenge);
@@ -1215,18 +1436,29 @@ export class VerujiDurableStore {
     await db.collection('otpChallenges').doc(docId).set(clean);
   }
 
+  /**
+   * SEC-001: Verifikasi & konsumsi atomik OTP challenge opaque (server-only):
+   * - Wajib cocok target email & purpose (menolak cross-purpose replay)
+   * - Menggunakan keyed HMAC + timingSafeEqual
+   * - Tidak pernah memulihkan hash/salt dari token klien
+   */
   async verifyAndConsumeOtpChallenge(
     challengeId: string,
     candidateCode: string,
-    hashFn: (code: string, salt: string) => string,
-    fallbackDecoded?: Omit<
-      DurableOtpChallenge,
-      'challengeId' | 'remainingAttempts' | 'consumed' | 'createdAtMs'
-    > | null,
-    maxAttempts: number = 5,
+    hmacFn: (code: string, salt: string) => string,
+    expected?: { target?: string; purpose?: 'register' | 'forgot_password' },
   ): Promise<{
-    status: 'verified' | 'invalid' | 'expired' | 'locked' | 'not_found' | 'already_used';
+    status:
+      | 'verified'
+      | 'invalid'
+      | 'expired'
+      | 'locked'
+      | 'not_found'
+      | 'already_used'
+      | 'mismatch';
     remainingAttempts: number;
+    target?: string;
+    purpose?: 'register' | 'forgot_password';
   }> {
     const docId = safeDocId(`otp:${challengeId}`);
     const nowMs = Date.now();
@@ -1237,28 +1469,31 @@ export class VerujiDurableStore {
       return crypto.timingSafeEqual(bufA, bufB);
     };
 
+    const matchesExpected = (record: DurableOtpChallenge): boolean => {
+      if (
+        expected?.target &&
+        record.target !== expected.target.trim().toLowerCase()
+      ) {
+        return false;
+      }
+      if (expected?.purpose && record.purpose !== expected.purpose) {
+        return false;
+      }
+      return true;
+    };
+
     const db = await this.getDb();
     if (db) {
       const ref = db.collection('otpChallenges').doc(docId);
       return db.runTransaction(async (tx) => {
         const snap = await tx.get(ref);
-        let record: DurableOtpChallenge | null = snap.exists
-          ? (snap.data() as DurableOtpChallenge)
-          : null;
-        if (!record && fallbackDecoded) {
-          record = {
-            challengeId,
-            channel: fallbackDecoded.channel,
-            target: fallbackDecoded.target,
-            codeHash: fallbackDecoded.codeHash,
-            salt: fallbackDecoded.salt,
-            expiresAt: fallbackDecoded.expiresAt,
-            remainingAttempts: maxAttempts,
-            consumed: false,
-            createdAtMs: nowMs,
-          };
+        if (!snap.exists) {
+          return { status: 'not_found' as const, remainingAttempts: 0 };
         }
-        if (!record) return { status: 'not_found' as const, remainingAttempts: 0 };
+        const record = snap.data() as DurableOtpChallenge;
+        if (!matchesExpected(record)) {
+          return { status: 'mismatch' as const, remainingAttempts: 0 };
+        }
         if (record.consumed) {
           return { status: 'already_used' as const, remainingAttempts: 0 };
         }
@@ -1269,12 +1504,14 @@ export class VerujiDurableStore {
         if (record.remainingAttempts <= 0) {
           return { status: 'locked' as const, remainingAttempts: 0 };
         }
-        const candHash = hashFn(candidateCode.trim(), record.salt);
+        const candHash = hmacFn(candidateCode.trim(), record.salt);
         if (constantTimeEqual(candHash, record.codeHash)) {
           tx.set(ref, { ...record, consumed: true }, { merge: true });
           return {
             status: 'verified' as const,
             remainingAttempts: record.remainingAttempts,
+            target: record.target,
+            purpose: record.purpose,
           };
         }
         const nextRem = record.remainingAttempts - 1;
@@ -1290,22 +1527,11 @@ export class VerujiDurableStore {
       });
     }
 
-    let record = this.memOtpChallenges.get(docId) ?? null;
-    if (!record && fallbackDecoded) {
-      record = {
-        challengeId,
-        channel: fallbackDecoded.channel,
-        target: fallbackDecoded.target,
-        codeHash: fallbackDecoded.codeHash,
-        salt: fallbackDecoded.salt,
-        expiresAt: fallbackDecoded.expiresAt,
-        remainingAttempts: maxAttempts,
-        consumed: false,
-        createdAtMs: nowMs,
-      };
-      this.memOtpChallenges.set(docId, record);
-    }
+    const record = this.memOtpChallenges.get(docId) ?? null;
     if (!record) return { status: 'not_found', remainingAttempts: 0 };
+    if (!matchesExpected(record)) {
+      return { status: 'mismatch', remainingAttempts: 0 };
+    }
     if (record.consumed) return { status: 'already_used', remainingAttempts: 0 };
     if (nowMs > record.expiresAt) {
       record.consumed = true;
@@ -1314,10 +1540,15 @@ export class VerujiDurableStore {
     if (record.remainingAttempts <= 0) {
       return { status: 'locked', remainingAttempts: 0 };
     }
-    const candHash = hashFn(candidateCode.trim(), record.salt);
+    const candHash = hmacFn(candidateCode.trim(), record.salt);
     if (constantTimeEqual(candHash, record.codeHash)) {
       record.consumed = true;
-      return { status: 'verified', remainingAttempts: record.remainingAttempts };
+      return {
+        status: 'verified',
+        remainingAttempts: record.remainingAttempts,
+        target: record.target,
+        purpose: record.purpose,
+      };
     }
     record.remainingAttempts -= 1;
     if (record.remainingAttempts <= 0) {
@@ -1325,6 +1556,68 @@ export class VerujiDurableStore {
       return { status: 'locked', remainingAttempts: 0 };
     }
     return { status: 'invalid', remainingAttempts: record.remainingAttempts };
+  }
+
+  async saveVerificationProof(proof: OtpVerificationProofRecord): Promise<void> {
+    const docId = safeDocId(`otp_proof:${proof.proofId}`);
+    const clean = stripUndefinedForFirestore(proof);
+    this.memOtpProofs.set(docId, clean);
+    const db = await this.getDb();
+    if (!db) return;
+    await db.collection('otpVerificationProofs').doc(docId).set(clean);
+  }
+
+  async consumeVerificationProof(
+    proofId: string,
+    expectedEmail: string,
+    expectedPurpose: 'register' | 'forgot_password',
+  ): Promise<boolean> {
+    const docId = safeDocId(`otp_proof:${proofId}`);
+    const normEmail = expectedEmail.trim().toLowerCase();
+    const nowMs = Date.now();
+    const db = await this.getDb();
+    if (db) {
+      const ref = db.collection('otpVerificationProofs').doc(docId);
+      return db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists) return false;
+        const p = snap.data() as OtpVerificationProofRecord;
+        if (
+          p.consumed ||
+          nowMs > p.expiresAtMs ||
+          p.email !== normEmail ||
+          p.purpose !== expectedPurpose
+        ) {
+          return false;
+        }
+        tx.update(ref, { consumed: true });
+        return true;
+      });
+    }
+    const p = this.memOtpProofs.get(docId);
+    if (
+      !p ||
+      p.consumed ||
+      nowMs > p.expiresAtMs ||
+      p.email !== normEmail ||
+      p.purpose !== expectedPurpose
+    ) {
+      return false;
+    }
+    p.consumed = true;
+    return true;
+  }
+
+  async markEmailVerifiedAdmin(uid: string): Promise<boolean> {
+    const db = await this.getDb();
+    if (!db) return false;
+    try {
+      const authMod = await import('firebase-admin/auth');
+      await authMod.getAuth().updateUser(uid, { emailVerified: true });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async checkAndIncrementAttemptRateLimit(
@@ -1475,6 +1768,276 @@ export class VerujiDurableStore {
   }
 
   /**
+   * SEC-006: Pendaftaran biometrik wajah terotorisasi di server (Admin SDK)
+   * dengan coarse-grid bucket indexing agar skala pengecekan duplikat melampaui 300 akun
+   * dan transaksi atomik mencegah race condition pendaftaran bersamaan.
+   */
+  async enrollFaceBiometric(
+    uid: string,
+    candidate: {
+      eyeDistToFaceWidth: number;
+      noseToEyesRatio: number;
+      mouthWidthToEyeDist: number;
+      faceAspectRatio: number;
+      mouthToNoseRatio: number;
+    },
+    threshold: number = 0.12,
+  ): Promise<{ enrolled: boolean; duplicate: boolean; persisted: boolean }> {
+    const computeBucket = (sig: typeof candidate): string => {
+      const b1 = Math.floor(sig.eyeDistToFaceWidth / 0.15);
+      const b2 = Math.floor(sig.noseToEyesRatio / 0.15);
+      const b3 = Math.floor(sig.faceAspectRatio / 0.2);
+      return `b_${b1}_${b2}_${b3}`;
+    };
+    const distance = (a: typeof candidate, b: typeof candidate): number => {
+      const d1 = a.eyeDistToFaceWidth - b.eyeDistToFaceWidth;
+      const d2 = a.noseToEyesRatio - b.noseToEyesRatio;
+      const d3 = a.mouthWidthToEyeDist - b.mouthWidthToEyeDist;
+      const d4 = a.faceAspectRatio - b.faceAspectRatio;
+      const d5 = a.mouthToNoseRatio - b.mouthToNoseRatio;
+      return Math.sqrt(d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4 + d5 * d5);
+    };
+
+    const bucketKey = computeBucket(candidate);
+    const nowIso = new Date().toISOString();
+    const db = await this.getDb();
+    if (db) {
+      const bucketSnap = await db
+        .collection('face_registry')
+        .where('bucketKey', '==', bucketKey)
+        .limit(500)
+        .get();
+      for (const doc of bucketSnap.docs) {
+        if (doc.id === uid) continue;
+        const sig = doc.data()?.signature as typeof candidate | undefined;
+        if (sig && distance(candidate, sig) <= threshold) {
+          return { enrolled: false, duplicate: true, persisted: false };
+        }
+      }
+      // Fallback untuk data lama tanpa bucketKey
+      const legacyCheck = await this.checkFaceDuplicateServerSide(
+        uid,
+        candidate,
+        threshold,
+      );
+      if (legacyCheck.duplicate) {
+        return { enrolled: false, duplicate: true, persisted: false };
+      }
+
+      const faceRef = db.collection('face_registry').doc(uid);
+      const userRef = db.collection('users').doc(uid);
+      await db.runTransaction(async (tx) => {
+        tx.set(
+          faceRef,
+          stripUndefinedForFirestore({
+            uid,
+            bucketKey,
+            signature: candidate,
+            updatedAt: nowIso,
+          }),
+          { merge: true },
+        );
+        tx.set(
+          userRef,
+          stripUndefinedForFirestore({
+            faceRegistered: true,
+            updatedAt: nowIso,
+          }),
+          { merge: true },
+        );
+      });
+      return { enrolled: true, duplicate: false, persisted: true };
+    }
+
+    for (const [otherUid, entry] of this.memFaceRegistry.entries()) {
+      if (otherUid !== uid && distance(candidate, entry.signature) <= threshold) {
+        return { enrolled: false, duplicate: true, persisted: false };
+      }
+    }
+    this.memFaceRegistry.set(uid, { uid, signature: candidate });
+    return { enrolled: true, duplicate: false, persisted: false };
+  }
+
+  // =========================================================================
+  // SEC-008: Server-Managed 5-Stage Interview Session
+  // =========================================================================
+
+  async startInterviewSession(params: {
+    userId: string;
+    jobApplicationId: string;
+    track: string;
+    nowMs?: number;
+  }): Promise<PersistedInterviewSession> {
+    const nowMs = params.nowMs ?? Date.now();
+    const session: PersistedInterviewSession = {
+      interviewSessionId: crypto.randomUUID(),
+      userId: params.userId,
+      jobApplicationId: params.jobApplicationId,
+      track: params.track,
+      startedAtMs: nowMs,
+      expiresAtMs: nowMs + 20 * 60 * 1000, // Maksimal 20 menit
+      currentStage: 0,
+      stages: [],
+      status: 'IN_PROGRESS',
+    };
+    const clean = stripUndefinedForFirestore(session);
+    this.memInterviewSessions.set(clean.interviewSessionId, clean);
+    const db = await this.getDb();
+    if (db) {
+      await db
+        .collection('interviewSessions')
+        .doc(clean.interviewSessionId)
+        .set(clean);
+    }
+    return clean;
+  }
+
+  async getInterviewSession(
+    interviewSessionId: string,
+  ): Promise<PersistedInterviewSession | null> {
+    const db = await this.getDb();
+    if (db) {
+      const snap = await db
+        .collection('interviewSessions')
+        .doc(interviewSessionId)
+        .get();
+      if (snap.exists) {
+        const data = snap.data() as PersistedInterviewSession;
+        this.memInterviewSessions.set(interviewSessionId, data);
+        return data;
+      }
+      return null;
+    }
+    return this.memInterviewSessions.get(interviewSessionId) ?? null;
+  }
+
+  async submitInterviewStage(
+    interviewSessionId: string,
+    params: {
+      stageIndex: number;
+      question: string;
+      transcript: string;
+      nowMs?: number;
+    },
+  ): Promise<{ ok: boolean; reason?: string; session?: PersistedInterviewSession }> {
+    const nowMs = params.nowMs ?? Date.now();
+    const STAGE_MAX_SEC = [120, 180, 300, 300, 300];
+    const applyStage = (session: PersistedInterviewSession) => {
+      if (params.stageIndex !== session.currentStage) {
+        return { ok: false, reason: 'stage_out_of_order' };
+      }
+      if (params.stageIndex < 0 || params.stageIndex >= 5) {
+        return { ok: false, reason: 'invalid_stage' };
+      }
+      if (nowMs > session.expiresAtMs) {
+        return { ok: false, reason: 'interview_expired' };
+      }
+      const prevEnd =
+        session.stages.length > 0
+          ? session.stages[session.stages.length - 1].submittedAtMs
+          : session.startedAtMs;
+      const officialElapsedSec = Math.max(
+        0,
+        Math.min(
+          STAGE_MAX_SEC[params.stageIndex],
+          Math.round((nowMs - prevEnd) / 1000),
+        ),
+      );
+      session.stages.push({
+        stageIndex: params.stageIndex,
+        stageId: `${session.interviewSessionId}_s${params.stageIndex + 1}`,
+        question: params.question.slice(0, 1000),
+        transcript: params.transcript.slice(0, 4000),
+        startedAtMs: prevEnd,
+        submittedAtMs: nowMs,
+        officialElapsedSec,
+      });
+      session.currentStage += 1;
+      if (session.currentStage >= 5) {
+        session.status = 'COMPLETED';
+      }
+      return { ok: true, session };
+    };
+
+    const db = await this.getDb();
+    if (db) {
+      const ref = db.collection('interviewSessions').doc(interviewSessionId);
+      return db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists) return { ok: false, reason: 'not_found' };
+        const session = snap.data() as PersistedInterviewSession;
+        const res = applyStage(session);
+        if (!res.ok) return res;
+        tx.set(ref, stripUndefinedForFirestore(session), { merge: true });
+        return res;
+      });
+    }
+
+    const session = this.memInterviewSessions.get(interviewSessionId);
+    if (!session) return { ok: false, reason: 'not_found' };
+    return applyStage(session);
+  }
+
+  /**
+   * SEC-014: Penghapusan akun dan seluruh data milik pengguna secara tuntas & idempoten di backend.
+   */
+  async deleteAllUserDataAdmin(
+    uid: string,
+    email?: string,
+  ): Promise<{ deleted: boolean; deletedCollections: string[] }> {
+    const deletedCollections: string[] = [];
+    const db = await this.getDb();
+    if (!db) {
+      return { deleted: false, deletedCollections };
+    }
+    const deleteQueryDocs = async (col: string, field: string, val: string) => {
+      const snap = await db.collection(col).where(field, '==', val).limit(200).get();
+      if (!snap.empty) {
+        const batch = db.batch();
+        for (const doc of snap.docs) batch.delete(doc.ref);
+        await batch.commit();
+        deletedCollections.push(col);
+      }
+    };
+    const deleteSubcol = async (sub: string) => {
+      const snap = await db.collection('users').doc(uid).collection(sub).limit(200).get();
+      if (!snap.empty) {
+        const batch = db.batch();
+        for (const doc of snap.docs) batch.delete(doc.ref);
+        await batch.commit();
+        deletedCollections.push(`users/${sub}`);
+      }
+    };
+
+    await deleteSubcol('applications');
+    await deleteSubcol('attempts');
+    await deleteSubcol('interviews');
+    await db.collection('users').doc(uid).delete();
+    deletedCollections.push('users');
+    await db.collection('face_registry').doc(uid).delete();
+    deletedCollections.push('face_registry');
+    if (email && email.includes('@')) {
+      const emailKey = Buffer.from(email.trim().toLowerCase(), 'utf8').toString('base64url');
+      await db.collection('email_registry').doc(emailKey).delete();
+      deletedCollections.push('email_registry');
+    }
+    await deleteQueryDocs('assessmentSessions', 'userId', uid);
+    await deleteQueryDocs('dailyQuestAssignments', 'userId', uid);
+    await deleteQueryDocs('reviewH1Cache', 'userId', uid);
+    await deleteQueryDocs('interviewSessions', 'userId', uid);
+
+    const authMod = await import('firebase-admin/auth');
+    try {
+      await authMod.getAuth().deleteUser(uid);
+      deletedCollections.push('firebase_auth');
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (code !== 'auth/user-not-found') throw err;
+    }
+    return { deleted: true, deletedCollections };
+  }
+
+  /**
    * Membaca snapshot kelayakan resmi pengguna dari Firestore untuk validasi eligibility backend.
    */
   async fetchUserEligibility(
@@ -1489,6 +2052,10 @@ export class VerujiDurableStore {
     const completedChapterCount = Object.values(bestScores).filter(
       (s) => typeof s === 'number' && s >= 85,
     ).length;
+    const unlockedLevel = Math.max(
+      1,
+      Math.min(10, Number(userData.unlockedLevel ?? completedChapterCount + 1)),
+    );
 
     let appData: Record<string, unknown> | null = null;
     if (jobApplicationId) {
@@ -1505,9 +2072,11 @@ export class VerujiDurableStore {
 
     return {
       completedChapterCount,
+      unlockedLevel,
       selectedTrack: (userData.selectedTrack as string) ?? null,
       applicationExists: appData !== null,
       applicationTrack: (appData?.track as string) ?? null,
+      interviewDate: (appData?.interviewDate as string) ?? null,
       competencyPassed: appData?.competencyPassed === true,
       latestCompetencyScore:
         typeof appData?.latestCompetencyScore === 'number'

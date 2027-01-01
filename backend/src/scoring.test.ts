@@ -156,6 +156,9 @@ test('VerujiDurableStore: session persistence, revision-safe draft, and incident
   assert.ok(loaded);
   assert.equal(loaded.questions.length, 8);
 
+  // Start easy group before saving drafts (SEC-005: group must be started first)
+  await store.startGroup('sess_test_1', 'easy');
+
   // Revision 2 disimpan, lalu revision 1 (lebih lama) TIDAK boleh menimpa!
   await store.saveDraft('sess_test_1', {
     questionId: 'sess_q1',
@@ -260,23 +263,37 @@ test('E2E Skenario 1, 2, 4: Server-authoritative group-start (idempotent), concu
   // 1. Start Easy group idempotently: repeated startGroup MUST NOT move deadline!
   const easyStart1 = await store.startGroup('e2e_sess_1', 'easy', t0);
   const easyStart2 = await store.startGroup('e2e_sess_1', 'easy', t0 + 60_000);
-  assert.equal(easyStart1?.deadlineAtMs, t0 + 600_000);
-  assert.equal(easyStart2?.deadlineAtMs, easyStart1?.deadlineAtMs);
+  assert.equal(easyStart1.ok, true);
+  assert.equal(easyStart2.ok, true);
+  if (easyStart1.ok && easyStart2.ok) {
+    assert.equal(easyStart1.group.deadlineAtMs, t0 + 600_000);
+    assert.equal(easyStart2.group.deadlineAtMs, easyStart1.group.deadlineAtMs);
+  }
 
   // 2. Concurrent drafts on Q1 & Q2 -> zero lost updates!
   await Promise.all([
-    store.saveDraft('e2e_sess_1', {
-      questionId: 'sess_q1',
-      answer: 'Jawaban Q1',
-      revision: 1,
-      updatedAtMs: t0 + 10_000,
-    }),
-    store.saveDraft('e2e_sess_1', {
-      questionId: 'sess_q2',
-      answer: 'Jawaban Q2',
-      revision: 1,
-      updatedAtMs: t0 + 10_000,
-    }),
+    store.saveDraft(
+      'e2e_sess_1',
+      {
+        questionId: 'sess_q1',
+        answer: 'Jawaban Q1',
+        revision: 1,
+        updatedAtMs: t0 + 10_000,
+      },
+      0,
+      t0 + 10_000,
+    ),
+    store.saveDraft(
+      'e2e_sess_1',
+      {
+        questionId: 'sess_q2',
+        answer: 'Jawaban Q2',
+        revision: 1,
+        updatedAtMs: t0 + 10_000,
+      },
+      1,
+      t0 + 10_000,
+    ),
   ]);
 
   // 3. Submit Easy at 7 minutes (420,000 ms < 510,000 ms -> bonus eligible)
@@ -342,6 +359,9 @@ test('Autosave revision conflict & idempotent retry + atomic grading claim', asy
     warningCount: 0,
     incidents: [],
   });
+
+  // Start easy group before drafts (SEC-005)
+  await store.startGroup('sess_conflict', 'easy', now);
 
   // Save rev 2
   const first = await store.saveDraft(
@@ -625,6 +645,7 @@ test('Durable OTP single-use verification, lockout, rate limit, & user seen ques
   await store.saveOtpChallenge({
     challengeId: 'ch_1',
     channel: 'google_email',
+    purpose: 'register',
     target: 'a@b.com',
     codeHash: hashFn('123456', 's1'),
     salt: 's1',
