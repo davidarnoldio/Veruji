@@ -42,10 +42,13 @@ dependencies:
   skeletonizer: ^3.0.0
   firebase_core: ^3.13.0
   firebase_auth: ^5.5.2
+  firebase_app_check: ^0.3.2+5
   cloud_firestore: ^5.6.6
   google_sign_in: ^7.2.0
   speech_to_text: ^7.0.0
   flutter_displaymode: ^0.7.0
+  cryptography: ^2.7.0
+  flutter_secure_storage: ^11.2.0
 
 dev_dependencies:
   flutter_test:
