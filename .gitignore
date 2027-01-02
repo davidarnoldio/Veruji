@@ -48,6 +48,8 @@ app.*.map.json
 .widget_preview/
 
 # Backend secrets & dependencies
+node_modules/
+.turbo/
 backend/.env
 backend/node_modules/
 backend/dist/
