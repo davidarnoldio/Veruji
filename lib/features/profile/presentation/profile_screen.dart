@@ -195,17 +195,31 @@ class ProfileScreen extends StatelessWidget {
                     'VERUJI',
                     style: AppTypography.brandWordmark(fontSize: 15),
                   ),
-                  const Spacer(),
-                  TextButton(
-                    onPressed: () => _confirmLogout(context),
-                    style: TextButton.styleFrom(
-                      foregroundColor: AppColors.textPrimary,
-                    ),
-                    child: const Text('Keluar Akun'),
-                  ),
                 ],
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 14),
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton(
+                  onPressed: () => _confirmLogout(context),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: AppColors.surface,
+                    foregroundColor: AppColors.textPrimary,
+                    side: const BorderSide(color: AppColors.border),
+                  ).copyWith(
+                    backgroundBuilder: (context, states, child) => DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: AppColors.surface,
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(color: AppColors.border),
+                      ),
+                      child: child,
+                    ),
+                  ),
+                  child: const Text('Keluar Akun'),
+                ),
+              ),
+              const SizedBox(height: 10),
               SizedBox(
                 width: double.infinity,
                 child: FilledButton(

@@ -2964,9 +2964,11 @@ export class VerujiDurableStore {
     await deleteAllQueryDocs('userQuestionHistory', 'userId', uid);
     await deleteAllQueryDocs('biometricEnrollmentSessions', 'uid', uid);
 
+    const appMod = await import('firebase-admin/app');
     const authMod = await import('firebase-admin/auth');
+    const adminApp = appMod.getApps()[0];
     try {
-      await authMod.getAuth().deleteUser(uid);
+      await (adminApp ? authMod.getAuth(adminApp) : authMod.getAuth()).deleteUser(uid);
       deletedCollections.push('firebase_auth');
     } catch (err) {
       const code = (err as { code?: string })?.code;

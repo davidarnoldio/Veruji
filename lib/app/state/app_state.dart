@@ -44,6 +44,12 @@ class AppState extends ChangeNotifier {
 
     _authSubscription = _firebase.authStateChanges.listen((user) {
       if (user != null) {
+        // Jangan otomatis masuk ke Beranda jika pengguna masih berada di alur
+        // registrasi / verifikasi OTP / registrasi wajah!
+        if (_onboardingInProgress) {
+          _userEmail = user.email ?? _userEmail;
+          return;
+        }
         final needsHydrate = !_isAuthenticated ||
             _lastHydratedUid != user.uid;
         _isAuthenticated = true;
@@ -64,6 +70,7 @@ class AppState extends ChangeNotifier {
   final VerujiFirebaseService _firebase;
   StreamSubscription<dynamic>? _authSubscription;
   bool _isHydrating = false;
+  bool _onboardingInProgress = false;
   String? _lastHydratedUid;
 
   bool _isAuthenticated = false;
@@ -111,6 +118,7 @@ class AppState extends ChangeNotifier {
   DateTime? _lastServerUtcFetchedAt;
 
   bool get isAuthenticated => _isAuthenticated;
+  bool get isHydrating => _isHydrating;
   bool get isFirebaseSignedIn =>
       _firebase.isReady && _firebase.currentUser != null;
   String? get currentUserId => _firebase.currentUid;
@@ -542,18 +550,24 @@ class AppState extends ChangeNotifier {
 
   /// Menyimpan profil & menautkan kata sandi akun ke Firebase Auth pada tahap
   /// Lengkapi Profil (Langkah 3 Registrasi).
+  /// Menandai `_onboardingInProgress = true` agar akun belum otomatis masuk Beranda
+  /// sebelum OTP & registrasi wajah selesai.
   Future<String?> completeProfileAndSetPassword({
     required String name,
     required String email,
     required String password,
   }) async {
     if (!_firebase.isReady) return null;
+    _onboardingInProgress = true;
     final err = await _firebase.setupAccountPassword(
       name: name,
       email: email,
       password: password,
     );
-    if (err != null) return err;
+    if (err != null) {
+      _onboardingInProgress = false;
+      return err;
+    }
     // SEC-002: Konsumsi bukti verifikasi OTP sekali pakai di server (fail-closed)
     // lalu force-refresh Firebase ID Token agar klaim `email_verified` segera aktif.
     final proof = _pendingEmailVerificationProof;
@@ -886,6 +900,7 @@ class AppState extends ChangeNotifier {
   }
 
   void signIn({required String email, String? name}) {
+    _onboardingInProgress = false;
     _isAuthenticated = true;
     _userEmail = email.trim();
     if (name != null && name.trim().isNotEmpty) {
@@ -1612,6 +1627,11 @@ class AppState extends ChangeNotifier {
       }
     }
     await _faceStorage.clear(uid: uid);
+    // Pastikan sesi lokal Firebase Auth benar-benar dihapus setelah akun dihapus di server
+    // sehingga user tidak tetap login atau membawa token/cache akun lama.
+    await _firebase.signOut();
+    _onboardingInProgress = false;
+    _lastHydratedUid = null;
     _clearLocalState(signOutUser: true);
     return null;
   }

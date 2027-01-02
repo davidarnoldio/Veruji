@@ -7,6 +7,7 @@ import 'package:langkah_karier/core/widgets/brand_curtain_reveal.dart';
 import 'package:langkah_karier/core/widgets/editorial_stagger.dart';
 import 'package:langkah_karier/core/widgets/fade_through_tab_switcher.dart';
 import 'package:langkah_karier/core/widgets/veruji_floating_nav.dart';
+import 'package:langkah_karier/features/auth/presentation/face_registration_screen.dart';
 import 'package:langkah_karier/features/auth/presentation/welcome_screen.dart';
 import 'package:langkah_karier/features/home/presentation/home_screen.dart';
 import 'package:langkah_karier/features/job_tracker/presentation/job_tracker_screen.dart';
@@ -125,6 +126,21 @@ class _LangkahKarierAppState extends State<LangkahKarierApp> {
               }
             },
           );
+        } else if (!_appState.faceRegistered) {
+          // Gerbang keamanan wajib: pengguna yang belum menyelesaikan registrasi/verifikasi wajah
+          // tidak boleh mengakses Beranda, upload CV, pilih bidang, progres, maupun Daily Quest.
+          homeWidget = _appState.isHydrating
+              ? const Scaffold(
+                  body: Center(
+                    child: CircularProgressIndicator(),
+                  ),
+                )
+              : FaceRegistrationScreen(
+                  key: const ValueKey('veruji_face_gate'),
+                  appState: _appState,
+                  pendingEmail: _appState.userEmail,
+                  pendingName: _appState.userName,
+                );
         } else {
           homeWidget = _MainShell(
             key: const ValueKey('veruji_main_shell'),
