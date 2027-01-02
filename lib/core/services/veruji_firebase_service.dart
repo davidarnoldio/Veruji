@@ -44,8 +44,10 @@ class VerujiFirebaseService {
 
   bool _initialized = false;
   bool _googleSignInInitialized = false;
+  String? _lastInitError;
 
   bool get isReady => _initialized;
+  String? get lastInitError => _lastInitError;
 
   FirebaseAuth? get _auth => _initialized ? FirebaseAuth.instance : null;
   FirebaseFirestore? get _db =>
@@ -88,50 +90,73 @@ class VerujiFirebaseService {
         );
       }
       _initialized = true;
+      _lastInitError = null;
+    } on FirebaseException catch (e) {
+      if (e.code == 'duplicate-app' || Firebase.apps.isNotEmpty) {
+        _initialized = true;
+        _lastInitError = null;
+      } else {
+        _initialized = false;
+        _lastInitError = e.code;
+        debugPrint('[VerujiFirebase] initialize failed: ${e.code}');
+        return;
+      }
+    } catch (e) {
+      if (Firebase.apps.isNotEmpty) {
+        _initialized = true;
+        _lastInitError = null;
+      } else {
+        _initialized = false;
+        _lastInitError = e.runtimeType.toString();
+        debugPrint('[VerujiFirebase] initialize error: ${e.runtimeType}');
+        return;
+      }
+    }
 
-      // SEC-012 / App Check: Aktivasi provider resmi secara aman (non-fatal jika belum di-enroll di Console).
-      try {
-        const recaptchaSiteKey = String.fromEnvironment(
-          'VERUJI_RECAPTCHA_SITE_KEY',
-          defaultValue: '',
-        );
-        if (kIsWeb) {
-          if (recaptchaSiteKey.isNotEmpty) {
-            await FirebaseAppCheck.instance.activate(
-              webProvider: ReCaptchaEnterpriseProvider(recaptchaSiteKey),
-            );
-          }
-        } else {
+    // SEC-012 / App Check: Aktivasi provider resmi secara aman (non-fatal jika belum di-enroll di Console).
+    try {
+      const recaptchaSiteKey = String.fromEnvironment(
+        'VERUJI_RECAPTCHA_SITE_KEY',
+        defaultValue: '',
+      );
+      if (kIsWeb) {
+        if (recaptchaSiteKey.isNotEmpty) {
           await FirebaseAppCheck.instance.activate(
-            androidProvider: kReleaseMode
-                ? AndroidProvider.playIntegrity
-                : AndroidProvider.debug,
-            appleProvider: kReleaseMode
-                ? AppleProvider.appAttestWithDeviceCheckFallback
-                : AppleProvider.debug,
+            webProvider: ReCaptchaEnterpriseProvider(recaptchaSiteKey),
           );
         }
-      } catch (_) {}
+      } else {
+        await FirebaseAppCheck.instance.activate(
+          androidProvider: kReleaseMode
+              ? AndroidProvider.playIntegrity
+              : AndroidProvider.debug,
+          appleProvider: kReleaseMode
+              ? AppleProvider.appAttestWithDeviceCheckFallback
+              : AppleProvider.debug,
+        );
+      }
+    } catch (_) {}
 
-      if (kIsWeb) {
-        // Pastikan sesi persisten Web (IndexedDB / localStorage) aktif.
-        // Dibungkus try/catch terpisah agar kegagalan pada browser terbatas tidak
-        // mematikan status `_initialized`.
+    if (kIsWeb) {
+      // Pastikan sesi persisten Web (IndexedDB / localStorage) aktif.
+      // Di iOS Safari Private Mode, IndexedDB bisa gagal — fallback ke SESSION/NONE
+      // agar autentikasi tetap bisa berjalan.
+      try {
+        await FirebaseAuth.instance.setPersistence(Persistence.LOCAL);
+      } catch (_) {
         try {
-          await FirebaseAuth.instance.setPersistence(Persistence.LOCAL);
+          await FirebaseAuth.instance.setPersistence(Persistence.SESSION);
         } catch (_) {}
       }
-
-      // Tunggu emisi authStateChanges pertama (termasuk pemulihan IndexedDB Web / Keychain iOS).
-      try {
-        await FirebaseAuth.instance
-            .authStateChanges()
-            .first
-            .timeout(const Duration(seconds: 3));
-      } catch (_) {}
-    } catch (_) {
-      _initialized = false;
     }
+
+    // Tunggu emisi authStateChanges pertama (termasuk pemulihan IndexedDB Web / Keychain iOS).
+    try {
+      await FirebaseAuth.instance
+          .authStateChanges()
+          .first
+          .timeout(const Duration(seconds: 3));
+    } catch (_) {}
   }
 
   /// Autentikasi Google:
@@ -312,11 +337,16 @@ class VerujiFirebaseService {
     required String email,
     required String password,
   }) async {
+    if (!_initialized) {
+      await initialize();
+    }
     final auth = _auth;
     if (auth == null) {
-      return const FirebaseSignInResult(
+      return FirebaseSignInResult(
         status: FirebaseSignInStatus.error,
-        message: 'Layanan autentikasi belum siap. Periksa koneksi internet Anda.',
+        message: _lastInitError != null
+            ? 'Layanan autentikasi belum siap ($_lastInitError). Muat ulang halaman atau nonaktifkan pemblokir konten.'
+            : 'Layanan autentikasi belum siap. Periksa koneksi internet Anda.',
       );
     }
     final normalized = email.trim().toLowerCase();

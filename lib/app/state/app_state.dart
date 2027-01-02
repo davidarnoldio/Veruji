@@ -472,9 +472,15 @@ class AppState extends ChangeNotifier {
     required String password,
   }) async {
     if (!_firebase.isReady) {
-      return const FirebaseSignInResult(
+      await _firebase.initialize();
+    }
+    if (!_firebase.isReady) {
+      final errCode = _firebase.lastInitError;
+      return FirebaseSignInResult(
         status: FirebaseSignInStatus.error,
-        message: 'Layanan autentikasi belum siap. Periksa koneksi internet Anda.',
+        message: errCode != null
+            ? 'Layanan autentikasi belum siap ($errCode). Muat ulang halaman atau matikan pemblokir konten Safari.'
+            : 'Layanan autentikasi belum siap. Periksa koneksi internet Anda.',
       );
     }
     final result = await _firebase.signInWithEmailDetailed(
