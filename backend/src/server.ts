@@ -39,6 +39,8 @@ import {
 } from './store.js';
 
 const app = express();
+// M-01: Percayai 1 hop proxy Vercel agar req.ip merefleksikan IP klien asli untuk rate limiting.
+app.set('trust proxy', 1);
 app.use(securityHeadersMiddleware);
 app.use(
   cors({
@@ -1143,6 +1145,21 @@ app.post('/api/jobs/scan-screenshot', async (req, res) => {
       res.status(actor.status).json({ error: actor.error });
       return;
     }
+    const { fileName = 'lowongan.jpg', mimeType = 'image/jpeg', base64Data = '' } =
+      req.body ?? {};
+
+    // M-03: Validasi payload/magic-bytes SEBELUM rate limit & pemeriksaan apiKey
+    // agar input tidak valid selalu ditolak 400 tanpa menghabiskan kuota pengguna.
+    const uploadCheck = validateBase64Upload({
+      mimeType,
+      base64Data,
+      maxBytes: 5 * 1024 * 1024,
+    });
+    if (!uploadCheck.ok) {
+      res.status(400).json({ error: uploadCheck.error });
+      return;
+    }
+
     const aiRate = await durableStore.checkAndIncrementAttemptRateLimit(
       `ai:scan:${actor.uid}`,
       Date.now(),
@@ -1155,19 +1172,6 @@ app.post('/api/jobs/scan-screenshot', async (req, res) => {
     }
     if (!apiKey) {
       res.status(503).json({ error: 'GEMINI_API_KEY belum dikonfigurasi di server.' });
-      return;
-    }
-
-    const { fileName = 'lowongan.jpg', mimeType = 'image/jpeg', base64Data = '' } =
-      req.body ?? {};
-
-    const uploadCheck = validateBase64Upload({
-      mimeType,
-      base64Data,
-      maxBytes: 5 * 1024 * 1024,
-    });
-    if (!uploadCheck.ok) {
-      res.status(400).json({ error: uploadCheck.error });
       return;
     }
 
@@ -1235,6 +1239,21 @@ app.post('/api/cv/analyze', async (req, res) => {
       res.status(actor.status).json({ error: actor.error });
       return;
     }
+    const { fileName = 'CV.pdf', mimeType = 'application/pdf', base64Data = '' } =
+      req.body ?? {};
+
+    // M-03: Validasi payload/magic-bytes SEBELUM rate limit & pemeriksaan apiKey
+    // agar input tidak valid selalu ditolak 400 tanpa menghabiskan kuota pengguna.
+    const uploadCheck = validateBase64Upload({
+      mimeType,
+      base64Data,
+      maxBytes: 5 * 1024 * 1024,
+    });
+    if (!uploadCheck.ok) {
+      res.status(400).json({ error: uploadCheck.error });
+      return;
+    }
+
     const aiRate = await durableStore.checkAndIncrementAttemptRateLimit(
       `ai:cv:${actor.uid}`,
       Date.now(),
@@ -1247,19 +1266,6 @@ app.post('/api/cv/analyze', async (req, res) => {
     }
     if (!apiKey) {
       res.status(503).json({ error: 'GEMINI_API_KEY belum dikonfigurasi di server.' });
-      return;
-    }
-
-    const { fileName = 'CV.pdf', mimeType = 'application/pdf', base64Data = '' } =
-      req.body ?? {};
-
-    const uploadCheck = validateBase64Upload({
-      mimeType,
-      base64Data,
-      maxBytes: 5 * 1024 * 1024,
-    });
-    if (!uploadCheck.ok) {
-      res.status(400).json({ error: uploadCheck.error });
       return;
     }
 
@@ -1682,7 +1688,7 @@ app.post('/api/assessment/generate', async (req, res) => {
       questions: clientQuestions,
     });
   } catch (err) {
-    console.error('[generate]', err);
+    console.error('[generate]', (err as Error).message);
     res.status(500).json({ error: 'Gagal membuat soal adaptif dari Gemini API.' });
   }
 });
@@ -2253,6 +2259,31 @@ app.post('/api/assessment/grade', async (req, res) => {
       return;
     }
 
+    // M-02: Durable per-user rate limit (hanya dihitung saat memanggil AI untuk penilaian baru).
+    const gradeRate = await durableStore.checkAndIncrementAttemptRateLimit(
+      `ai:grade:${actor.uid}`,
+      Date.now(),
+      ATTEMPT_WINDOW_MS,
+      30,
+    );
+    if (!gradeRate.allowed) {
+      let savedPermanently = false;
+      if (activeSessionId && activeClaimId) {
+        const pendingSave = await durableStore.completeGrading(
+          activeSessionId,
+          activeClaimId,
+          'PENDING_GRADING',
+        );
+        savedPermanently = pendingSave.persisted;
+      }
+      res.status(429).json({
+        pendingGrading: true,
+        savedPermanently,
+        error: 'Batas penilaian AI per jam tercapai. Jawaban Anda tetap aman — coba lagi nanti.',
+      });
+      return;
+    }
+
     const gradingInput = session.questions.map((q) => {
       const userAns = answerMap.get(q.id);
       return {
@@ -2514,7 +2545,7 @@ app.post('/api/assessment/grade', async (req, res) => {
     });
     res.json({ ...learningPayload, savedPermanently: commit.persisted });
   } catch (err) {
-    console.error('[grade]', err);
+    console.error('[grade]', (err as Error).message);
     let savedPermanently = false;
     if (activeSessionId && activeClaimId) {
       const pendingSave = await durableStore.completeGrading(
@@ -2626,6 +2657,20 @@ app.post('/api/daily-quest/generate', async (req, res) => {
       return;
     }
 
+    // M-02: Durable per-user rate limit (hanya dihitung untuk generasi baru, bukan cache).
+    const dqGenRate = await durableStore.checkAndIncrementAttemptRateLimit(
+      `ai:dq_gen:${actor.uid}`,
+      Date.now(),
+      ATTEMPT_WINDOW_MS,
+      15,
+    );
+    if (!dqGenRate.allowed) {
+      res.status(429).json({
+        error: 'Batas pembuatan Daily Quest per jam tercapai. Coba lagi nanti.',
+      });
+      return;
+    }
+
     const clampedCount = Math.max(4, Math.min(8, Number(questionCount) || 4));
     const dqSchema = {
       type: 'object',
@@ -2711,7 +2756,7 @@ app.post('/api/daily-quest/generate', async (req, res) => {
       serverUtcIso: now.toISOString(),
     });
   } catch (err) {
-    console.error('[daily-quest/generate]', err);
+    console.error('[daily-quest/generate]', (err as Error).message);
     res.status(503).json({ error: 'Gagal menyusun Daily Quest personal.' });
   }
 });
@@ -2781,10 +2826,28 @@ app.post('/api/daily-quest/evaluate', async (req, res) => {
     dqClaimId = claim.claimId ?? '';
 
     if (!apiKey) {
+      await durableStore.releaseDailyQuestEvaluationClaim(dqAssignmentId, dqClaimId);
       res.status(503).json({
         evaluationStatus: 'PENDING_EVALUATION',
         completedAtUtc: nowUtcIso,
         error: 'Layanan evaluasi AI sedang tidak tersedia.',
+      });
+      return;
+    }
+
+    // M-02: Durable per-user rate limit (hanya dihitung untuk evaluasi baru, bukan idempotent retry).
+    const dqEvalRate = await durableStore.checkAndIncrementAttemptRateLimit(
+      `ai:dq_eval:${actor.uid}`,
+      Date.now(),
+      ATTEMPT_WINDOW_MS,
+      20,
+    );
+    if (!dqEvalRate.allowed) {
+      await durableStore.releaseDailyQuestEvaluationClaim(dqAssignmentId, dqClaimId);
+      res.status(429).json({
+        evaluationStatus: 'PENDING_EVALUATION',
+        completedAtUtc: nowUtcIso,
+        error: 'Batas evaluasi Daily Quest per jam tercapai. Jawaban Anda tetap aman — coba lagi nanti.',
       });
       return;
     }
@@ -2966,6 +3029,20 @@ app.post('/api/review-h1/generate', async (req, res) => {
 
     if (!apiKey) {
       res.status(503).json({ error: 'Layanan AI Review H-1 belum tersedia.' });
+      return;
+    }
+
+    // M-02: Durable per-user rate limit (hanya dihitung saat cache miss / memanggil Gemini).
+    const h1Rate = await durableStore.checkAndIncrementAttemptRateLimit(
+      `ai:review_h1:${actor.uid}`,
+      Date.now(),
+      ATTEMPT_WINDOW_MS,
+      10,
+    );
+    if (!h1Rate.allowed) {
+      res.status(429).json({
+        error: 'Batas pembuatan Review H-1 per jam tercapai. Coba lagi nanti.',
+      });
       return;
     }
 
