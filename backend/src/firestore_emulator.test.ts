@@ -65,6 +65,12 @@ test('Firestore Emulator Release Gate: Security Rules (positive & negative autho
   });
   assert.equal(createStatus, 200);
 
+  const unverifiedJwt = makeEmulatorJwt('alice_uid', 'alice@example.com', false);
+  assert.equal(await restFirestore('GET', 'users/alice_uid', { jwt: unverifiedJwt }), 200);
+  assert.equal(await restFirestore('GET', 'users/alice_uid/attempts/att_1', { jwt: unverifiedJwt }), 403);
+  assert.equal(await restFirestore('PATCH', 'users/alice_uid?updateMask.fieldPaths=userName', {
+    jwt: unverifiedJwt, body: { fields: { userName: { stringValue: 'Changed' } } },
+  }), 403);
   // 3. Non-owner (Bob) reading Alice's profile -> DENIED (403)
   assert.equal(await restFirestore('GET', 'users/alice_uid', { jwt: bobJwt }), 403);
 
@@ -207,8 +213,12 @@ test('Firestore Emulator Release Gate: P0-02 Legacy Track Migration & P1-02 Atom
   );
   const okSwitch = await store.selectCareerTrack('legacy_track_user', 'backend', false);
   assert.equal(okSwitch.ok, true);
-  // Client passing lockTrack=false MUST NOT unlock already-locked track!
-  assert.equal(okSwitch.isTrackLocked, true);
+  // A newly selected track after completing the prior track starts unlocked.
+  assert.equal(okSwitch.isTrackLocked, false);
+  const locked = await store.selectCareerTrack('legacy_track_user', 'backend', true);
+  assert.equal(locked.isTrackLocked, true);
+  const bypass = await store.selectCareerTrack('legacy_track_user', 'mobile', false);
+  assert.equal(bypass.ok, false);
 
   const afterSnap = await db.collection('users').doc('legacy_track_user').get();
   const afterData = afterSnap.data() ?? {};
@@ -223,4 +233,34 @@ test('Firestore Emulator Release Gate: P0-02 Legacy Track Migration & P1-02 Atom
   ]);
   const slotWinners = [slot1, slot2].filter((s) => s.reserved);
   assert.equal(slotWinners.length, 1);
+});
+
+test('official assessment outcome persists attempt and progress atomically, with safe concurrent retries', { skip: !EMULATOR_HOST }, async () => {
+  const store = new VerujiDurableStore();
+  await store.ensureReady();
+  const db = getFirestore();
+  const uid = 'assessment_atomic_user';
+  const user = db.collection('users').doc(uid);
+  const app = user.collection('applications').doc('app1');
+  const now = Date.now();
+  const session = {
+    sessionId: 'atomic-session', userId: uid, track: 'frontend', level: 10,
+    mode: 'competency' as const, jobApplicationId: 'app1', configVersion: 'test',
+    questions: [], status: 'GRADED' as const, createdAtMs: now, expiresAtMs: now + 60000,
+    currentQuestionIndex: 0, currentGroup: 'easy' as const,
+    groups: { easy: { locked: true }, medium: { locked: true }, hard: { locked: true } },
+    drafts: {}, warningCount: 0, incidents: [],
+  };
+  const outcome = {
+    uid, session, actualScore: 95, passed: true, disqualified: false,
+    proctoringVerified: true, completedAtUtc: new Date(now).toISOString(),
+    attemptRecord: { actualScore: 95, passed: true },
+  };
+  assert.equal((await store.writeOfficialAssessmentOutcome(outcome)).persisted, false);
+  assert.equal((await user.collection('attempts').doc(session.sessionId).get()).exists, false);
+  await app.set({ competencyPassed: false });
+  const results = await Promise.all([store.writeOfficialAssessmentOutcome(outcome), store.writeOfficialAssessmentOutcome(outcome)]);
+  assert.ok(results.every(result => result.persisted));
+  assert.equal((await app.get()).data()?.competencyPassed, true);
+  assert.equal((await user.collection('attempts').doc(session.sessionId).get()).data()?.officialOutcomeApplied, true);
 });

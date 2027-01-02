@@ -820,8 +820,8 @@ app.post('/api/auth/complete-email-verification', async (req, res) => {
     res.status(400).json({ error: 'Email akun tidak ditemukan.' });
     return;
   }
-  // Idempotent retry: jika akun sudah ditandai terverifikasi di server/Firebase Auth, kembalikan sukses.
-  if (actor.emailVerified) {
+  const identity = await durableStore.fetchUserEligibility(actor.uid);
+  if (identity?.emailVerifiedByVeruji === true) {
     await durableStore.upsertEmailRegistryAdmin(actor.uid, email);
     res.json({ verified: true, idempotent: true });
     return;
@@ -830,10 +830,10 @@ app.post('/api/auth/complete-email-verification', async (req, res) => {
     res.status(400).json({ error: 'Bukti verifikasi OTP wajib disertakan.' });
     return;
   }
-  const valid = await durableStore.consumeVerificationProof(
+  const valid = await durableStore.claimRegistrationProof(
     String(verificationProof).trim(),
     email,
-    'register',
+    actor.uid,
   );
   if (!valid) {
     res.status(403).json({
@@ -1153,10 +1153,6 @@ app.post('/api/jobs/scan-screenshot', async (req, res) => {
       res.status(429).json({ error: 'Batas pemindaian foto lowongan per jam tercapai.' });
       return;
     }
-    if (!apiKey) {
-      res.status(503).json({ error: 'GEMINI_API_KEY belum dikonfigurasi di server.' });
-      return;
-    }
 
     const { fileName = 'lowongan.jpg', mimeType = 'image/jpeg', base64Data = '' } =
       req.body ?? {};
@@ -1168,6 +1164,11 @@ app.post('/api/jobs/scan-screenshot', async (req, res) => {
     });
     if (!uploadCheck.ok) {
       res.status(400).json({ error: uploadCheck.error });
+      return;
+    }
+
+    if (!apiKey) {
+      res.status(503).json({ error: 'GEMINI_API_KEY belum dikonfigurasi di server.' });
       return;
     }
 
@@ -1245,10 +1246,6 @@ app.post('/api/cv/analyze', async (req, res) => {
       res.status(429).json({ error: 'Batas analisis CV per jam tercapai. Coba lagi nanti.' });
       return;
     }
-    if (!apiKey) {
-      res.status(503).json({ error: 'GEMINI_API_KEY belum dikonfigurasi di server.' });
-      return;
-    }
 
     const { fileName = 'CV.pdf', mimeType = 'application/pdf', base64Data = '' } =
       req.body ?? {};
@@ -1260,6 +1257,11 @@ app.post('/api/cv/analyze', async (req, res) => {
     });
     if (!uploadCheck.ok) {
       res.status(400).json({ error: uploadCheck.error });
+      return;
+    }
+
+    if (!apiKey) {
+      res.status(503).json({ error: 'GEMINI_API_KEY belum dikonfigurasi di server.' });
       return;
     }
 
@@ -1454,6 +1456,7 @@ app.post('/api/assessment/generate', async (req, res) => {
     const persistedSeen = await durableStore.getUserSeenPrompts(userHistoryScope);
     const hasCustomContext =
       String(targetJobRequirements).trim().length > 0 ||
+      String(moduleMaterialContext || '').trim().length > 0 ||
       (Array.isArray(retrainTopics) && retrainTopics.length > 0);
     const seenList = Array.from(
       new Set([
@@ -1790,6 +1793,16 @@ app.get('/api/assessment/session/:sessionId', async (req, res) => {
     return q;
   });
 
+  let officialResult = session.gradedResult ?? null;
+  if (officialResult) {
+    const outcome = await reconcileAssessmentOutcome(session, officialResult);
+    if (durableStore.isProductionEnvironment && !outcome.persisted) {
+      res.status(503).json({ error: 'Hasil penilaian belum disimpan. Silakan coba lagi.' });
+      return;
+    }
+    officialResult = { ...officialResult, savedPermanently: outcome.persisted };
+  }
+
   res.json({
     sessionId: session.sessionId,
     status: session.status,
@@ -1804,7 +1817,7 @@ app.get('/api/assessment/session/:sessionId', async (req, res) => {
     incidents: session.incidents,
     proctoringStatus: session.proctoringStatus ?? 'MONITORED',
     serverNowMs: nowMs,
-    gradedResult: session.gradedResult ?? null,
+    gradedResult: officialResult,
     questions: disclosedQuestions,
   });
 });
@@ -2038,6 +2051,44 @@ app.post('/api/assessment/session/incident', async (req, res) => {
   res.json(result);
 });
 
+// Reconcile the immutable grading result with official progress, including retries.
+async function reconcileAssessmentOutcome(session: PersistedAssessmentSession, result: Record<string, unknown>) {
+  const actualScore = Number(result.actualScore ?? result.score);
+  const completedAtUtc = String(result.completedAtUtc ?? '');
+  if (!Number.isFinite(actualScore) || actualScore < 0 || actualScore > 100 ||
+      !Number.isFinite(Date.parse(completedAtUtc))) {
+    return { persisted: false };
+  }
+  const finalExam = isCompetencyMode(session.mode);
+  const breakdown = (result.scoreBreakdown ?? {}) as Record<string, unknown>;
+  const disqualified = result.disqualified === true;
+  const passed = finalExam ? result.academicPassed === true : result.passed === true;
+  const proctoringVerified = !finalExam || result.proctoringVerified === true;
+  const outcome = await durableStore.writeOfficialAssessmentOutcome({
+    uid: session.userId, session, actualScore, passed, disqualified, proctoringVerified,
+    completedAtUtc,
+    attemptRecord: {
+      modeLabel: finalExam ? 'Tes Kompeten' : `Tes Bab ${session.level}`,
+      level: session.level, score: Math.round(actualScore), actualScore,
+      ...(finalExam ? {
+        baseScore: Number(breakdown.totalBaseScoreMilli ?? 0) / 1000,
+        eligibleBonus: Number(breakdown.totalEligibleBonusMilli ?? 0) / 1000,
+        appliedBonus: Number(breakdown.appliedBonusMilli ?? 0) / 1000,
+        academicPassed: passed, proctoringVerified,
+        proctoringStatus: result.proctoringStatus ?? (disqualified ? 'DISQUALIFIED' : 'UNVERIFIABLE'),
+        jobApplicationId: session.jobApplicationId ?? null,
+        requirementsSnapshot: session.requirementsSnapshot ?? null,
+      } : {}),
+      passed: passed && proctoringVerified && !disqualified,
+      disqualified, pendingGrading: false, configVersion: session.configVersion,
+    },
+  });
+  if (finalExam && (outcome.persisted || !durableStore.isFirestoreBacked)) {
+    await durableStore.releaseCompetencySessionSlot(session.userId, session.jobApplicationId ?? '', session.sessionId);
+  }
+  return outcome;
+}
+
 app.post('/api/assessment/grade', async (req, res) => {
   let activeSessionId: string | null = null;
   let activeClaimId: string | null = null;
@@ -2080,6 +2131,16 @@ app.post('/api/assessment/grade', async (req, res) => {
       return;
     }
 
+    if (session.gradedResult) {
+      const outcome = await reconcileAssessmentOutcome(session, session.gradedResult);
+      if (durableStore.isProductionEnvironment && !outcome.persisted) {
+        res.status(503).json({ pendingGrading: true, savedPermanently: false, error: 'Hasil penilaian belum disimpan. Silakan coba lagi.' });
+        return;
+      }
+      res.json({ ...session.gradedResult, savedPermanently: outcome.persisted });
+      return;
+    }
+
     // Finalisasi otomatis kelompok yang deadline resminya telah lewat sebelum grading.
     session =
       (await durableStore.finalizeExpiredGroups(session.sessionId, Date.now())) ??
@@ -2110,7 +2171,12 @@ app.post('/api/assessment/grade', async (req, res) => {
     // Atomic claim: mencegah 2 request grading paralel memanggil Gemini ganda atau menggandakan hasil.
     const claim = await durableStore.claimGrading(session.sessionId);
     if (claim.outcome === 'already_graded' && claim.session?.gradedResult) {
-      res.json(claim.session.gradedResult);
+      const outcome = await reconcileAssessmentOutcome(claim.session, claim.session.gradedResult);
+      if (durableStore.isProductionEnvironment && !outcome.persisted) {
+        res.status(503).json({ pendingGrading: true, savedPermanently: false, error: 'Hasil penilaian belum disimpan. Silakan coba lagi.' });
+        return;
+      }
+      res.json({ ...claim.session.gradedResult, savedPermanently: outcome.persisted });
       return;
     }
     if (claim.outcome === 'already_processing') {
@@ -2235,21 +2301,17 @@ app.post('/api/assessment/grade', async (req, res) => {
         nextRecommendedDifficulty: 'medium',
         evaluations: [],
       };
-      await durableStore.completeGrading(
-        session.sessionId,
-        activeClaimId,
-        'DISQUALIFIED',
-        resultPayload,
-      );
-      await durableStore.writeOfficialAssessmentOutcome({
-        uid: actor.uid,
-        session,
-        actualScore: 0,
-        passed: false,
-        disqualified: true,
-        completedAtUtc: resultPayload.completedAtUtc,
-      });
-      res.json(resultPayload);
+      const commit = await durableStore.completeGrading(session.sessionId, activeClaimId, 'DISQUALIFIED', resultPayload);
+      if (!commit.committed) {
+        res.status(409).json({ error: 'Klaim penilaian sudah kedaluwarsa.' });
+        return;
+      }
+      const outcome = await reconcileAssessmentOutcome(session, resultPayload);
+      if (durableStore.isProductionEnvironment && !outcome.persisted) {
+        res.status(503).json({ pendingGrading: true, savedPermanently: false, error: 'Hasil penilaian belum disimpan. Silakan coba lagi.' });
+        return;
+      }
+      res.json({ ...resultPayload, savedPermanently: outcome.persisted });
       return;
     }
 
@@ -2408,7 +2470,12 @@ app.post('/api/assessment/grade', async (req, res) => {
       if (!commit.committed) {
         const latest = await durableStore.getSession(session.sessionId);
         if (latest?.gradedResult) {
-          res.json(latest.gradedResult);
+          const outcome = await reconcileAssessmentOutcome(latest, latest.gradedResult);
+          if (durableStore.isProductionEnvironment && !outcome.persisted) {
+            res.status(503).json({ pendingGrading: true, savedPermanently: false, error: 'Hasil penilaian belum disimpan. Silakan coba lagi.' });
+            return;
+          }
+          res.json({ ...latest.gradedResult, savedPermanently: outcome.persisted });
           return;
         }
         res.status(409).json({
@@ -2416,39 +2483,12 @@ app.post('/api/assessment/grade', async (req, res) => {
         });
         return;
       }
-      await durableStore.writeOfficialAssessmentOutcome({
-        uid: actor.uid,
-        session,
-        actualScore: breakdown.actualFinalScore,
-        passed: breakdown.passed,
-        disqualified: false,
-        proctoringVerified,
-        completedAtUtc: resultPayload.completedAtUtc,
-        attemptRecord: {
-          modeLabel: 'Tes Kompeten',
-          level: session.level,
-          score: Math.round(breakdown.actualFinalScore),
-          actualScore: breakdown.actualFinalScore,
-          baseScore: breakdown.totalBaseScoreMilli / 1000,
-          eligibleBonus: breakdown.totalEligibleBonusMilli / 1000,
-          appliedBonus: breakdown.appliedBonusMilli / 1000,
-          passed: officialEligibilityGranted,
-          academicPassed: breakdown.passed,
-          proctoringVerified,
-          disqualified: false,
-          pendingGrading: false,
-          jobApplicationId: session.jobApplicationId ?? null,
-          requirementsSnapshot: session.requirementsSnapshot ?? null,
-          configVersion: session.configVersion,
-          proctoringStatus: officialProctoringStatus,
-        },
-      });
-      await durableStore.releaseCompetencySessionSlot(
-        actor.uid,
-        session.jobApplicationId ?? '',
-        session.sessionId,
-      );
-      res.json({ ...resultPayload, savedPermanently: commit.persisted });
+      const outcome = await reconcileAssessmentOutcome(session, resultPayload);
+      if (durableStore.isProductionEnvironment && !outcome.persisted) {
+        res.status(503).json({ pendingGrading: true, savedPermanently: false, error: 'Hasil penilaian belum disimpan. Silakan coba lagi.' });
+        return;
+      }
+      res.json({ ...resultPayload, savedPermanently: outcome.persisted });
       return;
     }
 
@@ -2494,25 +2534,26 @@ app.post('/api/assessment/grade', async (req, res) => {
       'GRADED',
       learningPayload,
     );
-    await durableStore.writeOfficialAssessmentOutcome({
-      uid: actor.uid,
-      session,
-      actualScore: totalScore,
-      passed,
-      disqualified: false,
-      completedAtUtc: learningPayload.completedAtUtc,
-      attemptRecord: {
-        modeLabel: `Tes Bab ${session.level}`,
-        level: session.level,
-        score: totalScore,
-        actualScore: totalScore,
-        passed,
-        disqualified: false,
-        pendingGrading: false,
-        configVersion: session.configVersion,
-      },
-    });
-    res.json({ ...learningPayload, savedPermanently: commit.persisted });
+    if (!commit.committed) {
+      const latest = await durableStore.getSession(session.sessionId);
+      if (latest?.gradedResult) {
+        const outcome = await reconcileAssessmentOutcome(latest, latest.gradedResult);
+        if (durableStore.isProductionEnvironment && !outcome.persisted) {
+          res.status(503).json({ pendingGrading: true, savedPermanently: false, error: 'Hasil penilaian belum disimpan. Silakan coba lagi.' });
+          return;
+        }
+        res.json({ ...latest.gradedResult, savedPermanently: outcome.persisted });
+        return;
+      }
+      res.status(409).json({ error: 'Klaim penilaian sudah kedaluwarsa.' });
+      return;
+    }
+    const outcome = await reconcileAssessmentOutcome(session, learningPayload);
+    if (durableStore.isProductionEnvironment && !outcome.persisted) {
+      res.status(503).json({ pendingGrading: true, savedPermanently: false, error: 'Hasil penilaian belum disimpan. Silakan coba lagi.' });
+      return;
+    }
+    res.json({ ...learningPayload, savedPermanently: outcome.persisted });
   } catch (err) {
     console.error('[grade]', err);
     let savedPermanently = false;
@@ -2964,6 +3005,13 @@ app.post('/api/review-h1/generate', async (req, res) => {
       return;
     }
 
+    const reviewRate = await durableStore.checkAndIncrementAttemptRateLimit(
+      `ai:review-h1:${actor.uid}`, Date.now(), ATTEMPT_WINDOW_MS, 15,
+    );
+    if (!reviewRate.allowed) {
+      res.status(429).json({ error: 'Batas pembuatan Review H-1 per jam tercapai.' });
+      return;
+    }
     if (!apiKey) {
       res.status(503).json({ error: 'Layanan AI Review H-1 belum tersedia.' });
       return;
@@ -3006,7 +3054,7 @@ app.post('/api/review-h1/generate', async (req, res) => {
       contents: [
         'Kamu adalah mentor persiapan wawancara H-1 VERUJI dalam bahasa Indonesia.',
         `Lowongan target: ${position || '-'} di ${companyName || '-'}.`,
-        interviewDateIso ? `Jadwal wawancara nyata: ${interviewDateIso}.` : '',
+        trustedInterviewDateIso ? `Jadwal wawancara nyata: ${trustedInterviewDateIso}.` : '',
         `Persyaratan lowongan: ${targetJobRequirements || '-'}.`,
         `Kesalahan/jawaban sebelumnya KHUSUS lowongan ini: ${JSON.stringify(wrongItems)}.`,
         Array.isArray(dailyQuestWeakTopics) && dailyQuestWeakTopics.length > 0
@@ -3027,6 +3075,7 @@ app.post('/api/review-h1/generate', async (req, res) => {
         .join('\n'),
       config: {
         responseMimeType: 'application/json',
+        systemInstruction: AI_PROMPT_INJECTION_SYSTEM_GUARD,
         responseJsonSchema: reviewSchema,
       },
     });
@@ -3092,6 +3141,35 @@ app.post('/api/interview/followup', async (req, res) => {
       previousAnswers = [],
     } = req.body ?? {};
 
+    const cleanIvSid = String(interviewSessionId || '').trim();
+    let officialStageAnswers = previousAnswers;
+    if (cleanIvSid) {
+      const session = await durableStore.getInterviewSession(cleanIvSid);
+      if (!session || session.userId !== actor.uid) {
+        res.status(403).json({ error: 'Sesi wawancara tidak ditemukan atau bukan milik Anda.' });
+        return;
+      }
+      if (session.jobApplicationId !== String(jobApplicationId) ||
+          normalizeCanonicalTrack(track) !== normalizeCanonicalTrack(session.track)) {
+        res.status(403).json({ error: 'Sesi wawancara tidak cocok dengan lowongan atau bidang.' });
+        return;
+      }
+      if (session.status !== 'IN_PROGRESS' || session.currentStage !== 4 || session.stages.length !== 4) {
+        res.status(409).json({ error: 'Selesaikan empat tahap wawancara sebelum pertanyaan lanjutan.' });
+        return;
+      }
+      if (session.followUpQuestionGenerated && session.officialQuestions?.[4]) {
+        res.json({ question: session.officialQuestions[4], focusArea: '', cached: true });
+        return;
+      }
+      officialStageAnswers = session.stages.map(({ stageIndex, question, transcript }) => ({
+        stage: stageIndex + 1, question, transcript,
+      }));
+    } else if (jobApplicationId) {
+      res.status(400).json({ error: 'Sesi wawancara resmi wajib disertakan.' });
+      return;
+    }
+
     if (actor.verified && jobApplicationId) {
       const eligibility = await durableStore.fetchUserEligibility(
         actor.uid,
@@ -3112,6 +3190,19 @@ app.post('/api/interview/followup', async (req, res) => {
     }
 
     if (!apiKey) {
+      if (cleanIvSid) {
+        const session = await durableStore.getInterviewSession(cleanIvSid);
+        const fallback = session?.officialQuestions?.[4];
+        if (fallback && session?.userId === actor.uid &&
+            session.status === 'IN_PROGRESS' && session.currentStage === 4) {
+          const saved = await durableStore.setInterviewFollowUpQuestion(cleanIvSid, actor.uid, fallback);
+          const latest = await durableStore.getInterviewSession(cleanIvSid);
+          if ((saved || latest?.followUpQuestionGenerated) && latest?.officialQuestions?.[4]) {
+            res.json({ question: latest.officialQuestions[4], focusArea: '', fallback: true });
+            return;
+          }
+        }
+      }
       res.status(503).json({ error: 'GEMINI_API_KEY belum dikonfigurasi di server.' });
       return;
     }
@@ -3133,7 +3224,7 @@ app.post('/api/interview/followup', async (req, res) => {
         targetJobRequirements
           ? `Persyaratan lowongan: ${wrapUntrustedInput('job_requirements', String(targetJobRequirements), 2500)}`
           : '',
-        `Jawaban kandidat pada pertanyaan 1-4:\n${wrapUntrustedInput('previous_answers', JSON.stringify(previousAnswers), 8000)}`,
+        `Jawaban kandidat pada pertanyaan 1-4:\n${wrapUntrustedInput('previous_answers', JSON.stringify(officialStageAnswers), 8000)}`,
         'WAJIB menggali secara spesifik jawaban kandidat sebelumnya (jangan membuat pertanyaan generik).',
       ]
         .filter(Boolean)
@@ -3150,13 +3241,28 @@ app.post('/api/interview/followup', async (req, res) => {
       question?: string;
       focusArea?: string;
     };
-    const cleanIvSid = String(interviewSessionId || '').trim();
-    if (cleanIvSid && typeof parsed.question === 'string' && parsed.question.trim()) {
-      await durableStore.setInterviewFollowUpQuestion(
-        cleanIvSid,
-        actor.uid,
-        parsed.question.trim(),
+    if (typeof parsed.question !== 'string' || !parsed.question.trim()) {
+      res.status(502).json({ error: 'Pertanyaan lanjutan tidak valid.' });
+      return;
+    }
+    if (cleanIvSid) {
+      const committed = await durableStore.setInterviewFollowUpQuestion(
+        cleanIvSid, actor.uid, parsed.question.trim(),
       );
+      if (!committed) {
+        const latest = await durableStore.getInterviewSession(cleanIvSid);
+        if (latest?.userId === actor.uid && latest.followUpQuestionGenerated &&
+            latest.status === 'IN_PROGRESS' && latest.currentStage === 4 &&
+            latest.officialQuestions?.[4]) {
+          res.json({ question: latest.officialQuestions[4], focusArea: '', cached: true });
+          return;
+        }
+        res.status(409).json({ error: 'Pertanyaan lanjutan tidak dapat disimpan.' });
+        return;
+      }
+      const latest = await durableStore.getInterviewSession(cleanIvSid);
+      res.json({ ...parsed, question: latest?.officialQuestions?.[4] ?? parsed.question.trim().slice(0, 1000) });
+      return;
     }
     res.json(parsed);
   } catch (err) {
@@ -3279,10 +3385,21 @@ app.post('/api/interview/evaluate', async (req, res) => {
       return;
     }
     if (claim.outcome === 'already_evaluated' && claim.session?.evaluation) {
+      const saved = claim.session.evaluation;
+      const originalCompletedAt = typeof saved.completedAtUtc === 'string'
+        ? saved.completedAtUtc : nowUtcIso;
+      const recovered = await durableStore.writeOfficialInterviewOutcome({
+        uid: actor.uid,
+        jobApplicationId: claim.session.jobApplicationId,
+        evaluation: saved,
+        evaluationStatus: 'EVALUATED',
+        completedAtUtc: originalCompletedAt,
+      });
       res.json({
-        ...claim.session.evaluation,
+        ...saved,
         idempotent: true,
-        savedPermanently: durableStore.isFirestoreBacked,
+        savedPermanently: recovered.persisted,
+        firstDailyQuestAvailableAtUtc: recovered.firstDailyQuestAvailableAtUtc ?? null,
       });
       return;
     }

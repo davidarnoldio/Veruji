@@ -276,6 +276,7 @@ class AiAssessmentRepository {
     String? position,
     String? targetJobRequirements,
     String? jobApplicationId,
+    String? interviewSessionId,
   }) async {
     if (!isRemoteConfigured || previousAnswers.isEmpty) return null;
     try {
@@ -287,6 +288,7 @@ class AiAssessmentRepository {
           'position': position ?? '',
           'targetJobRequirements': targetJobRequirements ?? '',
           if (jobApplicationId != null) 'jobApplicationId': jobApplicationId,
+          if (interviewSessionId != null) 'interviewSessionId': interviewSessionId,
           'previousAnswers': previousAnswers,
         }),
         timeout: const Duration(seconds: 15),
@@ -1307,7 +1309,7 @@ class AiAssessmentRepository {
   }
 
   /// SEC-008: Memulai sesi wawancara 5 tahap yang dikelola server.
-  Future<String?> startInterviewSession({
+  Future<({String sessionId, List<String> questions})?> startInterviewSession({
     required String jobApplicationId,
     required CareerTrack track,
     String? userId,
@@ -1326,7 +1328,13 @@ class AiAssessmentRepository {
       );
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body) as Map<String, dynamic>;
-        return data['interviewSessionId'] as String?;
+        final id = data['interviewSessionId'];
+        final raw = data['officialQuestions'];
+        if (id is! String || id.isEmpty || raw is! List ||
+            raw.length != 5 || raw.any((q) => q is! String || q.trim().isEmpty)) {
+          return null;
+        }
+        return (sessionId: id, questions: raw.cast<String>());
       }
     } catch (_) {}
     return null;

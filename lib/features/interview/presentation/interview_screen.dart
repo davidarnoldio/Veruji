@@ -109,6 +109,8 @@ class _InterviewScreenState extends State<InterviewScreen> {
 
   bool _isEligible = false;
   String? _interviewSessionId;
+  bool _isStartingSession = false;
+  bool _isSubmittingStage = false;
 
   @override
   void initState() {
@@ -141,12 +143,21 @@ class _InterviewScreenState extends State<InterviewScreen> {
     final appId = widget.jobApplicationId;
     if (appId == null || appId.isEmpty) return;
     final track = widget.appState.selectedTrack ?? CareerTrack.frontend;
-    final sid = await widget.appState.aiRepository.startInterviewSession(
-      jobApplicationId: appId,
-      track: track,
-    );
-    if (mounted && sid != null && sid.isNotEmpty) {
-      _interviewSessionId = sid;
+    if (_isStartingSession || _interviewSessionId != null) return;
+    _isStartingSession = true;
+    try {
+      final session = await widget.appState.aiRepository.startInterviewSession(
+        jobApplicationId: appId,
+        track: track,
+      );
+      if (mounted && session != null) {
+        setState(() {
+          _interviewSessionId = session.sessionId;
+          _questions = List<String>.of(session.questions);
+        });
+      }
+    } finally {
+      _isStartingSession = false;
     }
   }
 
@@ -431,6 +442,18 @@ class _InterviewScreenState extends State<InterviewScreen> {
       return;
     }
 
+    if (widget.jobApplicationId?.isNotEmpty == true &&
+        _interviewSessionId == null) {
+      await _startServerInterviewSession();
+      if (!mounted) return;
+      if (_interviewSessionId == null) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Sesi wawancara belum siap. Silakan coba lagi.'),
+        ));
+        return;
+      }
+    }
+
     final t = _proctoringController.telemetry;
     if (_supportsLiveCamera && !_proctoringController.isCameraReady) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -539,6 +562,16 @@ class _InterviewScreenState extends State<InterviewScreen> {
   }
 
   Future<void> _saveCurrentAndNext(CareerTrack track) async {
+    if (_isSubmittingStage) return;
+    setState(() => _isSubmittingStage = true);
+    try {
+      await _submitCurrentAndNext(track);
+    } finally {
+      if (mounted) setState(() => _isSubmittingStage = false);
+    }
+  }
+
+  Future<void> _submitCurrentAndNext(CareerTrack track) async {
     if (_isRecording) {
       await _stopRecording();
     }
@@ -556,22 +589,39 @@ class _InterviewScreenState extends State<InterviewScreen> {
       return;
     }
 
-    _completedAnswers.add(
-      _InterviewAnswerEntry(
-        question: _questions[_currentIndex],
-        transcript: text,
-        duration: _answerElapsed,
-      ),
-    );
-
-    // SEC-008: Catat tahap wawancara ke state machine server secara berurutan.
-    if (_interviewSessionId != null && _interviewSessionId!.isNotEmpty) {
-      await widget.appState.aiRepository.submitInterviewStage(
-        interviewSessionId: _interviewSessionId!,
+    final official = widget.jobApplicationId?.isNotEmpty == true;
+    final sid = _interviewSessionId;
+    if (official) {
+      if (sid == null) {
+        if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Sesi wawancara belum siap. Silakan coba lagi.'),
+        ));
+        return;
+      }
+      final saved = await widget.appState.aiRepository.submitInterviewStage(
+        interviewSessionId: sid,
         stageIndex: _currentIndex,
         question: _questions[_currentIndex],
         transcript: text,
       );
+      if (!mounted) return;
+      if (!saved) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Jawaban belum tersimpan. Silakan coba lagi.'),
+        ));
+        return;
+      }
+    }
+
+    final answer = _InterviewAnswerEntry(
+      question: _questions[_currentIndex],
+      transcript: text,
+      duration: _answerElapsed,
+    );
+    if (_completedAnswers.length == _currentIndex) {
+      _completedAnswers.add(answer);
+    } else if (_completedAnswers.length > _currentIndex) {
+      _completedAnswers[_currentIndex] = answer;
     }
 
     if (_currentIndex < _questions.length - 1) {
@@ -590,6 +640,8 @@ class _InterviewScreenState extends State<InterviewScreen> {
           companyName: targetApp?.companyName,
           position: targetApp?.position,
           targetJobRequirements: targetApp?.requirementsSummary,
+          jobApplicationId: widget.jobApplicationId,
+          interviewSessionId: _interviewSessionId,
           previousAnswers: _completedAnswers
               .asMap()
               .entries
@@ -602,8 +654,14 @@ class _InterviewScreenState extends State<InterviewScreen> {
               )
               .toList(),
         );
+        if (!mounted) return;
         if (dynamicFollowUp != null && dynamicFollowUp.isNotEmpty) {
           _questions[nextIndex] = dynamicFollowUp;
+        } else if (official) {
+          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text('Pertanyaan lanjutan belum siap. Silakan coba lagi.'),
+          ));
+          return;
         }
       }
       if (!mounted) return;
@@ -1043,7 +1101,7 @@ class _InterviewScreenState extends State<InterviewScreen> {
               SizedBox(
                 width: double.infinity,
                 child: OutlinedButton(
-                  onPressed: (_isEvaluating || _combinedTranscript.isEmpty)
+                  onPressed: (_isEvaluating || _isSubmittingStage || _combinedTranscript.isEmpty)
                       ? null
                       : () => _saveCurrentAndNext(track),
                   child: Text(
