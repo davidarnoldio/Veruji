@@ -40,6 +40,37 @@ class _DeleteAccountScreenState extends State<DeleteAccountScreen> {
       return;
     }
 
+    final finalConfirm = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          backgroundColor: AppColors.surface,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(20),
+          ),
+          title: const Text('Konfirmasi Akhir Hapus Akun'),
+          content: const Text(
+            'Apakah Anda benar-benar yakin ingin menghapus akun ini secara permanen? Tindakan ini tidak dapat dibatalkan dan akun tidak dapat digunakan untuk masuk kembali.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('Batal'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              style: FilledButton.styleFrom(
+                backgroundColor: AppColors.danger,
+                foregroundColor: Colors.white,
+              ),
+              child: const Text('Ya, Hapus Permanen'),
+            ),
+          ],
+        );
+      },
+    );
+    if (finalConfirm != true || !mounted) return;
+
     setState(() {
       _isDeleting = true;
       _error = null;

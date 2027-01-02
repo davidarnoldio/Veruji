@@ -197,7 +197,7 @@ class ProfileScreen extends StatelessWidget {
                   ),
                   const Spacer(),
                   TextButton(
-                    onPressed: appState.signOut,
+                    onPressed: () => _confirmLogout(context),
                     style: TextButton.styleFrom(
                       foregroundColor: AppColors.textPrimary,
                     ),
@@ -209,13 +209,7 @@ class ProfileScreen extends StatelessWidget {
               SizedBox(
                 width: double.infinity,
                 child: FilledButton(
-                  onPressed: () {
-                    Navigator.of(context).push(
-                      MaterialPageRoute<void>(
-                        builder: (_) => DeleteAccountScreen(appState: appState),
-                      ),
-                    );
-                  },
+                  onPressed: () => _confirmOpenDeleteAccount(context),
                   style: FilledButton.styleFrom(
                     backgroundColor: AppColors.dangerSoft,
                     foregroundColor: AppColors.onDangerContainer,
@@ -236,6 +230,80 @@ class ProfileScreen extends StatelessWidget {
         );
       },
     );
+  }
+
+  Future<void> _confirmLogout(BuildContext context) async {
+    final shouldLogout = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          backgroundColor: AppColors.surface,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(20),
+          ),
+          title: const Text('Keluar dari akun?'),
+          content: const Text(
+            'Progres belajar, riwayat tes, dan pelacak lamaran Anda tetap tersimpan dengan aman. Anda dapat masuk kembali kapan saja.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('Batal'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              style: FilledButton.styleFrom(
+                backgroundColor: AppColors.textPrimary,
+                foregroundColor: Colors.white,
+              ),
+              child: const Text('Ya, Keluar'),
+            ),
+          ],
+        );
+      },
+    );
+    if (shouldLogout == true) {
+      appState.signOut();
+    }
+  }
+
+  Future<void> _confirmOpenDeleteAccount(BuildContext context) async {
+    final proceed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          backgroundColor: AppColors.surface,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(20),
+          ),
+          title: const Text('Hapus akun permanen?'),
+          content: const Text(
+            'Penghapusan akun akan menghapus seluruh data profil, biometrik wajah, CV, riwayat tes, dan lamaran secara permanen dan tidak dapat dibatalkan.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('Batal'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              style: FilledButton.styleFrom(
+                backgroundColor: AppColors.danger,
+                foregroundColor: Colors.white,
+              ),
+              child: const Text('Lanjutkan'),
+            ),
+          ],
+        );
+      },
+    );
+    if (proceed == true && context.mounted) {
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => DeleteAccountScreen(appState: appState),
+        ),
+      );
+    }
   }
 
   Future<void> _showEditNameDialog(BuildContext context) async {
